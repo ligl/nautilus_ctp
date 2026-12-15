@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SHFE commission evidence discovery and bounded settlement comparison.
+"""Offline six-market statement matching and bounded SHFE rate comparison.
 No SDK, network, credentials, order submission, or raw native IDs in output.
 The comparison is a diagnostic, not a production fee/identity authorization.
 """
@@ -296,8 +296,16 @@ def settlement_text(events, body, day, raw=None, digest=None):
     return body.decode("gb18030", errors="strict")
 
 
-def statement_rows(text, symbol, id_column):
+EXCHANGE_LABELS = {"SHFE":"上期所","INE":"能源中心","DCE":"大商所",
+                   "CZCE":"郑商所","CFFEX":"中金所","GFEX":"广期所"}
+
+
+def statement_rows(text, symbol, id_column, exchange="SHFE"):
     """Only the observed bilingual pipe-table family; unknown layouts fail closed."""
+    require(text.count("Transaction Record") == 1, "AMBIGUOUS_STATEMENT_SECTION")
+    offsets = dict(SETTLEMENT_OFFSETS)
+    if exchange in ("DCE","CZCE","CFFEX","GFEX"):
+        offsets.update({"平":"1","Close":"1"})
     required = {"Date", "Exchange", "Instrument", "B/S", "S/H", "Price",
                 "Lots", "O/C", "Fee", id_column}
     header, result, active, ended = None, [], False, False
@@ -328,14 +336,97 @@ def statement_rows(text, symbol, id_column):
         r = dict(zip(header, cells))
         if r["Instrument"] != symbol:
             continue
-        require(r["Exchange"] in ("上期所", "SHFE") and r["S/H"] in ("投机", "Speculation")
-                and r["B/S"] in DIRECTIONS and r["O/C"] in SETTLEMENT_OFFSETS
+        require(r["Exchange"] in (EXCHANGE_LABELS[exchange],exchange) and r["S/H"] in ("投机", "Speculation")
+                and r["B/S"] in DIRECTIONS and r["O/C"] in offsets
                 and bool(r[id_column]), "UNSUPPORTED_STATEMENT_SCOPE")
         result.append((r[id_column], r["Date"], DIRECTIONS[r["B/S"]],
-                       SETTLEMENT_OFFSETS[r["O/C"]], decimal(r["Price"]),
+                       offsets[r["O/C"]], decimal(r["Price"]),
                        decimal(r["Lots"]), decimal(r["Fee"])))
     require(active and header is not None and ended and result, "INCOMPLETE_STATEMENT_SECTION")
     return result
+
+
+def match_actual_fees(trades, statement):
+    """No allocation hypothesis and no current rates in a historical comparison."""
+    by_id = {}
+    for trade in trades:
+        key = trade["TradeID"].strip()
+        require(key and key not in by_id and trade["OrderSysID"].strip()
+                and trade.get("InvestUnitID")=="" and trade["HedgeFlag"]=="1"
+                and trade.get("identity_subject")=="InvestorID" and trade.get("account_alias")=="A"
+                and trade.get("identity_evidence")=={"broker":"MATCH","subject_vs_login_user":"MATCH"},
+                "AMBIGUOUS_TRADE_SCOPE")
+        by_id[key]=trade
+    totals=defaultdict(Decimal)
+    for key,date,direction,offset,price,qty,fee in statement:
+        require(key in by_id, "UNMATCHED_OR_DUPLICATE_STATEMENT_TRADE")
+        trade=by_id.pop(key)
+        require(qty>0 and qty==qty.to_integral_value() and price>0 and
+                (date,direction,offset,price,qty)==(trade["TradeDate"],trade["Direction"],
+                 trade["OffsetFlag"],decimal(trade["Price"]),decimal(trade["Volume"])),
+                "TRADE_STATEMENT_TERMS_MISMATCH")
+        totals[offset]+=fee
+    require(statement and not by_id,"TRADE_STATEMENT_COUNT_MISMATCH")
+    return {"status":"STATEMENT_ROWS_MATCHED","matched_identities":len(statement),
+            "fees_by_native_offset":{k:str(v) for k,v in totals.items()},
+            "fee_tier_allocation":"UNPROVEN","independent_order_fees":"UNPROVEN",
+            "production_acceptance":False}
+
+
+def day_snapshot(events,day):
+    """Check one quiet query round, without requiring a flat position or a statement."""
+    require(not any(e.get("kind") in ("order_update","trade_update","test_insert","test_cancel",
+                "settlement_confirmation","front_disconnected","error") or e.get("error_id") not in (None,0)
+                for e in events),"DAY_SNAPSHOT_ACTIVITY")
+    result={}
+    for kind,rid in (("account",10),("position",11),("order",12),("trade",13),("position_detail",15)):
+        records=complete_query(events,kind)
+        group=[e for e in events if e.get("kind")==kind]
+        require(all(e.get("connection")=="primary" and e.get("request_id")==rid
+                    and type(e.get("is_last")) is bool and "data" in e and
+                    (isinstance(e["data"],dict) or (e["data"] is None and e["is_last"])) for e in group)
+                and all(r.get("TradingDay")==day and r.get("account_alias")=="A"
+                    and r.get("identity_subject")==("AccountID" if kind=="account" else "InvestorID")
+                    and r.get("identity_evidence")=={"broker":"MATCH","subject_vs_login_user":"MATCH"}
+                    for r in records), "DAY_SNAPSHOT_SCOPE")
+        if kind=="account":
+            require(sum(r.get("CurrencyID")=="CNY" for r in records)==1,"DAY_SNAPSHOT_CNY")
+        result[kind]=len(records)
+    return dict(status="DAY_SNAPSHOT_OBSERVED",trading_day=day,rows=result,
+                remote_atomicity="UNPROVEN",settlement_verified=False)
+
+
+def match_statement(args):
+    require(args.same_account and args.trade_run and args.settlement_run and not args.rate_run
+            and not args.body and DAY.fullmatch(args.day or "") and SYMBOL.fullmatch(args.instrument or "")
+            and args.trade_id_column in ("TradeID","Trade ID","成交编号"),
+            "EXPLICIT_STATEMENT_SCOPE_REQUIRED")
+    events,day,trade_hash=load_run(args.trade_run)
+    settlement,login_day,statement_hash=load_run(args.settlement_run)
+    require(day==args.day and login_day>day and not any(
+        e.get("kind") in ("front_disconnected","test_insert","test_cancel","settlement_confirmation")
+        or e.get("error_id") not in (None,0) for e in events+settlement),"STATEMENT_CAPTURE_SCOPE")
+    require(not any(e.get("kind") in ("order_update","trade_update") for e in events)
+            and all(e.get("connection")=="primary" and e.get("request_id")==13 and
+                    "data" in e and (isinstance(e["data"],dict) or
+                    (e["data"] is None and e.get("is_last") is True))
+                    for e in events if e.get("kind")=="trade"),"TRADE_SNAPSHOT_SCOPE")
+    trades=[r for r in complete_query(events,"trade") if r.get("InstrumentID")==args.instrument]
+    require(trades and all(t.get("TradingDay")==day and t.get("ExchangeID")==args.match_exchange
+                           for t in trades),"TRADE_DAY_SCOPE")
+    fragments=complete_query(settlement,"settlement_statement")
+    require(settlement_identity(fragments)=="MATCH" and all(
+        r.get("TradingDay")==day and r.get("CurrencyID")=="CNY" for r in fragments),
+        "STATEMENT_IDENTITY_DAY_CURRENCY")
+    body=(args.settlement_run/"settlement.body").read_bytes()
+    text=settlement_text(settlement,body,day,(args.settlement_run/"events.jsonl").read_bytes(),statement_hash)
+    statement=statement_rows(text,args.instrument,args.trade_id_column,args.match_exchange)
+    with localcontext() as ctx:
+        ctx.prec=100
+        result=match_actual_fees(trades,statement)
+    return dict(result,exchange=args.match_exchange,instrument=args.instrument,trading_day=day,
+                account_linkage="OPERATOR_ATTESTED_NOT_RAW_PROVEN",
+                events_sha256=[trade_hash,statement_hash],statement_sha256=hashlib.sha256(body).hexdigest())
 
 
 def compare(trades, statement, rates, multiplier):
@@ -452,6 +543,7 @@ def verify(args):
     revents, rd, rh = load_run(args.rate_run)
     se, sd, sh = load_run(args.settlement_run)
     require(td == args.day, "TRADE_LOGIN_DAY_MISMATCH")
+    require(rd == td, "CROSS_DAY_RATE_UNSUPPORTED")
     trades = [r for r in complete_query(te, "trade") if
               r.get("InstrumentID") == args.instrument and r.get("ExchangeID") == "SHFE"]
     require(trades and all(t.get("TradingDay") == args.day for t in trades), "TRADE_DAY_SCOPE")
@@ -638,6 +730,21 @@ def instrument_quantity_observations(events):
 
 
 def self_test():
+    day="20261215"
+    account=dict(TradingDay=day,account_alias="A",CurrencyID="CNY",identity_subject="AccountID",
+                 identity_evidence={"broker":"MATCH","subject_vs_login_user":"MATCH"})
+    snapshot=[dict(domain="Trader",connection="primary",kind=k,request_id=i,is_last=True,error_id=0,
+                   data=account if i==10 else None)
+              for i,k in ((10,"account"),(11,"position"),(12,"order"),(13,"trade"),(15,"position_detail"))]
+    assert day_snapshot(snapshot,day)["rows"]["trade"]==0
+    for bad in (snapshot[:-1],snapshot+[dict(kind="trade_update")],
+                [dict(snapshot[0],data=dict(account,TradingDay="20261214"))]+snapshot[1:]):
+        try:
+            day_snapshot(bad,day)
+        except EvidenceError:
+            pass
+        else:
+            raise AssertionError("Invalid day snapshot accepted")
     request = {"kind":"order_commission_rate_filter","request_id":26,"data":{"InstrumentID":"IF2701"}}
     sent = {"kind":"order_commission_rate_submission","request_id":26,"data":{"return_code":0}}
     response = {"kind":"order_commission_rate","domain":"Trader","connection":"primary","request_id":26,
@@ -707,10 +814,33 @@ def self_test():
     s = ("Transaction Record\n|Date|Exchange|Instrument|B/S|S/H|Price|Lots|O/C|Fee|TradeID|\n"
          "|20261201|上期所|rb2701|买|投机|3105|1|开|3.11|T1|\n"
          "|20261201|上期所|rb2701|买|投机|3104|1|开|3.10|T2|\n---SHFE\n")
+    try:
+        statement_rows(s+s,"rb2701","TradeID")
+    except EvidenceError:
+        pass
+    else:
+        raise AssertionError("Repeated statement section accepted")
     trades = [{"TradeID": i, "OrderSysID": "O1", "HedgeFlag": "1", "OffsetFlag": "0",
                "Direction": "0", "Price": p, "Volume": 1, "TradeDate": "20261201"}
               for i, p in (("T1", "3105"), ("T2", "3104"))]
     rate = {k: Decimal("0.0001") if k.endswith("Money") else Decimal(0) for k in RATE_FIELDS}
+    for exchange,symbol in zip(EXCHANGE_LABELS,("rb2701","sc2701","m2701","MA701","IF2701","ps2701")):
+        scoped=[dict(t,InvestUnitID="",account_alias="A",identity_subject="InvestorID",
+                     identity_evidence={"broker":"MATCH","subject_vs_login_user":"MATCH"}) for t in trades]
+        text=s.replace("上期所",exchange).replace("rb2701",symbol)
+        name,offset=("平昨","4") if exchange in ("INE","SHFE") else ("平","1")
+        text=text.replace("|开|3.10","|"+name+"|3.10")
+        scoped[1]["OffsetFlag"]=offset
+        statement=statement_rows(text,symbol,"TradeID",exchange)
+        assert match_actual_fees(scoped,statement)["fees_by_native_offset"]=={"0":"3.11",offset:"3.10"}
+        for invalid in (scoped[:1],scoped+[scoped[0]], [scoped[0],dict(scoped[1],OffsetFlag="3")],
+                        [dict(scoped[0],InvestUnitID="X"),scoped[1]]):
+            try:
+                match_actual_fees(invalid,statement)
+            except EvidenceError:
+                pass
+            else:
+                raise AssertionError("unproven statement scope accepted")
     result = compare(trades, statement_rows(s, "rb2701", "TradeID"), rate, Decimal(10))
     assert result["algorithm_matches"]["per_fill_half_up"] == 2
     assert result["algorithm_matches"]["per_fill_half_even"] == 1
@@ -869,6 +999,7 @@ def settlement_availability(run, requested_day):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--day-snapshot-run",type=Path)
     parser.add_argument("--confirmation-status-run",type=Path)
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
@@ -877,6 +1008,7 @@ def main():
     parser.add_argument("--rate-scope-run", type=Path, help="summarize one read-only query-only rate comparison, including failed captures")
     parser.add_argument("--settlement-availability-run",type=Path,
                         help="check an explicit-day private settlement capture without exporting body or rows")
+    parser.add_argument("--match-exchange",choices=tuple(EXCHANGE_LABELS))
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)
     parser.add_argument("--settlement-run", type=Path)
@@ -890,6 +1022,13 @@ def main():
     try:
         if args.self_test:
             result = self_test()
+        elif args.day_snapshot_run:
+            events,day,digest=load_run(args.day_snapshot_run)
+            require(json.loads((args.day_snapshot_run/"summary.json").read_bytes()).get("query_only") is True,
+                    "DAY_SNAPSHOT_MODE")
+            result=dict(day_snapshot(events,day),events_sha256=digest)
+        elif args.match_exchange:
+            result=match_statement(args)
         elif args.settlement_readiness:
             require(not any((args.rate_scope_run, args.settlement_availability_run,
                              args.trade_run, args.rate_run, args.settlement_run, args.body,

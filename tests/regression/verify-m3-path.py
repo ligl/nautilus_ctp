@@ -17,6 +17,9 @@ PATH_TARGETS = {symbol: m3.TARGETS[symbol] for symbol in ("m2701","MA701","IF270
 PATH_TARGETS.update({"m2705":("DCE","1"), "MA705":("CZCE","1"),
                      "IF2703":("CFFEX","1"), "ps2705":("GFEX","1")})
 
+SAMPLE_TARGETS = {s:x for s,(x,_) in PATH_TARGETS.items() if s!="m2701"}
+SAMPLE_TARGETS.update(rb2701="SHFE",rb2705="SHFE",sc2701="INE",sc2702="INE")
+
 PHASES={
     "seed":(["before","seed1","seed2"],[0,1,2],["0","0"]),
     "resume":(["before","open1","close1","close2","open2"],[2,3,2,1,2],["0","1","1","0"]),
@@ -111,7 +114,7 @@ def summarize(run,source=None):
                    "remote_snapshot_atomicity":"UNPROVEN","private_stream_coverage":"UNPROVEN"})
     return result
 
-def screen_candidate(run, symbol):
+def screen_candidate(run, symbol, sample=False):
     """Pre-screen one independent candidate; no quote or admission claim."""
     raw, events, summary = m3.read_capture(run)
     require(summary["mode"] == "--read-only" and summary["status"] == "PASS"
@@ -128,7 +131,7 @@ def screen_candidate(run, symbol):
     day = days[0]
     require(isinstance(day,str) and len(day) == 8 and day.isdigit(), "SCREEN_DAY")
     datetime.strptime(day,"%Y%m%d")
-    exchange = PATH_TARGETS[symbol][0]
+    exchange = SAMPLE_TARGETS[symbol] if sample else PATH_TARGETS[symbol][0]
     def rows(kind, rid):
         group = [e for e in events if e.get("kind") == kind and e.get("request_id") == rid]
         require(group and all(e.get("domain") == "Trader" and e.get("connection") == "primary"
@@ -202,7 +205,12 @@ def screen_candidate(run, symbol):
                     margin = {k:r[k] for k in fields}
     eligible = (d.get("IsTrading")==1 and one_lot and different and available > 0 and active == frozen == special == 0
                 and target_qty == target_orders == target_trades == 0)
-    return {"status":"SCREEN_ELIGIBLE" if eligible else "SCREEN_BLOCKED",
+    if sample:
+        details=rows("position_detail",15)
+        require(all(identity(r) and r.get("TradingDay")==day for r in details),"SCREEN_DETAILS")
+    return {"status":"SAMPLE_BASELINE_ONLY" if sample else "SCREEN_ELIGIBLE" if eligible else "SCREEN_BLOCKED",
+            "min_limit_volume":d.get("MinLimitOrderVolume"),"max_limit_volume":d.get("MaxLimitOrderVolume"),
+            "is_trading":d.get("IsTrading"),
             "instrument":symbol,"exchange":exchange,"trading_day":day,
             "events_sha256":hashlib.sha256(raw).hexdigest(),
             "margin_observation":margin,"one_lot_metadata_supported":one_lot,"distinct_close_terms":different,
@@ -214,12 +222,23 @@ def screen_candidate(run, symbol):
             "remote_snapshot_atomicity":"UNPROVEN","production_admission":"NONE"}
 
 
-def carry_observation(run, source, source_sha256, symbol):
-    """Read-only observation of the exact two-lot seed; never command admission."""
-    seed = summarize(source)
-    require(seed["status"] == "PATH_OBSERVATION_ONLY" and seed["phase"] == "seed"
-            and seed["instrument"] == symbol and seed["remaining"] == 2
-            and seed["events_sha256"] == source_sha256, "CARRY_SOURCE")
+def carry_observation(run, source, source_sha256, symbol, sample=False):
+    """Read-only observation of the exact seed; never command admission."""
+    if sample:
+        report = sample_observation(source,symbol)
+        require(report["status"]=="SAMPLE_OBSERVATION_ONLY" and report["events_sha256"]==source_sha256
+                and report["sample"]["offset"]=="0" and report["sample"]["filled"]>0,
+                "CARRY_SAMPLE_SOURCE")
+        seed = report["sample"]
+        logical = 207 if seed["cancel_requested"] else 202
+        quantity, side, orders_expected = seed["filled"],seed["side"],1
+    else:
+        seed = summarize(source)
+        require(seed["status"] == "PATH_OBSERVATION_ONLY" and seed["phase"] == "seed"
+                and seed["instrument"] == symbol and seed["remaining"] == 2
+                and seed["events_sha256"] == source_sha256, "CARRY_SOURCE")
+        logical, quantity, side, orders_expected = 242,2,"long",2
+    direction = "0" if side=="long" else "1"
     _, prior, seed_summary = m3.read_capture(source)
     raw, events, summary = m3.read_capture(run)
     require(summary["mode"] == "--read-only" and summary["status"] == "PASS"
@@ -261,19 +280,21 @@ def carry_observation(run, source, source_sha256, symbol):
                 and row.get("identity_evidence") == {"broker": "MATCH", "subject_vs_login_user": "MATCH"})
 
     stable = [e["request_id"] for e in prior if e["kind"] == "m3_stable_cut"
-              and e["data"]["logical_base"] == 242]
+              and e["data"]["logical_base"] == logical]
     require(len(stable) == 1, "CARRY_SOURCE_CUT")
     base = stable[0]
     ends = [e["data"] for e in prior if e["kind"] == "test_query_cut_end" and e["request_id"] == base]
     require(len(ends) == 1 and all(ends[0].get(k) is True for k in
             ("same_session", "epoch_unchanged", "queue_and_epoch_valid")), "CARRY_SOURCE_STABILITY")
     fills = [r for r in rows(prior, "trade", base + 3) if target(r)]
-    require(len(fills) == 2 and all(scope(r, old) and r["Direction"] == "0"
-            and r["OffsetFlag"] == "0" and r["HedgeFlag"] == "1" and r["Volume"] == 1
+    require((sample or len(fills)==2) and sum(r["Volume"] for r in fills)==quantity
+            and all(scope(r, old) and r["Direction"] == direction
+            and r["OffsetFlag"] == "0" and r["HedgeFlag"] == "1" and type(r["Volume"]) is int and r["Volume"]>0
             and r.get("InvestUnitID") == "" and isinstance(r["TradeID"], str)
             and r["TradeID"].strip() for r in fills), "CARRY_SOURCE_TRADES")
     ids = {r["TradeID"] for r in fills}
-    require(len(ids) == 2, "CARRY_SOURCE_TRADE_IDS")
+    require(len(ids) == len(fills), "CARRY_SOURCE_TRADE_IDS")
+    lots = {r["TradeID"]:r["Volume"] for r in fills}
     positions, details = rows(events, "position", 11), rows(events, "position_detail", 15)
     orders, trades, accounts = rows(events, "order", 12), rows(events, "trade", 13), rows(events, "account", 10)
     require(accounts and all(scope(r, day, "AccountID") for r in accounts)
@@ -288,23 +309,25 @@ def carry_observation(run, source, source_sha256, symbol):
     frozen = sum(r["LongFrozen"] + r["ShortFrozen"] for r in positions)
     special = sum(r["CombPosition"] + r["TasPosition"] for r in positions)
     target_positions = [r for r in positions if target(r) and r["Position"] != 0]
-    require(all(r["PosiDirection"] == "2" and r["HedgeFlag"] == "1" for r in target_positions),
+    require(all(r["PosiDirection"] == ("2" if side=="long" else "3") and r["HedgeFlag"] == "1" for r in target_positions),
             "CARRY_TARGET_SIDE")
     today = sum(r["TodayPosition"] for r in target_positions)
     yesterday = sum(r["Position"] - r["TodayPosition"] for r in target_positions)
     target_details = [r for r in details if target(r) and r["Volume"] != 0]
-    matched = (len(target_details) == 2 and all(r["Volume"] == 1 and r["OpenDate"] == old
-               and r["Direction"] == "0" and r["HedgeFlag"] == "1" and r["InvestUnitID"] == ""
+    matched = (len(target_details) == len(lots) and all(r["Volume"] == lots.get(r["TradeID"]) and r["OpenDate"] == old
+               and r["Direction"] == direction and r["HedgeFlag"] == "1" and r["InvestUnitID"] == ""
                for r in target_details) and {r["TradeID"] for r in target_details} == ids)
     target_order_count = sum(target(r) for r in orders)
     target_trade_count = sum(target(r) for r in trades)
     quiet = not any(e["kind"] in ("order_update", "trade_update") for e in events)
     clean = matched and active == frozen == special == 0 and quiet
-    ready = (day > old and (today, yesterday) == (0, 2) and clean
+    ready = (day > old and (today, yesterday) == (0, quantity) and clean
              and target_order_count == target_trade_count == 0)
-    same_day = (day == old and (today, yesterday) == (2, 0) and clean
-                and target_order_count == target_trade_count == 2
-                and {r["TradeID"] for r in trades if target(r)} == ids)
+    same_day = (day == old and (today, yesterday) == (quantity, 0) and clean
+                and target_order_count == orders_expected and target_trade_count == len(lots)
+                and {r["TradeID"]:r["Volume"] for r in trades if target(r)} == lots
+                and all(r["OffsetFlag"]=="0" and r["Direction"]==direction and r["HedgeFlag"]=="1"
+                        and r["InvestUnitID"]=="" for r in trades if target(r)))
     return {"status": "CARRY_OBSERVED" if ready else "WAITING_FOR_NEW_TRADER_DAY" if same_day
             else "CARRY_BLOCKED", "seed_day": old, "trading_day": day, "instrument": symbol,
             "exchange": exchange, "today": today, "yesterday": yesterday,
@@ -372,6 +395,72 @@ def replay_observation(run,source,mode):
             "private_stream_coverage":"UNPROVEN","production_admission":"NONE"}
 
 
+def sample_observation(run,symbol):
+    raw,events,s=m3.read_capture(run)
+    require(s["mode"]=="--m3-sample" and s["settlement_confirmed"] is False
+            and not any(e["kind"] in ("settlement_confirmation","commission_settlement_confirmation_authorized")
+                        for e in events),"SAMPLE_MODE")
+    result=dict(events_sha256=hashlib.sha256(raw).hexdigest(),capture_status=s["status"],
+                status="INCOMPLETE_OBSERVATION",production_admission="NONE",settlement_verified=False,
+                insert_attempts=sum(e["kind"]=="test_insert" for e in events),
+                cancel_attempts=sum(e["kind"]=="test_cancel" for e in events))
+    if s["status"]!="PASS":
+        return result
+    def records(kind):
+        return [e["data"] for e in events if e["kind"]==kind and e.get("data") is not None]
+    marker,=records("m3_sample_result")
+    before,after=records("m3_mixed_cut")
+    first,last=records("commission_rate")
+    intent,=records("m3_sample_intent")
+    insert,=records("test_insert")
+    require(marker["instrument"]==symbol and marker["exchange"]==SAMPLE_TARGETS[symbol]
+            and s["orders_submitted"]==result["insert_attempts"]==1
+            and result["cancel_attempts"]==int(marker["cancel_requested"])
+            and marker["side"] in ("long","short") and intent["side"]==marker["side"]
+            and marker["offset"] in (("0","3","4") if marker["exchange"] in ("SHFE","INE") else ("0","1"))
+            and insert["Direction"]==("0" if (marker["side"]=="long")==(marker["offset"]=="0") else "1")
+            and insert["ExchangeID"]==marker["exchange"] and insert["TradingDay"]==marker["trading_day"]
+            and intent["before"]==[before["today"],before["yesterday"]]
+            and intent["source_sha256"]==marker["source_sha256"]
+            and marker["quantity"]==insert["VolumeTotalOriginal"] and marker["quantity"] in (1,2)
+            and insert["CombOffsetFlag"]==marker["offset"] and insert["InstrumentID"]==symbol
+            and marker["rate_unchanged"]==(first==last) and before["label"]=="before" and after["label"]=="after"
+            and all(e.get("error_id") in (None,0) for e in events),"SAMPLE_SCOPE")
+    return dict(result,**sample_deltas(marker,before,after,first))
+
+
+def sample_deltas(marker,before,after,rate):
+    fills=after["fill"]
+    offset=marker["offset"]
+    filled=marker["filled"]
+    require(sum(f["quantity"] for f in fills)==filled and 0<=filled<=marker["quantity"]
+            and all(f["quantity"]>0 and dec(f["price"])>0 and f["offset"]==offset for f in fills),
+            "SAMPLE_FILL")
+    changes=[after[k]-before[k] for k in ("today","yesterday")]
+    require((changes==[filled,0] if offset=="0" else changes==[-filled,0] if offset=="3"
+             else changes==[0,-filled] if offset=="4"
+             else offset=="1" and sum(changes)==-filled and max(changes)<=0),"SAMPLE_PHYSICAL")
+    delta=dec(after["account_commission"])-dec(before["account_commission"])
+    result=dict(status="SAMPLE_OBSERVATION_ONLY",sample=marker,physical_change=changes,
+                account_commission_delta=str(delta),fee_allocation="UNPROVEN",fill_count=len(fills),
+                partial=0<filled<marker["quantity"],rate_effective_time="UNPROVEN")
+    if not fills or not marker["rate_unchanged"]:
+        return result
+    candidates=[]
+    # Enumerate allocations per execution without inferring a time order from TradeID.
+    from itertools import product
+    for today in product(*(range(f["quantity"]+1) if offset=="1" else [f["quantity"] if offset=="3" else 0]
+                           for f in fills)):
+        amount=Decimal(0)
+        for f,n in zip(fills,today):
+            for tier,q in (("Open" if offset=="0" else "Close",f["quantity"]-n),("CloseToday",n)):
+                a,b=dec(rate[tier+"RatioByMoney"]),dec(rate[tier+"RatioByVolume"])
+                require(min(a,b)>=0,"INVALID_RATE")
+                amount+=q*(dec(f["price"])*marker["multiplier"]*a+b)
+        candidates.append(dict(today_per_fill=today,raw=str(amount),account_residual=str(delta-amount)))
+    return dict(result,fills=fills,candidates=candidates)
+
+
 def carry_self_test():
     # Exercise the actual observer with bounded in-memory wire captures.
     # This is a parser/decision test, not an SDK or venue observation.
@@ -421,6 +510,24 @@ def carry_self_test():
             assert r["status"] == expected, r["status"]
             assert "TradeID" not in json.dumps(r)
     check(details)
+    # One short two-lot execution must stay one two-lot detail on rollover.
+    common_short = dict(common,InstrumentID="sc2701",ExchangeID="INE")
+    sell = scoped(old,**common_short,Direction="1",OffsetFlag="0",Volume=2,TradeID="S")
+    rollover = [dict(prior[0],request_id=202,data={"logical_base":202}),dict(prior[1],request_id=202),
+                *query("trade",205,[sell])]
+    short = dict(position,**common_short,PosiDirection="3")
+    detail = scoped(day,**common_short,OpenDate=old,TradeID="S",Volume=2,Direction="1")
+    marker = dict(trading_day=old,exchange="INE",offset="0",filled=2,side="short",cancel_requested=False)
+    for qty in (1,2):
+        es = [dict(kind="login",domain="Trader",data={"TradingDay":day}),
+              dict(kind="test_private_flow_configuration",data={"private_mode":"QUICK"}),
+              *query("position",11,[short]), *query("position_detail",15,[dict(detail,Volume=qty)]),
+              *query("order",12,[]), *query("trade",13,[]), *query("account",10,[account])]
+        with patch(__name__+".sample_observation",return_value=dict(status="SAMPLE_OBSERVATION_ONLY",
+                sample=marker,events_sha256=digest)), patch.object(m3,"read_capture",
+                side_effect=[(b"source",rollover,sdk),(b"obs",es,summary)]):
+            status=carry_observation("obs","source",digest,"sc2701",True)["status"]
+            assert status==("CARRY_OBSERVED" if qty==2 else "CARRY_BLOCKED")
     check([details[0],dict(details[1],TradeID="unrelated")], expected="CARRY_BLOCKED")
     check([details[0],dict(details[1],InvestUnitID="X")], expected="CARRY_BLOCKED")
     check(details, pos=dict(position,TodayPosition=1), expected="CARRY_BLOCKED")
@@ -487,6 +594,25 @@ def self_test():
               {"phase":"finish","rates":rates,"multiplier":10})
     assert r[0]["cumulative_quota_before"]==0 and r[0]["recursive_quota_before"]==1
     assert r[1]["recursive_quota_before"]==0
+    for offset,change in (("0",[1,0]),("1",[0,-1]),("3",[-1,0]),("4",[0,-1])):
+        marker=dict(offset=offset,filled=1,quantity=2,multiplier=10,rate_unchanged=True)
+        before=dict(today=1,yesterday=1,account_commission="1")
+        after=dict(today=1+change[0],yesterday=1+change[1],account_commission="1.1",
+                   fill=[dict(offset=offset,quantity=1,price="100")])
+        report=sample_deltas(marker,before,after,rates)
+        assert report["partial"] and len(report["candidates"])==(2 if offset=="1" else 1)
+    # The physical debit is two yesterday lots, regardless of the price
+    # chosen for a one-lot CloseToday fee hypothesis.
+    first=dict(today=1,yesterday=2,account_commission="0")
+    split=dict(today=1,yesterday=0,account_commission="1.31",fill=[
+        dict(offset="1",quantity=1,price="100"),dict(offset="1",quantity=1,price="101")])
+    marker=dict(offset="1",filled=2,quantity=2,multiplier=10,rate_unchanged=True)
+    differential=dict(rates,CloseTodayRatioByMoney="0.001")
+    result=sample_deltas(marker,first,split,differential)
+    assert result["physical_change"]==[0,-2] and result["fill_count"]==2
+    assert [c["today_per_fill"] for c in result["candidates"] if dec(c["account_residual"])==0]==[(0,1)]
+    marker["rate_unchanged"]=False
+    assert "candidates" not in sample_deltas(marker,first,split,differential)
     carry_self_test()
     screen_self_test()
     assert len(PATH_TARGETS) == 8
@@ -500,19 +626,24 @@ if __name__=="__main__":
     p.add_argument("run",type=Path,nargs="?")
     p.add_argument("--source",type=Path)
     p.add_argument("--replay",choices=("QUICK","RESTART"))
+    p.add_argument("--sample",choices=tuple(SAMPLE_TARGETS))
+    p.add_argument("--sample-carry",choices=tuple(SAMPLE_TARGETS))
+    p.add_argument("--sample-observe",choices=tuple(SAMPLE_TARGETS))
     p.add_argument("--screen", choices=tuple(PATH_TARGETS))
     p.add_argument("--carry-observation", choices=tuple(PATH_TARGETS))
     p.add_argument("--source-sha256")
     a=p.parse_args()
     try:
-        r = (self_test() if a.self_test else screen_candidate(a.run,a.screen) if a.screen
+        r = (self_test() if a.self_test else sample_observation(a.run,a.sample) if a.sample
+             else carry_observation(a.run,a.source,a.source_sha256,a.sample_carry,True) if a.sample_carry
+             else screen_candidate(a.run,a.sample_observe,True) if a.sample_observe else screen_candidate(a.run,a.screen) if a.screen
              else carry_observation(a.run,a.source,a.source_sha256,a.carry_observation)
              if a.carry_observation else replay_observation(a.run,a.source,a.replay) if a.replay else summarize(a.run,a.source))
     except (OSError,ValueError,TypeError,KeyError,IndexError,ArithmeticError) as error:
         r={"status":"BLOCKED_INVALID_OR_MISSING_CAPTURE","production_admission":"NONE"}
-        if a.carry_observation or a.screen:
+        if a.carry_observation or a.sample_carry or a.screen or a.sample_observe or a.sample:
             # Only fixed internal diagnostic labels, not raw exception messages.
             label = str(error)
-            r["reason"] = label if label.startswith(("CARRY_","SCREEN_")) and label.isascii() and label.replace("_","").isalpha() and label.isupper() else "EVIDENCE_READ_OR_SCHEMA_ERROR"
+            r["reason"] = label if label.startswith(("CARRY_","SCREEN_","SAMPLE_")) and label.isascii() and label.replace("_","").isalpha() and label.isupper() else "EVIDENCE_READ_OR_SCHEMA_ERROR"
     print(json.dumps(r,indent=2))
-    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY","SCREEN_ELIGIBLE") else 2)
+    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY","SCREEN_ELIGIBLE","SAMPLE_BASELINE_ONLY","SAMPLE_OBSERVATION_ONLY") else 2)

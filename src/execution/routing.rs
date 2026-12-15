@@ -1136,6 +1136,7 @@ mod tests {
     #[test]
     fn six_market_fee_matrix_projects_standard_fill_reports() -> Result<()> {
         use crate::common::parse::{CtpInstrument, parse_future};
+        use nautilus_execution::reconciliation::reconcile_fill_report;
         let day = "20261201";
         let at = native_facts::event_time(day, "09:05:00")?;
         let executed = native_facts::event_time(day, "09:01:00")?;
@@ -1202,6 +1203,21 @@ mod tests {
                         assert_eq!(fills[0].instrument_id, id);
                         assert_eq!(fills[0].commission,
                             Money::from_decimal_exact(expected.parse()?, Currency::CNY())?);
+                        let event = reconcile_fill_report(&cache.order(&owner).unwrap(), &fills[0],
+                            &definition, at, false).context("Core did not reconcile new fill")?;
+                        cache.update_order(&event)?;
+                        // The reconciled event has no adapter info. Scoped native
+                        // identities must recover the original fee without rates.
+                        let restored = reports::independent_fill_reports(
+                            &rows, day, at, &cache, ClientId::from("CTP"), account, None,
+                            None, reports::FillScope::ValidatedMass)?;
+                        assert_eq!(restored.len(), 1);
+                        assert_eq!(restored[0].commission, fills[0].commission);
+                        let order = cache.order(&owner).unwrap();
+                        assert!(reconcile_fill_report(&order, &restored[0], &definition, at, false).is_none());
+                        assert_eq!(order.filled_qty(), Quantity::from(2));
+                        assert_eq!(order.trade_ids().len(), 1);
+                        assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fills[0].commission));
                     }
                 }
             }

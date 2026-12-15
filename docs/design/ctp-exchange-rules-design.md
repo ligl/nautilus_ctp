@@ -626,3 +626,119 @@ e7aa212 修补 §48 备选合约在 simnow.rs 外层 order_experiment gate 未�
 691497e/5fe1e07 新增 tests/regression/run-m3-fee-survey.py。候选数 SHFE8、INE7、DCE10、CZCE9、CFFEX8、GFEX8，共50；每所2个独立申报费 probe，共12。逐次独立只读进程、明确第一套端点和 orders_enabled=false、清除继承 CTP_ 开关；不确认结算、无交易。检查 SDK pin、summary 和完整 native query、实际 Trader 日、精确 futures 定义、InvestorID 关系、scope、提交 marker、六费率字段和四个独立 order rate 字段；每次保留本机日志与 capture/hash、更新私有 survey.json。按每所/实际日/offset 分类 MONEY/VOLUME/MIXED/ZERO 并列出不同 product/contract；空响应不是零也不是不适用。申报费 probe 与普通费率 probe 独立，前者失败不能否定另一已验 capture。两次连续缺登录即停止，保留部分结果；可 --exchange/--kind/--only 明确补缺，不自动重试；--review DIRECTORY ... 离线重读原始证据、核对已记录 hash 并按真实日合并，不连接。缺失/异常数据按 UNPROVEN 或 NO_COMPLETE_CAPTURE 保留，不宣称全挂牌清单或费率有效期；两会话账户关联仍非密码学证明。六所 synthetic self-test 包含四数值类型、无效数值、跨合约拒绝、完整空回包及正 order fee，非 Core fixture 亦非实证。上述候选尚待本机编译、自测、实际采集。当前仅第一批50候选，不能宣称全品种普查完成。
 
 原 m2701 两手 seed 继续保留，实际日 20261215 后续 observe/resume/finish 不因新普查而取消。其他新样本必须先根据实际普查结果选择不同 fee mode/offset/主备，并考虑资金、流动性、隔离账户与实际日切窗口。明确 SHFE/INE dated/长短、多手、真实结算和 Core 费用模式验收仍缺实现/实证；不自动 seed，不开放生产发送。
+
+## 51. 六所分层复核与采样排程（2026-12-15）
+
+### 51.1 规则台账
+
+以下每行限期货和列明品种。RULE_VERIFIED 只用于能核到原文的特定历史条款。转载、汇总和参数页用于发现冲突，仍需原件、后续修订链、账户类别和客户费率通知。不得按网页发布日期切换客户费率。六所当日完整规则链、实际客户协议均 UNPROVEN。
+
+| 所 | 成交费条款与冲突 | 独立申报事件与适用范围 |
+|---|---|---|
+| SHFE | [上期发〔2024〕186号](https://www.shfe.com.cn/publicnotice/notice/202405/t20240529_801782.html) 的历史适用条件 RULE_VERIFIED。5 月 31 日起 rb/hc 除 1、5、10 月外普通及平今按万分之 0.2，交割月前第二月首交易日起万分之一。不能据此推 rb2701。 | [177号转发](https://www.glqh.com/jygg/45975.jhtml) 6 月 3 日交易日起调整，[后续公告](https://www.shfe.com.cn/publicnotice/notice/202407/t20240719_802019.html) 按合约核对。 |
+| INE | SC 依次查 [29号](https://www.shfe.com.cn/publicnotice/notice/202603/t20260309_830635.html)、[61号](https://www.shfe.cn/publicnotice/notice/202605/t20260515_831715.html)、[79号](https://www.shfe.cn/publicnotice/notice/202606/t20260623_832255.html)，2026-03-11、05-19、06-25 起的各次调整。最后一项含 SC2701、02 平今免收，历史条款 RULE_VERIFIED。[12 月参数线索](https://chinaexchangecirculars.com/zh/parameters/ine/sc/) 平今 10 与仿真 0 冲突。 | [2024-06-03 起申报费](https://www.shfe.com.cn/publicnotice/notice/202405/t20240522_801754.html)，[规则](https://www.ine.cn/regulation/ineregulation/rules/202610/t20261012_833676.html) 区分申报和撤单。 |
+| DCE | [豆粕参数线索](https://www.9qihuo.com/shouxufei/m) m2705 每手 1.5，缺 m2701 当日原始通知。 | [大商所发〔2024〕241号转载](https://www.jyqh.com.cn/uploads/202405/23/240523051102562.pdf)，2024-06-03 起分合约按日分档，m 须核最新表及客户范围。 |
+| CZCE | [郑商函526号转发](https://www.yhqh.com.cn/col420/11119.html) 2023-07-19 夜盘 MA 两档万分之一，[MA701 参数](https://chinaexchangecirculars.com/zh/parameters/czce/ma/) 与仿真按手差档不一致。 | [调整通知转载](https://www.jtqh.cn/index.php/qtnr/xwggxq/249.html) 2024-05-31 夜盘起，MA 不借用 m 的档价。 |
+| CFFEX | [中金所发〔2023〕16号转载](https://www.ccbfutures.com/main/a/20230317/60122.shtml) 2023-03-20 起 IF/IH/IC/IM 平今万分之 2.3，仿真 IF 万分之 3.45。 | [2026年23号转载](https://www.hxqh.com/htmls/notice/20260506/ab66ade7913a47f38700103fd9a82d27.html)，6 月 1 日起按合约日汇总报撤（含市价、FAK、FOK），跨会员和实控合并，信息量除以有成交的报单数再减一，无成交分母取一，结算收取。 |
+| GFEX | [调整报道](https://news.smm.cn/news/103992555) 2026-07-09 起 PS2607 至 2706 普通/平今万分之 1/2.5，LC 万分之 1.6/3.2，与仿真不符。 | [PS 上市通知转发](https://www.hicend.com.cn/Pc/CustomerService/CompanyAnnouncement/12779) 2024-12-26 起按日，无成交走高比率档，可次日收取。 |
+
+[2026-09-01 六所辅表](https://www.scqh.com.cn/upload/files/base/j/t/714.pdf) 只作为 test-m3-declaration-fees.py 的离线假设。各档按增量条数计，以下金额对依次为申报成交比 ≤2 和 >2 的元/条。
+
+| 合约族 | 免费条数 | 后续各档上限与金额对 |
+|---|---:|---|
+| rb | 4000 | 8000 1.5/3，40000 7.5/15，以上 25/50 |
+| sc | 4000 | 8000 1.5/3，40000 7.5/15，以上 25/50 |
+| m | 4000 | 8000 0/3，以上 6/15 |
+| MA | 4000 | 8000 0/3，以上 7.5/15 |
+| IF | 2000 | 4000 0/2，8000 4/6，以上 6/8 |
+| ps | 4000 | 8000 0/1，以上 2/5 |
+
+逐所均须再核客户合并、套保/做市豁免、撤余量、柜台拒绝与交易所拒绝是否纳入、计费日及收取日。不能把本地拒绝计成交易所信息量。严禁冲击真实门槛。6.7.13 ReqQryInstrumentOrderCommRate 只有 BrokerID、InvestorID、InstrumentID 选择器。返回另看交易所、投资单元、投资者范围、套保标志和 OrderCommByVolume、OrderActionCommByVolume、OrderCommByTrade、OrderActionCommByTrade。§38 IF2701 返回 IF 全体、空所、投机行 0/0/1/1，保留产品级事实。其适用关系、事件单位和与梯度的对应均未证。其他五所该查询 NO_SAMPLE。
+
+### 51.2 成交费 72 格与实际费用证据
+
+每格第一层 R 为 RATE_OBSERVED，N 为 NO_SAMPLE。第二层 I 为 INTRADAY_OBSERVED，指观察到账户差分，星号表示有残差，问号表示无法区分等价档。无 I 的格子盘中归因 UNPROVEN。普通市场平今列 I 指纯今仓 offset 1 与该候选比较，不能推广成交易所接受 offset 3。平昨无第四组原生费率，显式 4 以 Close 档作离线候选，实证另列。每格分别继承 §51.1 的规则和客户证据限制、第一套普查 BLOCKED（未授权）、最终结算 BLOCKED（缺对应正文）、实际标准消费者 UNPROVEN。离线层见 §51.4。不因缺样本标 NOT_APPLICABLE 或 SIM_UNSUPPORTED。
+
+| 所 | 档 | 按额 | 按手 | 同档双正 | 双零 |
+|---|---|---|---|---|---|
+| SHFE | Open | RI* | N | N | N |
+| SHFE | Close | R | N | N | N |
+| SHFE | CloseToday | RI*? | N | N | N |
+| INE | Open | N | RI | N | N |
+| INE | Close | N | R | N | N |
+| INE | CloseToday | N | N | N | RI |
+| DCE | Open | N | RI | N | N |
+| DCE | Close | N | R | N | N |
+| DCE | CloseToday | N | RI | N | N |
+| CZCE | Open | N | RI | N | N |
+| CZCE | Close | N | R | N | N |
+| CZCE | CloseToday | N | RI | N | N |
+| CFFEX | Open | RI* | N | N | N |
+| CFFEX | Close | R | N | N | N |
+| CFFEX | CloseToday | RI* | N | N | N |
+| GFEX | Open | RI* | N | N | N |
+| GFEX | Close | R | N | N | N |
+| GFEX | CloseToday | R | N | N | RI* |
+
+可复算来源为 run-m3-fee-survey.py --historical，第二套 20261211 请求 16 的 9 个有效观察，8 个合约，19 格，余 53 格无样本。以下 events SHA256 前缀只定位费率，同合约成交另见 §32、35–39、43。
+
+| 合约 | Open / Close / CloseToday | 前缀 |
+|---|---|---|
+| rb2701 | 额 0.0001 同档 | 3bdbfa593a8c |
+| sc2701 | 手 20/20/0 | aba1cfaf10b4 |
+| m2701 | 手 0.2/0.2/0.1 | 13b5c0ebfcd3 |
+| MA701 | 手 2/2/6 | 2af866f301ee |
+| IF2701 | 额 0.000023/0.000023/0.000345 | 701d7d2f0995、d4d6f0f5273d |
+| si2701 | 额 0.0001 同档 | b792216092ef |
+| ps2701 | 额 0.0001/0.0001/0 | ca59e5979243 |
+| lc2701 | 额 0.00008 同档 | 6d8020f025ff |
+
+### 51.3 实物、委托与恢复
+
+I 同上，按行限已有合约。日内均有投机多仓、一手、纯今，工作单为单笔无成交、冻结非零、撤后释放。最后列是对应报单和撤单两段账户差，零也不能排除结算收费。
+
+| 所 | 开/实际平 | 账户差 CNY | 单工作单冻结/释放 | 报/撤 |
+|---|---|---|---|---|
+| SHFE | I 0/3 | rb2701 一手 3.041/约3.040，两手 6.082/约6.080 | I rb2709 | 0/0 |
+| INE | I 0/3 | 20/0 | I sc2701 | 0/0 |
+| DCE | I 0/1 | 0.2/0.1 | I m2701 | 0/0 |
+| CZCE | I 0/1 | 2/6 | I MA701 | 0/0 |
+| CFFEX | I 0/1 | 28.23378/约409.4574 | I IF2701 | 1/1 |
+| GFEX | I 0/1 | 9.9275/0.005 | I ps2701 | 0/0 |
+
+SHFE 另核 56a864ac4372，20261211，rb2701 买开 3036、卖平今 3035，一手与两手各一轮，两手单各有一条两手成交，金额与按额候选相差约每手 0.005。该样本已覆盖单笔多手，未覆盖分批成交。其余五所同类单笔多手 NO_SAMPLE。
+
+六行各自未闭合的列如下，离线覆盖不能改写实证列。
+
+- NO_SAMPLE 为持空头的同组实验、单笔多手分批成交、多个同时工作、部分成交撤余、超可平量柜台拒绝和拒单收费。DCE 另有两次一手建仓，不能充当一单两手。IF 平仓仓位差约 408.4574，账户多约 1。ps 平今原生零与盘中半分并存，两者不作固定加收解释。
+- UNPROVEN 为纯昨、混仓、SHFE/INE 显式 4、其他四所普通平的扣减顺序及计费额度、同日重连逐合约一致性。旧 QUICK/RESTART 只证明相应流样本。其他市场的显式 3/4 和沪能普通 1 只做离线准入反例，不主动制造拒单。
+- BLOCKED 为实际跨交易日恢复、进程重启后历史金额、最终结算和真实 Cache 恢复链。日切只认 Trader TradingDay。第一套 m2701 两笔一手 3117、累计 0.4，最近观察仍 20261215，明细匹配、今 2 昨 0，保留原样。TTS 不动。
+
+### 51.4 标准消费者边界
+
+锁定 Nautilus 663695d 的 common/clients/execution.rs、live 的 execution manager 与 execution/reconciliation/orders.rs 中 reconcile_fill_report 是验收入口。原生 Trade 没有逐笔 Commission，Position 与 Account 为不同口径累计数。不能从两次登录的费率相同推出期间恒定。缺原费用时不能用当前费率回填，无法构造可信的必填 Money 时保留报告覆盖缺口。独立申报费也不能写进 FillReport。Reported Account 可保留柜台快照，但其余额变化不提供独立费用事件的归属。
+
+- 六所每格均有 CORE_FIXTURE_PASS，限 six_market_fee_matrix_projects_standard_fill_reports 在两套 ABI 下各 192 组，逐格离线范围为双方向、两手、四种金额模式、按原生费率字段投影到标准 FillReport。每组先断言缺费率不可构造新报告，再经 reconcile_fill_report、Cache.update_order，撤去费率后按原成交重建，复报无新事件、累计成交两手、仅一条交易 ID、佣金与原值一致。普通平在无法证明额度时只测同档可表达情形，显式平昨用 Close 档，显式平今用 CloseToday 档。不同档的普通混平、未知原费用、新旧费率交界不在这项结论内。
+- OrderStatusReport 表达订单状态和量，PositionStatusReport 表达方向与量，均不能独立恢复逐笔费用和今昨计费额度。物理可平和委托冻结按 src/execution/inventory.rs 的双向测试独立验收。用已有标准 LiveNode、Reported Account、Portfolio 和持久化场景验证相应接口，不能把专项计数填入 72 格。未在线跑标准 ExecutionClient，实际跨日重启、Portfolio 差分和同笔重放的最终结算仍需另证。
+- 对账以原交易日完整成交查询、原订单/成交身份和当日已存费用为基线。先保留 Cache，重启后比较订单累计成交、仓位方向与数量、账户报告及 Portfolio，再重复同一批回报，检查数量、Money、交易 ID 集合不变。跨日同号先验交易所、合约、账户、原始交易日和归属。流覆盖、查询稳定、历史身份、金额和 Core 应用分别出结论。不得为绕过差异重写 Core 或另存一套经济账。
+
+### 51.5 第一套实验排程（未授权）
+
+[申万期货 2026-07-03 口径](https://funds.sywgqh.com.cn/Pc/Customer_Service/Help_center/jsjg/124301.html) 区分沪能可选今昨、大连同编码同合约先开后平、郑广分档，不能导出全部扣减算法。结合[外部切片及规则研究](../architecture/exchange-rules-study.md)，DCE/CZCE 的昨今今扣减与今今昨收费是待复现的分离反例。以下假说独立验算，每项主备互换前均核实合约、持仓和资金，不能把同品种两个月当作两种收费规则。
+
+| 所 | 主 / 独立月备选 | 隔夜目标与判别 |
+|---|---|---|
+| SHFE | rb2701 / rb2705 | 选一空 2，隔日再空 1，显式 3、4 各自核桶。等价费用不区分档，另筛差档品种。 |
+| INE | sc2702 / sc2701 | 选一空 2，隔日再空 1，先 4 后 3，分别验证普通费与平今免收候选。 |
+| DCE | m2701 / m2705 | 已有多 2 锁定，只做原路径观察、续测和收尾。备选留给空仓多手、差档与昨优先对照。 |
+| CZCE | MA701 / MA705 | 多 2，区别先开先平与当日开仓计费额度。 |
+| CFFEX | IF2701 / IF2703 | 多 2，分别比较先开先平、两种额度模型和独立报撤影响。保证金不足则保留缺口。 |
+| GFEX | ps2701 / ps2705 | 多 2，比较按物理扣减与计费额度，平今候选零和半分残差分列。 |
+
+按本仓库 config/calendar 六所 schedule.toml，日盘连续交易交集为北京时间 09:30–10:15、10:30–11:30、13:30–15:00。计划留出开收盘及故障核实时间，09:35–10:00 先处理留样，10:35–11:15 验证普通平，13:35–14:30 显式平仓和检查余量。不得跨休市盲跑。结合[螺纹钢标准合约](https://tsite.shfe.com.cn/jrysp/46/19.pdf)、[原油合约](https://www.ine.cn/products/futures/energyandchemical/sc_f/)、[甲醇细则](https://www.czce.com.cn/cn/uploadfile/2024/02/07/20240207154824122.pdf)、[多晶硅手册](https://www.gfex.com.cn/gfex/djgcpjt/202412/8d772a1c60c7412fa9de15ed228db70c/files/52ded080cb7640d8bc2a969f17ee7dbd.pdf#page=27) 核条款。sc2701 最后交易日 2026-12-31，先筛 02。郑商所[2026 年第 171 号适用条款](https://www.czce.com.cn/cn/content_file/flfg/zcjywgz/pzxz/2026/11/c82b1ca79d25459bb3536cf5693c6a22.pdf) 自 2711 及以后，不能倒套 MA701。
+
+1. 只读许可后先核第一套登录日、结算确认状态、留样与未完成订单，再分所抓目录及深度，优先差档、成交活跃、可兼容原生限价量的主备。用精确成交费率、独立报撤行、保证金、交易状态、双边价量、涨跌停与过期日复筛。交易窗口只用已核实的品种交易日历及实际连续交易阶段，优先六所日盘交集，夜盘不假设 IF 参与。无有效报价、临交割限制或最小量超上限均换独立备选。非白名单品种只读。
+2. 仅在独占账户、授权范围和资金预算明确后制定下单清单。默认一所一主，含留样最多隔夜 12 手。若需主备同时留样，另列预算，最多 12 个合约各 2 手，串行混仓峰值另加 2 手。手数不能代替金额。每合约每方向按核实的保证金基价上界 × 乘数 × 绝对金额率 + 按手保证金，再乘该阶段最大持仓及未成交开仓量。对所有合约求和，不计组合抵扣，另预留手续费、申报费、价格变动及操作安全余量。相对费率须先取得基准。按既有占用与可用资金核增量，禁止重复扣减已冻结资金。缺任一上界或资金授权则金额预算 BLOCKED，不能下单。
+3. 日内先在不留仓的独立月份测反向开平和多手成交。只记录自然部分成交，撤余量后复核释放。每一条命令前重做只读基线。留仓日先保存各腿成交、明细、账户和稳定查询，原生一单多手保留每个 TradeID。隔夜前复查全账户，无归属不明委托。若 m2701 已日切，先按原计划独立处理，不为集齐其余目标而重复建仓或擅自延长。
+4. 日切后先对全部样本只读核身、核昨仓及重置量，取前日结算。普通路径逐合约完成 resume（开、平、平、开）→ QUICK/RESTART → finish（平、平），每步一手。比较累计与递推可计今额度，最后两腿区分。每个合约闭合后才开始下一个。显式路径和短仓路径用独立单步实验，混仓前先证原仓身份。平仓后核余量与原始预期，再取全日完整成交快照，下一结算可用时核正文。最终结算可能晚于本次日切。
+5. 发单状态不明、非目标变化、归属或资金不明立即停写，先独立查询，不重发、不自动清理。回放失败时只有在证明未发后续单且状态仍符合原检查点、另有明确许可时才可选经济路径。无正文照常保留其他分层证据。所有采集保留原始字节、SHA256、请求/终结、SDK/绑定身份、Trader 日和会话、精确选择器、前后费率、逐笔、私有流与稳定/丢弃截面。明细、凭据、SDK、正文和账户数据只存私有目录。

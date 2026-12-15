@@ -312,22 +312,28 @@ impl MdSpi for MdCallbacks {
         );
     }
     fn on_rtn_depth_market_data(&mut self, tick: Option<&CThostFtdcDepthMarketDataField>) {
-        self.0.emit("quote_snapshot", None, None, None, tick.map(|t| json!({
-            "InstrumentID":text(&t.InstrumentID),"ExchangeID":text(&t.ExchangeID),
-            "TradingDay":text(&t.TradingDay),"ActionDay":text(&t.ActionDay),
-            "UpdateTime":text(&t.UpdateTime),"UpdateMillisec":t.UpdateMillisec,
-            "BidPrice1":t.BidPrice1.to_string(),"AskPrice1":t.AskPrice1.to_string(),
-            "BidVolume1":t.BidVolume1,"AskVolume1":t.AskVolume1,
-            "UpperLimitPrice":t.UpperLimitPrice.to_string(),"LowerLimitPrice":t.LowerLimitPrice.to_string(),
-            "LastPrice":t.LastPrice.to_string(),"Volume":t.Volume,"Turnover":t.Turnover.to_string(),
-            "OpenPrice":t.OpenPrice.to_string(),"HighestPrice":t.HighestPrice.to_string(),
-            "LowestPrice":t.LowestPrice.to_string(),"ClosePrice":t.ClosePrice.to_string(),
-            "SettlementPrice":t.SettlementPrice.to_string(),"OpenInterest":t.OpenInterest.to_string(),
-            "PreSettlementPrice":t.PreSettlementPrice.to_string(),"PreClosePrice":t.PreClosePrice.to_string(),
-            "PreOpenInterest":t.PreOpenInterest.to_string()
-        })));
+        self.0.emit("quote_snapshot", None, None, None, tick.map(depth_data));
     }
 }
+
+#[cfg(not(feature = "localctp"))]
+fn depth_data(t: &CThostFtdcDepthMarketDataField) -> Value {
+    json!({
+        "InstrumentID":text(&t.InstrumentID),"ExchangeID":text(&t.ExchangeID),
+        "TradingDay":text(&t.TradingDay),"ActionDay":text(&t.ActionDay),
+        "UpdateTime":text(&t.UpdateTime),"UpdateMillisec":t.UpdateMillisec,
+        "BidPrice1":t.BidPrice1.to_string(),"AskPrice1":t.AskPrice1.to_string(),
+        "BidVolume1":t.BidVolume1,"AskVolume1":t.AskVolume1,
+        "UpperLimitPrice":t.UpperLimitPrice.to_string(),"LowerLimitPrice":t.LowerLimitPrice.to_string(),
+        "LastPrice":t.LastPrice.to_string(),"Volume":t.Volume,"Turnover":t.Turnover.to_string(),
+        "OpenPrice":t.OpenPrice.to_string(),"HighestPrice":t.HighestPrice.to_string(),
+        "LowestPrice":t.LowestPrice.to_string(),"ClosePrice":t.ClosePrice.to_string(),
+        "SettlementPrice":t.SettlementPrice.to_string(),"OpenInterest":t.OpenInterest.to_string(),
+        "PreSettlementPrice":t.PreSettlementPrice.to_string(),"PreClosePrice":t.PreClosePrice.to_string(),
+        "PreOpenInterest":t.PreOpenInterest.to_string()
+    })
+}
+
 fn login_data(l: &CThostFtdcRspUserLoginField) -> Value {
     json!({"account_alias":"A","TradingDay":text(&l.TradingDay),"FrontID":l.FrontID,"SessionID":l.SessionID,"MaxOrderRef":text(&l.MaxOrderRef)})
 }
@@ -569,6 +575,11 @@ impl TraderSpi for TraderCallbacks {
             info,
             action.map(|a| json!({"OrderRef":text(&a.OrderRef)})),
         );
+    }
+    #[cfg(feature="simnow")]
+    fn on_rsp_qry_depth_market_data(&mut self, row: Option<&CThostFtdcDepthMarketDataField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
+        self.0.emit("survey_depth", Some(id), Some(last), info, row.map(depth_data));
     }
     fn on_rsp_qry_instrument(
         &mut self,
@@ -1399,7 +1410,7 @@ fn prepare_run(profile: &TransportProfile) -> Result<PathBuf> {
 fn order_experiment(mode: &str) -> bool {
     (cfg!(feature = "simnow") && matches!(mode, "--commission-test" | "--m3-commission-test"
         | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test"
-        | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish")) || matches!(
+        | "--m3-sample" | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish")) || matches!(
         mode,
         "--strategy-bridge-test"
             | "--strategy-bridge-restart"
@@ -1486,6 +1497,10 @@ fn run_collector(
             "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
     }
     let run_dir = prepare_run(&profile)?;
+    #[cfg(feature = "simnow")]
+    if survey.is_some() {
+        println!("Survey directory: {}", run_dir.display());
+    }
     let explicit_body = env::var_os("CTP_SETTLEMENT_BODY_PATH");
     let run_body = env::var("CTP_CAPTURE_SETTLEMENT_BODY").as_deref() == Ok("1");
     ensure!(
@@ -1688,7 +1703,7 @@ fn run_collector(
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
             let commission_experiment = matches!(mode, "--commission-test" | "--m3-commission-test"
                 | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test"
-                | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish");
+                | "--m3-sample" | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish");
             let commission_confirm = commission_experiment
                 && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
             if cfg!(feature = "simnow") && order_experiment(mode)

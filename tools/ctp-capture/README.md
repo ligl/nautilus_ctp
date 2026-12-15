@@ -268,6 +268,25 @@ Only with explicit authorization for the isolated second SimNow account: `bash t
 
 Prefer the independent path trial when explicitly authorized to carry TWO simulated long lots on one selected contract in the first SimNow environment. Run `bash tests/regression/run-m3-path.sh --seed --confirm-settlement m2701 FIRST_LOCAL.toml`; preserve Capture path and events_sha256. On a genuinely later Trader day run `--resume --confirm-settlement m2701 FIRST_LOCAL.toml SEED_RUN SHA256` with the same script. It opens one, closes twice, opens one, then leaves two simulated lots. Within THAT SAME Trader day use `--finish --confirm-settlement m2701 FIRST_LOCAL.toml RESUME_RUN SHA256`. Two read-only QUICK/RESTART sessions precede the final independent QUICK session; the latter verifies source snapshot and current native facts before closing the two remaining lots. No automatic retry, no automatic cleanup on ambiguous failure. Share only observation.json and QUICK/RESTART.json. Four eligible targets m2701/MA701/IF2701/ps2701. This is an evidence candidate; not an effective fee schedule, server coverage, or production admission. Existing one-lot mixed modes remain unchanged.
 
+#### M3 六所只读普查、单步委托及结算核对
+
+先读[六所排程和证据矩阵](../../docs/design/ctp-exchange-rules-design.md)。以下命令中的 FIRST 必须指向第一套私有 TOML，所有 --run、run-m3-*.sh 都是在线入口，仅在取得对应授权后执行。脚本不代表授权，未授权时只跑离线 Python 和 Rust 测试。
+
+```bash
+python3 tests/regression/run-m3-fee-survey.py --self-test
+python3 tests/regression/run-m3-fee-survey.py --historical
+python3 tests/regression/verify-m3-path.py --self-test
+python3 tests/regression/verify-ctp-6713-commission.py --self-test
+python3 tests/regression/test-m3-declaration-fees.py
+```
+
+1. 在线只读用 run-m3-fee-survey.py --run FIRST --kind directory 获取每所期货目录，再单独 --kind depth 采集成交量。同日同所仅有一个行情来源时用于排序，行情缺失不推零。使用 --run FIRST --kind rates --from-directory DIR DEPTH 查询实际可选月份，按品种最多两个月。--only 可选指定月份，--exchange 可重复。建议先查 rates 再独立查 orders 隔离错误；二者都可用时 --kind both --from-directory DIR DEPTH 合并，同所每会话至多 8 合约，逐请求等终结。未传目录时仍可分别用 50/12 个静态候选，不代表当前挂牌。
+2. 离线 --review DIR DEPTH RATES ORDERS 重读各 survey.json 指向的原始 capture 并校验成功项哈希。实际日分组，按差档、成交量和到期排序，优先不同品种备份。screen_candidates 仅作预选，跳过冲突费率与 m2701。空响应保留，不替代显式零。产品级申报费不晋级客户适用。失败批保留路径与日志，不提升为成功。两次未证 Trader 登录中止。报告中的账户别名无法证明跨会话同一身份。
+3. 在线只读用 run-m3-path.sh --screen SYMBOL FIRST 预筛原普通平路径，已有 m2701 用 --observe SYMBOL FIRST SEED_RUN EVENTS_SHA256。新样本用 --sample-observe SYMBOL FIRST 取账户、委托、成交、持仓、明细、合约、费率和保证金基线。对新样本跨日，在新日首笔操作前离线执行 verify-m3-path.py OBS_RUN --sample-carry SYMBOL --source OPEN_RUN --source-sha256 HASH，逐 TradeID 核开仓日、方向、投保和数量。旧留样继续 --carry-observation，不可重新 seed。
+4. **模拟写操作**仅限明确授权的独占账户。新入口 run-m3-path.sh --sample --one-insert-cancel-remainder SYMBOL FIRST PLAN_JSON 每次最多一单，按新鲜对手价限价，可撤本次已确认归属的工作余量一次，无自动确认结算、重发或清仓。计划 JSON 由操作者核准并只留本机。day 为八位 Trader 日字符串，symbol 必须与命令和白名单一致，side 为持仓方向 long 或 short，offset 是字符串 0（开）、1（普通平）、3（沪能平今）、4（沪能平昨），quantity 为 1 或 2，before 为该方向 [今,昨]。min_available_cny 是按已核预算指定的正数，price_floor 和 price_ceiling 是委托限价上下界。baseline 为刚完成的当日只读原始目录，events_sha256 为其 events.jsonl 哈希。任何跨会话都须独立确认同一账户。资金阈值不能取代保证金核算。每腿重取计划。开仓要求当日无本目标委托或成交，禁止用于 m2701。
+5. 离线 verify-m3-path.py RUN --sample SYMBOL 输出实际数量变化及按各笔价格枚举的费用残差，普通平不预设费用分配。无成交、部分成交、撤单后仍有余量时逐项核实。稳定查询不能保证全局原子性。任何退出异常、状态不明或数量不符都先停止写操作，留存目录、核实柜台。不得直接重跑。
+6. 在线只读 run-m3-settlement.sh --day-snapshot FIRST 独立取全日账户、持仓、委托、成交与明细，离线用 verify-ctp-6713-commission.py --day-snapshot-run RUN 复核。run-m3-settlement.sh --status FIRST 查询确认状态，run-m3-settlement.sh YYYYMMDD FIRST 查询指定日结算和私有正文。三个入口均不确认结算。离线 verify-ctp-6713-commission.py --match-exchange EX --trade-run TRADE_RUN --settlement-run SETTLEMENT_RUN --day YYYYMMDD --instrument SYMBOL --same-account 仅在操作者已独立核实同账户时使用。TRADE_RUN 要求实际成交当日最后一笔之后的单组完整成交查询，结算来自更新的登录日。仅支持当前可识别的 GB18030 成交表。按唯一 TradeID 逐行比较交易条款，要求原生 OrderSysID 非空。STATEMENT_ROWS_MATCHED 不证明跨会话原始身份、独立报撤费或最终账户总额。缺表、跨日语义不明、无法关联的行不得按零处理。
+
 ## TTS 7x24 跨日工程验证（2026-12-14）
 
 独立入口 `tests/regression/run-tts-rollover.sh` 复用既有双品种 native carry state machine（`multi_rollover.rs`），不把 SimNow 专用 M3 普通 Close 费用实验或 6.7.13 诊断字段强行移植到 OpenCTP。候选验证范围为 TTS 自身真实 Trader day、SHFE dated inventory、多空方向、活动单及冻结、原成交身份、QUICK/RESTART 查询和实际平今/平昨扣减；不是普通 Close 动态计费额度、原厂结算或 Nautilus 实际恢复通过。历史 054 观察为先验对照，不继承为当前 pin 的验收。

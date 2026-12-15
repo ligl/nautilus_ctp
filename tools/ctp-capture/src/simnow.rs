@@ -124,6 +124,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | "--m3-mixed-seed"
                     | "--m3-mixed-resume"
                     | "--m3-freeze-test"
+                    | "--m3-sample"
                     | "--m3-path-seed"
                     | "--m3-path-resume"
                     | "--m3-path-finish"
@@ -140,7 +141,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--m3-commission-test|--m3-mixed-seed|--m3-mixed-resume|--m3-freeze-test|--m3-path-seed|--m3-path-resume|--m3-path-finish|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--m3-commission-test|--m3-mixed-seed|--m3-mixed-resume|--m3-freeze-test|--m3-sample|--m3-path-seed|--m3-path-resume|--m3-path-finish|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     if env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_some() {
@@ -192,6 +193,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     "Freeze trial requires explicit isolated simulation and settlement opt-in");
             }
             let path_trial = matches!(mode.as_str(), "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish");
+            if matches!(mode.as_str(), "--m3-path-seed" | "--m3-mixed-seed") {
+                ensure!(env::var("CTP_SIMNOW_INSTRUMENT").as_deref() != Ok("m2701"),
+                    "Reserved m2701 carry must not be seeded again");
+            }
             if path_trial {
                 ensure!(env::var("CTP_CAPTURE_M3_PATH_TEST").as_deref()==Ok("1")
                     && native_diagnostics()
@@ -201,6 +206,14 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 let hash=env::var_os("CTP_CAPTURE_M3_PATH_SHA256").is_some();
                 ensure!(if mode=="--m3-path-seed" {!source && !hash} else {source && hash},
                     "Path source gate");
+            }
+            let sample = mode == "--m3-sample";
+            if sample {
+                ensure!(native_diagnostics()
+                    && env::var("CTP_CAPTURE_M3_SAMPLE_ACK").as_deref()==Ok("ISOLATED_FIRST_ONE_INSERT_CANCEL_REMAINDER")
+                    && env::var_os("CTP_CAPTURE_M3_SAMPLE").is_some()
+                    && env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_none(),
+                    "Sample requires explicit isolated first-account opt-in without settlement confirmation");
             }
             let mixed = matches!(mode.as_str(), "--m3-mixed-seed" | "--m3-mixed-resume");
             if mixed {
@@ -220,12 +233,14 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 mode.as_str(),
                 "--multi-rollover-open" | "--multi-rollover-resume" | "--multi-reserve-open"
             );
-            let (trader, md) = if multi || thin_night || ownership || mixed || path_trial {
+            let (trader, md) = if sample || multi || thin_night || ownership || mixed || path_trial {
                 ("tcp://182.254.243.31:30001", "tcp://182.254.243.31:30011")
             } else {
                 ("tcp://182.254.243.31:40001", "tcp://182.254.243.31:40011")
             };
-            let symbol = if freeze {
+            let symbol = if sample {
+                one_lot::sample_target(&sdk_profile.sdk)?
+            } else if freeze {
                 match env::var("CTP_SIMNOW_INSTRUMENT").as_deref() {
                     Ok("rb2709") => "rb2709",
                     Ok("sc2701") => "sc2701",

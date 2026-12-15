@@ -1182,3 +1182,14 @@ SimNow 第一套 --observe m2701 原 seed hash 713ab95c1b36e6829b6f30a16f3e61e77
 ### 2026-12-14：Owner 双 ABI Release hotpath-alloc 专项验收
 
 Owner 本机取消 CTP_API_INCLUDE_DIR 后，ctp/openctp + hotpath-alloc 各自 Release 编译成功（35.48/40.51s，无 Rust warning），common::decimal_tests::ordinary_sdk_decimal_is_allocation_free 与 data::tests::book_full_replacement_preserves_all_deletes_before_adds 各 exact 1 passed/0 failed/498 filtered out、0.00s，双 ABI 合计4/4。此次终端未打印 HEAD，按此前 owner checkout bc1a892 上下文记录，不假称已拉取后续文档 commit。两项实际 instrumentation 断言闭合；M5 既有 60组正式比较、92组 allocation 及六组 Data paired A/B 的已测范围全部审查，局部 Hot Path 优化阶段结束，不再重复 benchmark 或推测性重构。未隔离尾延迟原因、native callback/queue/Core apply/SDK RTT 与生产负载预算仍非已验范围；production admission NONE。M3 原厂 m2701 两手 seed 20261215 及只读同日观察已验，不重 seed、不重复同日查询；下一真实 Trader day 才 observe→明确授权 resume→同日 replay/finish。TTS 两项问题挂起。P5 新 default suites 尚待最终全量回归；不把历次局部测试合并成新的全量 PASS。
+
+### 2026-12-15 六所 M3 分层验收及 M4/P5 边界
+
+**阶段状态为未闭合。** [设计 §51](../design/ctp-exchange-rules-design.md) 记录六所公告、条款日期、72 格、申报费、实物与计费分离、主备月份和跨日顺序。[采集说明](../../tools/ctp-capture/README.md) 记录只读、单步和离线入口。未访问交易前置，未报撤、确认结算或处理 TTS 挂起样本。
+
+- 本机旧资料 inventory-ctp-6713-evidence.py 含历史索引，35 INVENTORIED、10 INCOMPLETE_OR_CONFLICT、19 MISSING_EVENTS。当前 simnow 根目录 49 个 run，45 个有 events。--historical 严格限定旧只读选择器，第二套 20261211 有效精确观察 9 次、8 合约，覆盖 19/72 格，另 2 次未证和 IF 一次产品范围独立申报费。SHFE 既有两手单笔各一次，分批仍缺。--settlement-readiness 候选 18，作用域可关联 0，第二套两次完整空终结，不能据此认定第一套不支持。
+- 第一套 DCE m2701 原 seed run-1797255438262304668-520552，events SHA256 713ab95c1b36e6829b6f30a16f3e61e7775367b319ee084a5c41c1b023ac7093。只读观察尾号 521244 的 events SHA256 0eb3e641f53d6f8295f12ae9f780915b0de2b477d57310f2ae94585390b72354。离线复核 WAITING_FOR_NEW_TRADER_DAY，20261215 今 2 昨 0，两笔身份匹配。以上为已有记录，当前柜台状态未知。原路径与 mixed 的重复 seed 已拦截，单步白名单排除 m2701。
+- ac33750 上 CARGO_BUILD_JOBS=2 bash test.sh --full 完成，project.y0KrwK 顶层 12 EXIT_0、9 DEFERRED、2 BLOCKED。两 ABI 库各 481 通过、15 忽略。execution-account 内 17 EXIT_0、18 DEFERRED_STANDARD_RECONCILIATION。未执行 Release。gross recovery 缺 Core venue position id，生产执行仍受 R1–R5 验收限制。旧 M4 18/18、P5 10/10 仅限原专项，不能替代跨日在线验收。
+- 工作区合入至 3512f98 的独立 Bar 等修改后，保留新增行情字段。当前改动按 ctp、openctp 分开跑 bash test.sh --lib --no-default-features --features SDK，各 496 通过、0 失败、15 忽略。六所报告专项各 192 组，覆盖 reconcile_fill_report、Cache 更新、撤去费率后原费用恢复和复报去重。冻结专项覆盖反向、多个工作单、部分成交和撤单释放。未改生产 adapter、依赖、上游或标准持久化机制。全量结果仅对应 ac33750。
+- 锁定离线 capture lib 原厂 22/22、TTS 11/11，无 Rust warning。SimNow probe build 和隔离 loopback SDK smoke 成功，仅核哈希、版本、Init/Release。Python survey、path、commission、inventory、simnow-trial 自测、申报费 15 个分档边界、M3 shell 语法和项目布局检查通过。未做真实登录或实单演练。单步新入口仅适用于独占、已核准的样本，一次一单最多两手和一次已归属撤余。没有主动制造多笔同时挂单、拒单或高频流量。
+- 下一授权仅需第一套只读观察。先查留样、确认状态和适用日结算，取得目录、当日成交量、精确费率及保证金，再按资金、交易窗口和流动性核定预算。单独批准模拟写操作、隔夜持仓与必要的结算确认后才运行对应路径。未知提交先核实，禁止自动重发清仓。第一套日终用 --day-snapshot 留完整查询。真实结算正文和标准消费者跨日回放仍待证。TTS 不重试。

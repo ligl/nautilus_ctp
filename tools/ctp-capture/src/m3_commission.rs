@@ -5,6 +5,8 @@ use super::*;
 mod m3_freeze;
 #[path = "m3_path.rs"]
 mod m3_path;
+#[path = "m3_sample.rs"]
+pub(super) mod m3_sample;
 
 pub(super) fn run_path(test: &mut Test<'_>, mode: &str) -> Result<()> {
     m3_path::run(test,mode)
@@ -339,6 +341,10 @@ fn resume_open(test: &Test<'_>, current: &Snapshot, rate: &Value, multiplier: u6
 }
 
 fn prepare_contract(test: &mut Test<'_>) -> Result<u64> {
+    prepare_contract_for(test, 1)
+}
+
+fn prepare_contract_for(test: &mut Test<'_>, quantity: u64) -> Result<u64> {
     let symbol = test.symbol;
     let exchange = test.exchange;
     let mut req = CThostFtdcQryInstrumentField::default();
@@ -349,8 +355,10 @@ fn prepare_contract(test: &mut Test<'_>) -> Result<u64> {
     let rows = test.query_rows("instrument",45,code)?;
     let selected: Vec<_> = rows.iter().filter(|r| r["InstrumentID"] == symbol && r["ExchangeID"] == exchange).collect();
     ensure!(matches!(selected.as_slice(), [r] if r["ProductClass"] == "1"
-        && r["MinLimitOrderVolume"] == 1 && r["MaxLimitOrderVolume"].as_i64().is_some_and(|v|v>=1)),
-        "One-lot limit order not supported by exact definition");
+        && r["IsTrading"] == 1
+        && r["MinLimitOrderVolume"].as_u64().is_some_and(|v|v>0 && v<=quantity)
+        && r["MaxLimitOrderVolume"].as_u64().is_some_and(|v|v>=quantity)),
+        "Limit quantity not supported by active exact definition");
     selected[0]["VolumeMultiple"].as_u64().filter(|v|*v>0).context("Invalid multiplier")
 }
 

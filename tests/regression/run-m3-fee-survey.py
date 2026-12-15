@@ -103,6 +103,23 @@ def interpret(events, summary, exchange, symbol, kind, base=None):
     require(summary.get("status") == "PASS", "CAPTURE_FAILED")
     require(not any(e.get("error_id") not in (None, 0) or e.get("kind") == "error"
                     for e in events), "CAPTURE_ERROR")
+    if kind=="depth":
+        require(base==1000 and symbol=="","DEPTH_SCOPE")
+        submission(events,"survey_depth",base,{"ExchangeID":exchange,"ProductClass":"1"})
+        ticks=completed(events,"survey_depth",base)
+        volumes={}
+        for r in ticks:
+            if r.get("ExchangeID")!=exchange or r.get("TradingDay")!=days[0]:
+                continue
+            name=r.get("InstrumentID")
+            if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9]{1,30}",name):
+                continue
+            require(name not in volumes,"AMBIGUOUS_DEPTH")
+            v=r.get("Volume")
+            if type(v) is int and 0<=v<2147483647:
+                volumes[name]=v
+        return dict(trading_day=days[0],status="DEPTH_OBSERVED" if volumes else "NO_SAMPLE",
+                    volume=volumes,query_rows=len(ticks),quote_freshness="UNPROVEN")
     if base is not None:
         require(type(base) is int and base in range(1000,1024,3), "INVALID_BATCH_ID")
         submission(events, "instrument", base, {"InstrumentID":symbol,"ExchangeID":exchange})
@@ -178,6 +195,13 @@ def read_case(run, exchange, symbol, kind, base=None):
                 events_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def day_volumes(cases,exchange,day):
+    sources=[c["volume"] for c in cases if c.get("status")=="DEPTH_OBSERVED"
+             and c["exchange"]==exchange and c["trading_day"]==day]
+    # Do not choose arbitrarily between conflicting observations.
+    return sources[0] if len(sources)==1 else {}
+
+
 def aggregate(cases):
     coverage = {}
     for exchange in CANDIDATES:
@@ -187,6 +211,7 @@ def aggregate(cases):
         per_day = {}
         for day in days:
             rows = [c for c in cases if c["exchange"] == exchange and c.get("trading_day") == day]
+            volumes=day_volumes(rows,exchange,day)
             facts = {}
             for c in rows:
                 if c.get("status")=="RATE_OBSERVED":
@@ -203,9 +228,9 @@ def aggregate(cases):
                         and not (exchange=="DCE" and c["symbol"]=="m2701")
                         and c.get("is_trading")==1 and c.get("min_limit_volume")==1
                         and (c.get("max_limit_volume") or 0)>=1 and (c.get("expiry") or "")>day}
-                    ranked = sorted(eligible.values(),key=lambda c:(not c["distinct_close_terms"],c["expiry"],c["symbol"]))
+                    ranked = sorted(eligible.values(),key=lambda c:(not c["distinct_close_terms"],-volumes.get(c["symbol"],-1),c["expiry"],c["symbol"]))
                     if ranked:
-                        ranked[1:] = sorted(ranked[1:],key=lambda c:c["product"]==ranked[0]["product"])
+                        ranked[1:] = sorted(ranked[1:],key=lambda c:(not c["distinct_close_terms"],c["product"]==ranked[0]["product"]))
                     modes[mode] = {"contracts": sorted({c["symbol"] for c in hits}),
                                    "products": sorted({c["product"] for c in hits}),
                                    "screen_candidates":[c["symbol"] for c in ranked[:2]],
@@ -219,10 +244,40 @@ def aggregate(cases):
                 "zero_order_rate_contracts": sorted({c["symbol"] for c in rows
                     if c.get("status") == "ORDER_RATE_OBSERVED" and not c["any_positive"]})}
         coverage[exchange] = per_day
-    return {"status": "SURVEY_OBSERVATIONS_ONLY", "cases": cases, "coverage": coverage,
+    return {"status": "SURVEY_OBSERVATIONS_ONLY", "account_linkage":"UNPROVEN", "cases": cases, "coverage": coverage,
             "case_count": len(cases), "not_a_complete_listing": True,
             "rate_effective_time": "UNPROVEN", "settlement_verified": False,
             "production_admission": "NONE"}
+
+
+def historical_rates(root):
+    """Legacy exact selectors, not product, repeat or empty-filter responses."""
+    cases=[]
+    for run in sorted(root.glob("run-*")):
+        try:
+            raw,events,summary=m3.read_capture(run)
+        except (ValueError,KeyError,TypeError,OSError,AttributeError):
+            continue
+        for e in events:
+            if e.get("kind")!="commission_rate_filter" or e.get("request_id")!=16:
+                continue
+            selector=e.get("data") or {}
+            exchange,symbol=selector.get("ExchangeID"),selector.get("InstrumentID")
+            if exchange not in CANDIDATES or not re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol or ""):
+                continue
+            for kind in ["rates"]+(["orders"] if any(x.get("kind")=="order_commission_rate_filter"
+                                               for x in events) else []):
+                row=dict(exchange=exchange,symbol=symbol,kind=kind,run=run.name,
+                         events_sha256=hashlib.sha256(raw).hexdigest(),status="UNPROVEN")
+                try:
+                    row.update(interpret(events,summary,exchange,symbol,kind))
+                except (ValueError,KeyError,TypeError,InvalidOperation,AttributeError):
+                    pass
+                cases.append(row)
+    report=aggregate(cases)
+    report["account_linkage"]="UNPROVEN"
+    report["scope"]="LEGACY_READ_ONLY_EXACT_REQUEST_16"
+    return report
 
 
 def review_reports(directories):
@@ -235,7 +290,7 @@ def review_reports(directories):
         for item in data["cases"]:
             exchange, symbol, kind = (item[k] for k in ("exchange","symbol","kind"))
             base = item.get("base")
-            require(exchange in CANDIDATES and ((kind=="directory" and symbol=="" and base==1000)
+            require(exchange in CANDIDATES and ((kind in ("directory","depth") and symbol=="" and base==1000)
                     or (kind in ("rates","orders") and re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol))),
                     "INVALID_REVIEW_CANDIDATE")
             capture = item.get("capture")
@@ -250,7 +305,7 @@ def review_reports(directories):
             if key in seen:
                 continue
             seen.add(key)
-            row = {"exchange":exchange,"symbol":symbol,"kind":kind,
+            row = {"exchange":exchange,"symbol":symbol,"kind":kind,"base":base,"exit_code":item.get("exit_code"),
                    "capture":str(run.relative_to(ROOT))}
             try:
                 observed = read_case(run,exchange,symbol,kind,base)
@@ -273,7 +328,8 @@ def save(path, data):
     tmp.replace(path)
 
 
-def directory_candidates(case, only):
+def directory_candidates(case, only, volumes=None):
+    volumes=volumes or {}
     products = {}
     day = case["trading_day"]
     for row in case["futures"]:
@@ -283,11 +339,11 @@ def directory_candidates(case, only):
         if (row["IsTrading"]==1 and (row["OpenDate"] or "99999999")<=day<(row["ExpireDate"] or "")
                 and (row["MinLimitOrderVolume"] or 0)>0
                 and (row["MaxLimitOrderVolume"] or 0)>=row["MinLimitOrderVolume"]):
-            products.setdefault(row["ProductID"],[]).append((row["ExpireDate"],symbol))
+            products.setdefault(row["ProductID"],[]).append((-volumes.get(symbol,-1),row["ExpireDate"],symbol))
     # Take two months per product. Explicit --only
     # permits deeper coverage, including other listed months.
     return [symbol for group in sorted(products.values(),key=min)
-            for _,symbol in sorted(group)[:None if only else 2]]
+            for _,_,symbol in sorted(group)[:None if only else 2]]
 
 
 def survey(profile, exchanges, kind, only, directories):
@@ -300,18 +356,24 @@ def survey(profile, exchanges, kind, only, directories):
     require(probe.is_file() and os.access(probe, os.X_OK)
             and tomllib.loads(sdk.read_text())["execution"]["orders_enabled"] is False, "MISSING_READ_ONLY_PROBE")
     batches = []
+    unavailable=[]
     if directories:
-        require(kind!="directory","INVALID_DIRECTORY_OPTIONS")
+        require(kind not in ("directory","depth"),"INVALID_DIRECTORY_OPTIONS")
         listings = review_reports(directories)["cases"]
     for exchange in exchanges:
-        if kind == "directory":
+        if kind in ("directory","depth"):
             require(not only and not directories,"INVALID_DIRECTORY_OPTIONS")
-            batches.append((exchange, [], ["directory"]))
+            batches.append((exchange, [], [kind]))
             continue
         if directories:
             matches = [r for r in listings if r["exchange"]==exchange and r["status"]=="DIRECTORY_OBSERVED"]
-            require(len(matches)==1,"NEED_ONE_DIRECTORY_PER_EXCHANGE")
-            symbols = directory_candidates(matches[0], only)
+            if len(matches)!=1:
+                unavailable.append(exchange)
+                continue
+            volumes=day_volumes(listings,exchange,matches[0]["trading_day"])
+            symbols = directory_candidates(matches[0], only, volumes)
+            if not symbols and not only:
+                unavailable.append(exchange)
             groups = [(symbols, ["rates","orders"] if kind=="both" else [kind])]
         else:
             groups = [(pool[exchange],[phase]) for phase,pool in (("rates",CANDIDATES),("orders",ORDER_CANDIDATES))
@@ -334,7 +396,7 @@ def survey(profile, exchanges, kind, only, directories):
             env = {k:v for k,v in os.environ.items() if not k.startswith("CTP_")}
             env.update(CTP_CAPTURE_QUERY_ONLY="1", CTP_CAPTURE_NATIVE_DIAGNOSTICS="1",
                        CTP_CAPTURE_FEE_SURVEY=json.dumps(dict(exchange=exchange,symbols=symbols,
-                           rates="rates" in phases,orders="orders" in phases)))
+                           rates="rates" in phases,orders="orders" in phases,depth="depth" in phases)))
             log = out/f"{exchange}-{index}.log"
             with log.open("wb") as stream:
                 try:
@@ -344,7 +406,7 @@ def survey(profile, exchanges, kind, only, directories):
                     code = proc.returncode
                 except subprocess.TimeoutExpired:
                     code = 124
-            matches = re.findall(r"^Evidence directory: (.+)$", log.read_text(errors="replace"), re.M)
+            matches = sorted(set(re.findall(r"^(?:Survey|Evidence) directory: (.+)$", log.read_text(errors="replace"), re.M)))
             run = (ROOT/matches[-1]).resolve() if len(matches) == 1 else None
             capture_root = (ROOT/"test_data/local/evidence/captures/simnow").resolve()
             valid_run = run is not None and run.parent == capture_root and run.name.startswith("run-")
@@ -361,8 +423,10 @@ def survey(profile, exchanges, kind, only, directories):
                 for phase in phases:
                     row = dict(exchange=exchange,symbol=symbol,kind=phase,base=1000+i*3,
                                exit_code=code,status="NO_COMPLETE_CAPTURE")
+                    if valid_run:
+                        row["capture"]=str(run.relative_to(ROOT))
                     if raw is not None:
-                        row.update(capture=str(run.relative_to(ROOT)),events_sha256=hashlib.sha256(raw).hexdigest())
+                        row["events_sha256"]=hashlib.sha256(raw).hexdigest()
                         try:
                             row.update(interpret(events,summary,exchange,symbol,phase,row["base"]))
                         except (ValueError,KeyError,TypeError,InvalidOperation) as error:
@@ -380,12 +444,13 @@ def survey(profile, exchanges, kind, only, directories):
                 break
         report = aggregate(cases)
         report["planned_cases"] = planned
-        report["not_attempted"] = planned-len(cases)
+        report["not_scheduled_after_stop"] = planned-len(cases)
         report["batch_count"] = index+1
+        report["unavailable_directories"]=unavailable
         save(out/"survey.json", report)
         print("Share survey.json only:", out.relative_to(ROOT)/"survey.json", flush=True)
-        return 0 if all(c["status"] in ("RATE_OBSERVED","ORDER_RATE_OBSERVED",
-                        "PRODUCT_ORDER_RATE_OBSERVED","DIRECTORY_OBSERVED","EMPTY_RATE_RESPONSE","EMPTY_ORDER_RATE_RESPONSE") for c in cases) and len(cases)==planned else 2
+        return 0 if not unavailable and all(c["status"] in ("RATE_OBSERVED","ORDER_RATE_OBSERVED",
+                        "PRODUCT_ORDER_RATE_OBSERVED","DIRECTORY_OBSERVED","DEPTH_OBSERVED","EMPTY_RATE_RESPONSE","EMPTY_ORDER_RATE_RESPONSE") for c in cases) and len(cases)==planned else 2
 
 
 def self_test():
@@ -454,6 +519,12 @@ def self_test():
         directory=events[:1]+query("instrument",1000,dict(target,InstrumentID=""),future)
         result=interpret(directory,dict(summary,event_count=len(directory)),exchange,"","directory",1000)
         assert directory_candidates(result,None)==[symbol]
+        depth=events[:1]+query("survey_depth",1000,dict(ExchangeID=exchange,ProductClass="1"),
+                                dict(target,Volume=42,TradingDay=day))
+        book=interpret(depth,dict(summary,event_count=len(depth)),exchange,"","depth",1000)
+        assert book["volume"]=={symbol:42}
+        result["futures"].append(dict(future,InstrumentID="later",ExpireDate="20270319"))
+        assert directory_candidates(result,None,{"later":100,symbol:42})==["later",symbol]
         batch=events[:1]+query("instrument",1003,target,future)
         batch.insert(-1,dict(response("instrument",1003,dict(d,InstrumentID=symbol+"C1",ProductClass="2")),is_last=False))
         batch+=query("commission_rate",1004,target,rate)+query("order_commission_rate",1005,{"InstrumentID":symbol},order)
@@ -472,6 +543,47 @@ def self_test():
             else:
                 raise AssertionError("Invalid batch accepted")
     assert all(not v for v in aggregate([])["coverage"].values())
+    # Exercise the runner and hash-based review in an isolated synthetic tree.
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()), patch.dict(globals(), ROOT=Path(temp)):
+        sdk=ROOT/"config/test-environments/simnow.example.toml"
+        sdk.parent.mkdir(parents=True)
+        sdk.write_text("[execution]\norders_enabled=false\n")
+        profile=ROOT/"first.toml"
+        profile.write_text('[connection]\ntrader_front="tcp://182.254.243.31:30001"\nmd_front="tcp://182.254.243.31:30011"\n')
+        probe=ROOT/"target/simnow-probe/debug/nautilus-ctp-simnow-probe"
+        probe.parent.mkdir(parents=True)
+        probe.touch(mode=0o700)
+        run=ROOT/"test_data/local/evidence/captures/simnow/run-fake"
+        run.mkdir(parents=True)
+        def capture(argv,*,env,stdout,**kwargs):
+            assert argv[-1]=="--read-only" and env["CTP_CAPTURE_QUERY_ONLY"]=="1"
+            plan=json.loads(env["CTP_CAPTURE_FEE_SURVEY"])
+            assert plan["symbols"]==[symbol] and plan["rates"] and plan["orders"]
+            group=events[:1]+query("instrument",1000,target,future)
+            group+=query("commission_rate",1001,target,rate)+query("order_commission_rate",1002,{"InstrumentID":symbol},order)
+            (run/"events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in group))
+            (run/"summary.json").write_text(json.dumps(dict(summary,event_count=len(group),
+                trader_library_sha256="a"*64,md_library_sha256="b"*64,
+                md_api_version="v6.7.13",trader_api_version="v6.7.13")))
+            stdout.write(f"Survey directory: {run}\nEvidence directory: {run}\n".encode())
+            return subprocess.CompletedProcess(argv,0)
+        validation=ROOT/"test_data/local/evidence/validation"
+        with patch.object(subprocess,"run",side_effect=capture) as mock:
+            listing=validation/"listing"
+            listing.mkdir(parents=True)
+            with patch.dict(globals(),review_reports=lambda _:{"cases":[dict(result,exchange=exchange)]}):
+                assert survey(profile,[exchange],"both",[symbol],[listing])==0
+            assert mock.call_count==1
+        reports=[p.parent for p in validation.glob("m3-fee-survey.*/survey.json")]
+        assert [r["status"] for r in review_reports(reports)["cases"]]==["RATE_OBSERVED","ORDER_RATE_OBSERVED"]
+        with (run/"events.jsonl").open("a") as stream:
+            stream.write(" ")
+        assert {r["status"] for r in review_reports(reports)["cases"]}=={"UNPROVEN"}
+        with patch.object(subprocess,"run",side_effect=subprocess.TimeoutExpired("probe",210)) as mock:
+            assert survey(profile,list(CANDIDATES),"directory",None,None)==2 and mock.call_count==2
     print(json.dumps({"self_test":"PASS","exchanges":6,"production_admission":"NONE"}))
 
 
@@ -479,10 +591,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--self-test",action="store_true")
+    group.add_argument("--historical",action="store_true")
     group.add_argument("--run",type=Path,metavar="FIRST_LOCAL_TOML")
     group.add_argument("--review",type=Path,nargs="+",metavar="SURVEY_DIRECTORY")
     parser.add_argument("--exchange",choices=tuple(CANDIDATES),action="append")
-    parser.add_argument("--kind",choices=("rates","orders","both","directory"),default="both")
+    parser.add_argument("--kind",choices=("rates","orders","both","directory","depth"),default="both")
     parser.add_argument("--from-directory",type=Path,nargs="+")
     parser.add_argument("--only",nargs="+")
     args=parser.parse_args()
@@ -491,6 +604,10 @@ def main():
         self_test()
         return 0
     try:
+        if args.historical:
+            report=historical_rates(ROOT/"test_data/local/evidence/captures/simnow")
+            print(json.dumps(report,indent=2))
+            return 0 if report["case_count"] else 2
         if args.review:
             print(json.dumps(review_reports(args.review),indent=2))
             return 0

@@ -4,6 +4,7 @@
 
 | 范围 | 长期入口 | 验证边界 |
 | --- | --- | --- |
+| M3 六所经济事实 | [分层矩阵与排程](../design/ctp-exchange-rules-design.md) §51、[采集入口](../../tools/ctp-capture/README.md) | 只读、写操作、结算及标准消费者分层验收，专用工具自测另跑 |
 | 全量离线回归 | [run-project-validation.sh](../../tests/regression/run-project-validation.sh) | 布局、无 SDK、双 ABI、MD、Provider、Data、A/B 和 Soak |
 | Data/Calendar | [run-data-validation.sh](../../tests/regression/run-data-validation.sh) | 生产投影、Core 消费、合成与既有输入回放、基准和状态有界性 |
 | Native MD | [run-md-recovery-validation.sh](../../tests/regression/run-md-recovery-validation.sh) | SDK fixture 与故障注入 |

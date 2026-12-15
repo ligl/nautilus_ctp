@@ -10,6 +10,10 @@ mod rollover;
 #[cfg(feature = "simnow")]
 #[path = "m3_commission.rs"]
 mod m3_commission;
+#[cfg(feature = "simnow")]
+pub(super) fn sample_target(sdk: &Sdk) -> Result<&'static str> {
+    m3_commission::m3_sample::target_symbol(sdk)
+}
 
 const SYMBOL: &str = "rb2701";
 const EXCHANGE: &str = "SHFE";
@@ -1414,6 +1418,10 @@ pub(super) fn run(
         identity_test: mode == "--order-identity-test",
         identity_request_ids,
     };
+    #[cfg(feature = "simnow")]
+    if mode == "--m3-sample" {
+        return m3_commission::m3_sample::run(&mut test);
+    }
     #[cfg(feature = "simnow")]
     if mode == "--m3-commission-test" {
         return m3_commission::run(&mut test);

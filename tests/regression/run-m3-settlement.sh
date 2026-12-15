@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Read-only explicit-day capture; body remains in private local evidence.
 set -euo pipefail
-[[ ( $# == 1 || $# == 2 ) && ( "$1" =~ ^[0-9]{8}$ || "$1" == --status ) ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD|--status [SIMNOW_LOCAL.toml]'; exit 2; }
+[[ ( $# == 1 || $# == 2 ) && ( "$1" =~ ^[0-9]{8}$ || "$1" == --status || ( "$1" == --day-snapshot && $# == 2 ) ) ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD|--status [SIMNOW_LOCAL.toml] | --day-snapshot FIRST_LOCAL'; exit 2; }
 day="$1"
 umask 077
-unset CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
+unset CTP_CAPTURE_M3_SAMPLE_ACK CTP_CAPTURE_M3_SAMPLE CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
       CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_PATH_TEST \
       CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 CTP_CAPTURE_SETTLEMENT_STATUS \
       CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
@@ -14,6 +14,8 @@ unset CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_B
 export CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
 if [[ "$day" == --status ]]; then
     export CTP_CAPTURE_SETTLEMENT_STATUS=1
+elif [[ "$day" == --day-snapshot ]]; then
+    export CTP_CAPTURE_POSITION_DETAIL=1
 else
     export CTP_CAPTURE_SETTLEMENT_DAY="$day" CTP_CAPTURE_SETTLEMENT_BODY=1
 fi
@@ -23,11 +25,13 @@ local_profile="${2:-config/test-environments/simnow.local.toml}"
 [[ -x "$probe" && -f "$local_profile" ]] || exit 2
 # A settlement observation must use the intended source account, not silently
 # fall back to the second fixed-day environment.
-python3 - "$local_profile" <<'PY'
+python3 - "$local_profile" "$day" <<'PY'
 import sys,tomllib
 try:
     c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
     pair=(c["trader_front"],c["md_front"])
+    if sys.argv[2]=="--day-snapshot" and pair!=("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"):
+        raise ValueError
     if pair not in {
         ("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"),
         ("tcp://182.254.243.31:40001","tcp://182.254.243.31:40011"),
@@ -36,6 +40,8 @@ except (OSError,ValueError,KeyError,AssertionError):
     raise SystemExit("Invalid SimNow endpoint profile") from None
 PY
 mkdir -p test_data/local/evidence/validation
+exec 9>test_data/local/evidence/validation/m3-fee-survey.lock
+flock -n 9 || { echo "Another M3 session is running"; exit 2; }
 out=$(mktemp -d test_data/local/evidence/validation/m3-settlement.XXXXXX)
 echo "Results: $out"
 set +e
@@ -44,7 +50,9 @@ codes=("${PIPESTATUS[@]}")
 set -e
 run=$(sed -n 's/^Evidence directory: //p' "$out/capture.log" | tail -n1)
 [[ -n "$run" && -f "$run/summary.json" ]] || exit 2
-if [[ "$day" == --status ]]; then
+if [[ "$day" == --day-snapshot ]]; then
+    python3 tests/regression/verify-ctp-6713-commission.py --day-snapshot-run "$run" | tee "$out/day-snapshot.json"
+elif [[ "$day" == --status ]]; then
     python3 tests/regression/verify-ctp-6713-commission.py --confirmation-status-run "$run" | tee "$out/status.json"
 else
     python3 tests/regression/verify-ctp-6713-commission.py --settlement-availability-run "$run" --day "$day" | tee "$out/availability.json"

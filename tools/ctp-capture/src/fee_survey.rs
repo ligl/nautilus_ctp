@@ -9,6 +9,8 @@ pub(super) struct Survey {
     symbols: Vec<String>,
     rates: bool,
     orders: bool,
+    #[serde(default)]
+    depth: bool,
 }
 
 impl Survey {
@@ -19,6 +21,7 @@ impl Survey {
                 plan.exchange.as_str(),
                 "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"
             ) && plan.symbols.len() <= 8
+                && (!plan.depth || plan.symbols.is_empty())
                 && plan.symbols.is_empty() == !(plan.rates || plan.orders)
                 && plan.symbols.iter().collect::<HashSet<_>>().len() == plan.symbols.len()
                 && plan.symbols.iter().all(|s| !s.is_empty()
@@ -48,6 +51,18 @@ impl Survey {
                     "received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
                 out.query($kind, id, code)?;
             }};
+        }
+        if self.depth {
+            let mut req = CThostFtdcQryDepthMarketDataField::default();
+            put(&mut req.ExchangeID, &self.exchange, "ExchangeID")?;
+            req.ProductClass = b'1' as i8;
+            query!(
+                "survey_depth",
+                1000,
+                json!({"ExchangeID":self.exchange,"ProductClass":"1"}),
+                td.api.req_qry_depth_market_data(&mut req, 1000)
+            );
+            return Ok(());
         }
         for (i, symbol) in self
             .symbols
