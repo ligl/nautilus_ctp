@@ -347,3 +347,22 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
 - run-m3-fee-survey.py --run FIRST --kind margins --from-directory DIR --only SYMBOL ... 单独查询明确的已挂牌备选，按交易所分组，每批至多 8 个，选择合约、交易所和投机。与目录、depth、rates、orders 一起 --review 时，native_rate_cells_by_day 按 Trader 日统计实际观察格数。margin_at_upper_limit_only 仅在同日同所唯一行情和唯一绝对客户保证金率均有效时按方向列示单手估值。不将相对费率、空响应或合约无效价格换算成保证金。
 - run-m3-settlement.sh --account-cny YYYYMMDD FIRST 是只读对照，要求先确认该登录用户对应目标 CNY AccountID。指定 InvestorID、AccountID、CurrencyID 和结算日，与默认空 AccountID、空 CurrencyID 选择器分开。终结和返回身份独立判断。--status 的 reported_confirm_date 只表示原生返回，不能据此认定完整账户范围。
 - check-ctp-settlement.py 的严格序列检查保持不变。verify-ctp-6713-commission.py --settlement-availability-run RUN --day YYYYMMDD 遇到多片段全零序号会额外核对原始接收顺序、各片段 SHA256 和完整长度，返回 BLOCKED 及非零退出码。不得把 CAPTURE_ORDER_ONLY_ALL_ZERO_SEQUENCE 用作逐笔结算证明。
+
+
+### 离线日终证据提取
+
+给定 MD-only run 目录（或 events.jsonl）、业务日、各标的适用的
+收盘绝对时间（同一批必须相同）及合约，提取原始统计字段及盘后变化：
+
+```bash
+python3 tools/ctp-capture/test-inspect-daily-statistics.py
+python3 tools/ctp-capture/inspect-daily-statistics.py "$RUN" \
+    --trading-day 20261215 --close 2026-12-15T15:00:00+08:00 \
+    --instrument rb2701 rb2709 > "$RUN/daily-statistics.json"
+```
+
+RUN 为采集器打印的 Evidence directory，务必选实际日盘收盘 run。
+工具不连接柜台，不输出账户身份，不修改原始事件；
+缺失字段为 null，SDK sentinel 保留原值，盘后是 receipt cutoff
+分类而非交易所事件时间分类。报告最后观察值不是最终统计确认。
+若记录不全或断开，仍可提取可见事实；需同时核对源日志及交易所最终日统计。

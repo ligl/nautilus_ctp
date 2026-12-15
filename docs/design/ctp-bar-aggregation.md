@@ -512,3 +512,57 @@ Historical Provider仍冻结。仅记录结果，不改变生产源码。
 不引入新抽象。历史章节保留旧标识及原实测尺寸，不将新名称倒写进历史证据。
 layout 诊断输出随新类型名更新。命名候选尚待本机双 SDK 编译、回归；
 不要求重做此前完整 A/B，仅保持同输入 Bar 不变性即可。
+
+
+### 2026-12-15 B4：日线职责与原生最终性证据
+
+当前生产实现（3512f98 后仅命名变化）：BarPeriod::Calendar(Days/Weeks)
+通过 CalendarWindow 编译交易日与压缩连续阶段，BarSeries::ingest_window
+以归属成交增量构建 OHLCV，额外使用已验证 day_extrema；
+close_at 以最后连续阶段结束时间作为 ts_event、实际发布时刻作为 ts_init，
+固定 CLOSE_DELAY 为发布预算。Volume 不包含无法归属的盘外正量。
+这不是交易所结算后日统计。不能将统计字段等价于逐笔成交事实。
+
+锁定 Nautilus 663695d：crates/model/src/data/bar.rs 的 Rust Bar
+仅有类型、OHLCV、ts_event/ts_init，new_checked 检查 OHLC 顺序，
+无 provisional/final/revision 字段。crates/data/src/engine/dispatch.rs
+process_engine_bar 校验时间序列、add_bar、publish_bar；等 ts_event
+并不自动表示修订协议。不能以同键重复发布宣称消费者无副作用。
+外部数据日线可以来自已验证的日统计，不要求 Adapter 伪造逐笔。
+保持标准 EXTERNAL Bar、canonical instrument identity、既有日期和时间键，
+不改 Nautilus Core。
+
+上期所和能源中心官方日周数据分别明确结算前后 TAS 统计口径有别：
+https://www.shfe.com.cn/reports/tradedata/dailyandweeklydata/
+https://www.ine.cn/reports/tradedata/dailyandweeklydata/
+仅支持相关统计存在口径区别，不证明 RB 盘后增量业务类别，
+不外推为六所 CTP 的统一最终性标志。其余市场、品种和低活跃/无成交
+合约仍需分别核查；不能仅依据旧版 CTP 文档推断 6.7.13 行为。
+
+**候选设计（未实施）**：如果原生明确且可重复验证的终值观察包含
+合法完整的 OpenPrice/HighestPrice/LowestPrice/ClosePrice/Volume，
+可直接投影交易日日线，不依赖从开盘起完整的成交增量链。
+成交价与结算价分离，SettlementPrice/OpenInterest/Turnover
+可用于研究和校验，不能替代 OHLCV。不得将 LastPrice 冒充
+已确认收盘价、DBL_MAX/sentinel 当价格，或无成交时补造 OHLC。
+验证合约、交易日、价格精度、OHLC 顺序、数量口径、有效字段与最终性。
+若缺可靠原生终值，则不宣称现有收盘聚合是结算后日线，
+也不凭固定等待时长、断线、下一业务日首帧或非 sentinel 结算价
+单独判断日终最终性。下一业务日的 PreClose/PreSettlement 等可辅助
+核对价格，但不提供前一日最终成交量。不得引入 Trader 私有流或
+额外查询作为 MD hot path 默认依赖。
+
+周线及多日线：保留现有 CalendarPeriod 的业务日分组/合约生命周期规则；
+若将来证实 canonical 日线可直接取得，较高日历周期优先研究以
+已确认日线 O_first/H_max/L_min/C_last/V_sum 聚合，而非重新累计所有
+Snapshot。缺日与真实无成交日须区别，不把缺数据当零量。
+核对 Nautilus 标准 composite Bar 能否匹配 CTP 日历后再决定复用范围；
+不先拆除当前 CalendarWindow，不并行发布同类型不同口径 Bar。
+
+采证：SimNow 6.7.13 MD-only 原始事件已具上述字段。
+新增独立离线 inspect-daily-statistics.py 按指定业务日、合约及带时区
+收盘 receipt cutoff 提取前后观察、统计变化、缺字段、断线与错误；
+不改原始时间、不过滤掉 SDK sentinel、不宣称 receipt cutoff 就是
+交易所收盘坐标。工具报告固定 NOT_ESTABLISHED，需与实际交易所最终
+日统计逐字段独立比对。新增工具和测试尚待本机验证；
+生产 Bar 逻辑、已验收 B5 状态和 Historical Provider 冻结不变。
