@@ -92,91 +92,75 @@ class SmbTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.config = self.root / "wh6.local.toml"
         self.mount = self.root / "mount"
         self.mount.mkdir()
-        self.config.write_text('host = "192.168.122.100"\nshare = "wh6"\nusername = "test"\ndomain = ""\n')
-        self.info = {"source": "//192.168.122.100/wh6", "fstype": "cifs",
-                     "options": "ro,nosuid,nodev,noexec", "target": str(self.mount)}
+        wh6.private_write(self.config, 'host = "192.168.122.100"\nshare = "wh6"\n'
+                          'username = "test"\ndomain = ""\npassword = " "\n')
+        self.info = {"source": "//192.168.122.100/wh6", "fstype": "fuse.rclone",
+                     "options": "ro,nosuid,nodev", "target": str(self.mount)}
 
     def test_reuse_only_matching_read_only_mount(self):
-        with patch.object(wh6, "mount_info", return_value=self.info), \
-                patch.object(wh6, "mount_authorized") as command:
-            self.assertEqual(wh6.ensure_smb(self.config, self.mount), self.mount)
-            command.assert_not_called()
-        for info in (dict(self.info, options="rw"), dict(self.info, source="//other/wh6"),
-                     dict(self.info, fstype="tmpfs")):
-            with patch.object(wh6, "mount_info", return_value=info), \
-                    patch.object(wh6, "mount_authorized") as command:
-                with self.assertRaisesRegex(ValueError, "already mounted"):
-                    wh6.ensure_smb(self.config, self.mount)
-                command.assert_not_called()
+        settings = wh6.read_settings(self.config)
+        with patch.object(wh6.os, "getuid", return_value=1000), \
+                patch.object(wh6, "read_settings", return_value=settings):
+            for info in (self.info, dict(self.info, options="rw,nosuid,nodev"),
+                         dict(self.info, source="//other/wh6"), dict(self.info, fstype="tmpfs")):
+                with patch.object(wh6, "mount_info", return_value=info), \
+                        patch.object(wh6, "rclone_mount") as command:
+                    if info is self.info:
+                        self.assertEqual(wh6.ensure_smb(self.config, self.mount), self.mount)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unexpected mount"):
+                            wh6.ensure_smb(self.config, self.mount)
+                    command.assert_not_called()
 
-    def test_mount_uses_only_fixed_authorization(self):
-        with patch.object(wh6, "mount_info", side_effect=[None, self.info]), \
-                patch.object(wh6, "mount_authorized") as command:
+    def test_mount_and_nonempty_refusal(self):
+        settings = wh6.read_settings(self.config)
+        with patch.object(wh6.os, "getuid", return_value=1000), \
+                patch.object(wh6, "read_settings", return_value=settings), \
+                patch.object(wh6, "mount_info", side_effect=[None, self.info]), \
+                patch.object(wh6, "rclone_mount") as command:
             self.assertEqual(wh6.ensure_smb(self.config, self.mount), self.mount)
-            command.assert_called_once_with()
-
-    def test_refuse_nonempty_mount_and_legacy_configuration(self):
-        with patch.object(wh6, "mount_info", return_value=None), \
-                patch.object(wh6, "mount_authorized") as command:
-            (self.mount / "existing").touch()
+            command.assert_called_once_with(settings, self.mount, self.info["source"])
+        (self.mount / "existing").touch()
+        with patch.object(wh6.os, "getuid", return_value=1000), \
+                patch.object(wh6, "read_settings", return_value=settings), \
+                patch.object(wh6, "mount_info", return_value=None), \
+                patch.object(wh6, "rclone_mount") as command:
             with self.assertRaisesRegex(ValueError, "hide existing"):
                 wh6.ensure_smb(self.config, self.mount)
-            (self.mount / "existing").unlink()
-            self.config.write_text('host = "192.168.122.100"\nshare = "wh6"\n')
-            with self.assertRaisesRegex(ValueError, "legacy SMB"):
-                wh6.ensure_smb(self.config, self.mount)
             command.assert_not_called()
 
-    def test_init_passes_single_space_without_trimming(self):
+    def test_init_preserves_single_space_in_one_private_toml(self):
         self.config.unlink()
         with patch("builtins.input", side_effect=["192.168.122.100", "", "user", ""]), \
-                patch.object(wh6.getpass, "getpass", return_value=" "), \
-                patch.object(wh6, "install_mount_access") as setup:
-            wh6.init_smb(self.config)
-        setup.assert_called_once_with("//192.168.122.100/wh6", "user", "", " ")
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn("password", self.config.read_text())
-
-    def test_install_stages_exact_password_and_narrow_sudo_rule(self):
-        captured = {}
-        def command(*args):
-            if args[0] == "/usr/bin/install" and "-d" not in args:
-                source, destination = args[-2:]
-                captured[destination] = (Path(source).read_bytes(), Path(source).stat().st_mode & 0o777)
-        with patch.object(wh6.os, "getuid", return_value=1234), \
-                patch.object(wh6.os, "getgid", return_value=1234), \
-                patch.object(wh6, "trusted_directory"), \
                 patch.object(wh6, "mount_info", return_value=None), \
-                patch.object(wh6, "SMB_MOUNT", self.mount), \
-                patch.object(wh6, "SMB_SYSTEM_DIR", self.root / "system"), \
-                patch.object(wh6.subprocess, "run") as sudo, \
-                patch.object(wh6, "setup_command", side_effect=command):
-            wh6.install_mount_access("//192.168.122.100/wh6", "test", "", " ")
-        sudo.assert_called_once_with(["sudo", "-v"], check=True, timeout=120)
-        self.assertEqual(captured[wh6.SMB_PASSWORD], (b" ", 0o600))
-        helper = captured[wh6.SMB_HELPER][0].decode()
-        self.assertIn("PASSWD_FILE=", helper)
-        self.assertIn("ro,nosuid,nodev,noexec", helper)
-        self.assertIn("uid=1234,gid=1234", helper)
-        self.assertNotIn("password=", helper)
-        self.assertEqual(captured[wh6.SMB_SUDOERS][0].decode(),
-                         f' #1234 ALL=(root) NOPASSWD: {wh6.SMB_HELPER} ""\n'.lstrip())
-        subprocess.run(["sh", "-n"], input=helper, text=True, check=True)
+                patch.object(wh6.getpass, "getpass", return_value=" "):
+            wh6.init_smb(self.config)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(wh6.read_settings(self.config)["password"], " ")
+        self.config.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "owner-only"):
+            wh6.read_settings(self.config)
 
-    def test_daily_mount_never_prompts(self):
-        with patch.object(wh6, "SMB_HELPER", self.config), \
-                patch.object(wh6.subprocess, "run") as command:
-            wh6.mount_authorized()
-            command.assert_called_once_with(["sudo", "-n", "--", str(self.config)],
-                                            check=True, timeout=120, stdin=subprocess.DEVNULL)
-
-    def test_username_cannot_inject_mount_options(self):
-        with self.assertRaisesRegex(ValueError, "invalid SMB"):
-            wh6.mount_options("test,rw", "", 1000, 1000)
+    def test_rclone_password_stdin_and_fixed_readonly_mount(self):
+        settings = wh6.read_settings(self.config)
+        with patch.object(wh6.shutil, "which", side_effect=lambda name: "/usr/bin/" + name), \
+                patch.dict(wh6.os.environ, {"RCLONE_SMB_HOST": "wrong", "GM_TOKEN": "secret"}), \
+                patch.object(wh6.subprocess, "run") as run:
+            run.return_value.stdout = "encoded_password\n"
+            wh6.rclone_mount(settings, self.mount, self.info["source"])
+        obscure, mount = run.call_args_list
+        self.assertEqual(obscure.kwargs["input"], " \n")
+        self.assertEqual(obscure.args[0][-2:], ["obscure", "-"])
+        self.assertIn("--read-only", mount.args[0])
+        self.assertNotIn("sudo", mount.args[0])
+        self.assertNotIn("encoded_password", mount.args[0])
+        self.assertEqual(mount.kwargs["env"]["RCLONE_SMB_HOST"], settings["host"])
+        self.assertEqual(mount.kwargs["env"]["RCLONE_SMB_PASS"], "encoded_password")
+        self.assertNotIn("GM_TOKEN", mount.kwargs["env"])
 
     def test_explicit_root_bypasses_smb(self):
         (self.root / "Data").mkdir()

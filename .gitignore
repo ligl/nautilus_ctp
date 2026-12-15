@@ -29,6 +29,7 @@ rustc-ice-*.txt
 /config/test-environments/*.local.toml
 /config/goldminer.local.token
 /config/goldminer.local.toml
+/config/wh6.local.password
 /config/.goldminer-token-*
 /config/wh6.local.toml
 /config/wh6.local.credentials

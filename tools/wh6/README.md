@@ -32,38 +32,35 @@ python3 -B -m unittest discover -s tools/wh6
 Windows 内先把 WH6 安装目录共享为 wh6（账户仅需读取权限），并确认
 宿主机可以访问 Windows 的 SMB 服务。Windows 用 ipconfig 查看实际 IPv4，
 建议使用稳定的 DHCP 地址或 DNS 名；whoami 查看账户/计算机名。
-Ubuntu 首次安装 cifs-utils，并执行：
+Ubuntu 首次安装支持 SMB backend 的 rclone 与 fuse3（系统包安装可能需要 sudo；
+工具本身始终以普通用户运行，不需要系统挂载授权）：
 
 ```bash
-sudo apt install cifs-utils
+sudo apt install rclone fuse3
 python3 tools/wh6/wh6.py init-smb
 python3 tools/wh6/wh6.py mount
 python3 tools/wh6/wh6.py list rb2701
 ```
 
-init-smb 仅首次安装或配置变更时执行，以普通 Ubuntu 用户运行。它交互输入
-Windows 账户及密码（非 PIN、无回显），再通过一次 Ubuntu sudo 认证安装固定
-只读挂载命令。Windows 密码支持单个空格，按原始字节写入，不附加换行，
-由 mount.cifs 的 PASSWD_FILE 读取，不通过命令参数传递。
+唯一实际配置为 config/wh6.local.toml，包含 host/share/username/domain/password，
+0600 且 Git 忽略。init-smb 无回显输入密码，支持单个空格；模板仅用于说明结构。
+密码原样从 TOML 读取，经 rclone obscure 的标准输入转换后传给 SMB backend，
+不出现在命令参数中。rclone 的 obscure 可逆，不是加密。请保护本地配置。
 
-- 项目 config/wh6.local.toml 保存 host/share/username/domain（0600，Git 忽略）。
-- /etc/nautilus-ctp-wh6/password 保存原始密码（root:root，0600）。
-- /usr/local/sbin/nautilus-ctp-wh6-mount 为 root 持有、无参数的固定挂载命令。
-- /etc/sudoers.d/nautilus-ctp-wh6 只授权初始化用户无密码执行该固定命令；
-  安装前使用 visudo 校验，不授权通用 mount、shell 或 NOPASSWD: ALL。
-- 不修改 fstab、不自动启动虚拟机、不自动卸载共享。旧版 config/wh6.local.credentials
-  不再读取；验证新挂载后可自行删除。旧配置需重新 init-smb。
-- 如果 /mnt/wh6 已挂载，初始化前需手工执行 sudo umount /mnt/wh6。
-  改地址、用户名、密码或宿主账户时也重新初始化。
+默认用户态只读 FUSE 挂载至 test_data/local/wh6-mount（Git 忽略）。
+无需 sudoers、fstab、系统级密码文件或 rclone 持久配置。
+list/catalog/export 按需挂载并复用符合来源及只读标志的挂载。目录非空、
+挂载来源不符、虚拟机关机或认证失败明确报错。目录缓存保持短时，不使用
+持久 VFS 文件缓存；WH6 缓存文件仍可能被客户端并发修改。
+修改配置或停止使用时，先执行 python3 tools/wh6/wh6.py unmount。
+显式 --root / WH6_ROOT 跳过 SMB，decode 完全离线。
+已有 /mnt/wh6 内核挂载仍可通过 --root 指定，不自动卸载或更改。
 
-省略 --root / WH6_ROOT 后，list/catalog/export 按需挂载到 /mnt/wh6，
-只调用 sudo -n 的固定命令，不再询问 Ubuntu 或 Windows 密码。
-使用 SMB 3.0、ro/nosuid/nodev/noexec，匹配已有安全挂载时复用。
-不匹配的挂载或非空本地目录明确拒绝，避免覆盖。显式 --root 或 WH6_ROOT
-跳过自动 SMB，decode 完全离线。未配置时保留 /mnt/wh6 本地发现。
-虚拟机未开机、共享未启用或缓存未加载时明确失败，不重复提示密码。
-如果不再使用该授权，先卸载共享，再由管理员删除上述 sudoers 文件、固定
-命令及 /etc/nautilus-ctp-wh6 目录，最后删除项目本地配置。
+旧版迁移：重新 init-smb，验证成功后删除 config/wh6.local.credentials。
+如果此前已实际安装系统级辅助命令，由管理员先卸载旧挂载，再删除
+/etc/sudoers.d/nautilus-ctp-wh6、/usr/local/sbin/nautilus-ctp-wh6-mount
+及 /etc/nautilus-ctp-wh6（仅限此前工具安装的文件）；新工具不会自动修改系统。
+新的 FUSE 路径需要实机验证，旧 CIFS 验收不等同于 FUSE 验收。
 
 ```bash
 python3 tools/wh6/wh6.py export rb2701 min1 day --market SHME \

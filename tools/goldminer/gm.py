@@ -160,46 +160,59 @@ def classify(t, index, previous_day):
     raise ValueError(f"unresolved calendar day: {t}")
 
 
-def token_path():
-    return ROOT / "config/goldminer.local.token"
+def config_path():
+    return ROOT / "config/goldminer.local.toml"
 
 
-def save_token(path):
-    """Local credential initialization; never accept a secret on the command line."""
-    token = getpass.getpass("New GM_TOKEN (stored locally): ").strip()
-    if not token or any(c.isspace() for c in token):
-        raise ValueError("invalid empty or whitespace-containing GM token")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Temporary owner-only file and atomic replacement; never write a tracked config.
+def read_config(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o077):
+            raise ValueError(f"GM configuration must be an owner-only regular file: {path}")
+        try:
+            settings = tomllib.load(stream)
+        except tomllib.TOMLDecodeError:
+            raise ValueError(f"invalid GM TOML: {path}") from None
+    if set(settings) != {"serv_addr", "token"}:
+        raise ValueError(f"expected serv_addr and token in {path}; run init-config")
+    return settings
+
+
+def validate_token(token):
+    if not isinstance(token, str) or not token or any(c.isspace() or c == "\0" for c in token):
+        raise ValueError("missing or malformed GM token")
+    return token
+
+
+def init_config(path=None):
+    path = config_path() if path is None else path
+    if path.exists():
+        if input("Replace existing GM configuration? [y/N] ").strip().lower() != "y":
+            raise ValueError("configuration unchanged")
+    host, port = parse_serv_addr(input("Windows GM RPC host:port: ").strip())
+    token = validate_token(getpass.getpass("GM_TOKEN (stored locally): "))
     import tempfile
     fd, name = tempfile.mkstemp(prefix=".goldminer-token-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(token + "\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(f"serv_addr = {json.dumps(f'{host}:{port}')}\n")
+            stream.write(f"token = {json.dumps(token, ensure_ascii=False)}\n")
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
-    print(f"GM token saved locally: {path} (0600)")
+    print(f"GM configuration saved locally: {path} (0600)")
 
 
 def load_token(path=None):
     token = os.environ.get("GM_TOKEN")
-    if token:
-        return token
-    path = token_path() if path is None else path
-    if path.exists() or path.is_symlink():
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as f:
-            st = os.fstat(f.fileno())
-            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
-                    or stat.S_IMODE(st.st_mode) & 0o077):
-                raise ValueError(f"GM token must be an owner-only regular file: {path}")
-            token = f.read().strip()
-    else:
-        token = getpass.getpass("GM_TOKEN: ").strip()
-    if not token or any(c.isspace() for c in token):
-        raise ValueError("missing or malformed GM token")
-    return token
+    if token is None:
+        path = config_path() if path is None else path
+        if not path.exists():
+            raise ValueError("configure GM token with init-config or set GM_TOKEN")
+        token = read_config(path)["token"]
+    return validate_token(token)
 
 
 def parse_serv_addr(value):
@@ -214,16 +227,13 @@ def parse_serv_addr(value):
 
 def resolve_serv_addr(explicit=None, config=None):
     """CLI > environment > project-local configuration; no implicit localhost."""
-    config = ROOT / "config/goldminer.local.toml" if config is None else config
+    config = config_path() if config is None else config
     value = explicit if explicit is not None else os.environ.get("GM_SERV_ADDR")
     if value is None:
         if not config.is_file():
             raise ValueError("configure the Windows GM endpoint in config/goldminer.local.toml "
                              "or set GM_SERV_ADDR / --serv-addr")
-        settings = tomllib.loads(config.read_text(encoding="utf-8"))
-        if set(settings) != {"serv_addr"}:
-            raise ValueError(f"expected only serv_addr in {config}")
-        value = settings["serv_addr"]
+        value = read_config(config)["serv_addr"]
     host, port = parse_serv_addr(value)
     return f"{host}:{port}"
 
@@ -772,7 +782,7 @@ def export_wh6(root, symbol, start, end, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init-token", help="save GM token to owner-only local configuration")
+    sub.add_parser("init-config", help="save GM endpoint and token to one private local configuration")
     audit = sub.add_parser("audit", help="offline source/Bar diagnostics for an existing run")
     audit.add_argument("run_dir", type=nonempty_path)
     audit.add_argument("--out", type=nonempty_path)
@@ -830,8 +840,8 @@ def main():
             raise ValueError("ascending whole-second request bounds required")
         if hasattr(a, "from_day") and a.from_day > a.through_day:
             raise ValueError("invalid trading day range")
-        if a.command == "init-token":
-            save_token(token_path())
+        if a.command == "init-config":
+            init_config()
         elif a.command == "audit":
             audit_run(a.run_dir, a.out)
         elif a.command == "download":

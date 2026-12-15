@@ -66,15 +66,18 @@ class GoldminerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "multiple WH6"):
                 gm.resolve_wh6_root(search_roots=[root])
 
-    def test_default_token_path_is_project_local(self):
-        self.assertEqual(gm.token_path(), gm.ROOT / "config/goldminer.local.token")
+    def test_default_config_path_is_project_local(self):
+        self.assertEqual(gm.config_path(), gm.ROOT / "config/goldminer.local.toml")
 
-    def test_token_file_permissions(self):
+    def test_init_config_and_permissions(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "token"
-            with patch.dict(gm.os.environ, {}, clear=True), patch.object(gm.getpass, "getpass", return_value="test-token"):
-                gm.save_token(path)
+            path = Path(folder) / "goldminer.local.toml"
+            with patch.dict(gm.os.environ, {}, clear=True), \
+                    patch("builtins.input", return_value="guest:7001"), \
+                    patch.object(gm.getpass, "getpass", return_value="test-token"):
+                gm.init_config(path)
                 self.assertEqual(gm.load_token(path), "test-token")
+                self.assertEqual(gm.resolve_serv_addr(config=path), "guest:7001")
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 path.chmod(0o644)
                 with self.assertRaisesRegex(ValueError, "owner-only"):
@@ -85,13 +88,15 @@ class GoldminerTests(unittest.TestCase):
             config = Path(folder) / "goldminer.local.toml"
             with self.assertRaisesRegex(ValueError, "configure the Windows GM endpoint"):
                 gm.resolve_serv_addr(config=config)
-            config.write_text('serv_addr = "192.168.122.10:7001"\n')
+            config.write_text('serv_addr = "192.168.122.10:7001"\ntoken = "test-token"\n')
+            config.chmod(0o600)
             self.assertEqual(gm.resolve_serv_addr(config=config), "192.168.122.10:7001")
-            with patch.dict(gm.os.environ, {"GM_SERV_ADDR": "guest.local:7002"}):
+            with patch.dict(gm.os.environ, {"GM_SERV_ADDR": "guest.local:7002", "GM_TOKEN": "override"}):
                 self.assertEqual(gm.resolve_serv_addr(config=config), "guest.local:7002")
                 self.assertEqual(gm.resolve_serv_addr("127.0.0.1:7003", config), "127.0.0.1:7003")
+                self.assertEqual(gm.load_token(config), "override")
             config.write_text('serv_addr = "guest:7001"\nextra = 1\n')
-            with self.assertRaisesRegex(ValueError, "expected only serv_addr"):
+            with self.assertRaisesRegex(ValueError, "expected serv_addr and token"):
                 gm.resolve_serv_addr(config=config)
 
     def test_invalid_service_address_is_rejected(self):

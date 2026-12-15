@@ -12,12 +12,10 @@ GM SDK、pandas、six 和正常认证的掘金终端，离线转换、对账只�
 不代表新部署已通过。账号此前实测授权最近五个交易日（不含当日），不是永久免费承诺；
 最早自然日限制可能截断前一夜盘。不得绕过授权。
 
-首次设置本地 Token 后，日常只需一条命令：
+首次初始化本地配置后，日常只需一条命令：
 
 ```bash
-cp config/goldminer.example.toml config/goldminer.local.toml
-# 编辑 serv_addr 为 Windows 虚拟机实际地址
-python3 tools/goldminer/gm.py init-token  # 仅首次或轮换 Token
+python3 tools/goldminer/gm.py init-config  # 仅首次或配置变更
 uv run --script tools/goldminer/gm.py run
 ```
 
@@ -87,7 +85,7 @@ python3 -B -m unittest discover -s tools/goldminer
 
 ## WH6 可延后对账
 
-`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，否则复用 WH6 工具的项目 SMB 配置按需挂载，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
+`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，否则复用 WH6 工具的项目 SMB 配置按需挂载，再检查项目 FUSE 挂载目录及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
 
 ## KVM Windows 终端及本机 Token
 
@@ -109,11 +107,12 @@ IPv4 地址（建议稳定 DHCP 地址），用 PowerShell 的
 认证和权限。无法连接时明确失败，不自动启动或反复登录终端。
 远程监听、SDK 返回的服务地址及历史查询权限仍须实际联调确认。
 
-Token 沿用 `python3 tools/goldminer/gm.py init-token`，无回显保存至
-`config/goldminer.local.token`（0600，由 Git 忽略），已有有效文件无需
-重新初始化。环境变量 GM_TOKEN 可覆盖。不要把 Token 写入命令参数、
-Git 跟踪文件或研究清单。离线 `--ticks`、convert、replay、compare、
-audit 不读取终端地址、不连接终端；WH6 对账仍可能按独立配置访问 SMB。
+Token 与 serv_addr 统一存放在 config/goldminer.local.toml（0600、Git 忽略）。
+init-config 无回显输入 Token。环境变量 GM_TOKEN 可覆盖。旧版用户需重新
+init-config，确认可用后删除 config/goldminer.local.token；不再读取旧 Token 文件。
+不要将 Token 写入命令参数、Git 跟踪文件或研究清单。
+离线 --ticks、convert、replay、compare、audit 不读取掘金配置、不连接终端；
+WH6 对账仍可能按独立配置访问 SMB。
 
 ## 生产回放诊断审计
 
@@ -127,4 +126,4 @@ audit 不读取终端地址、不连接终端；WH6 对账仍可能按独立配�
 
 `replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。
 
-WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb` 安装固定只读挂载授权（仅初始化需要 Ubuntu sudo 认证，日常不提示密码）。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。
+WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb` 保存项目内 WH6 配置，使用 rclone/FUSE 用户态只读挂载（工具不调用 sudo）。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。
