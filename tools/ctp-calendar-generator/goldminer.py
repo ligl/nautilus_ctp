@@ -72,7 +72,7 @@ def collect(api, year):
                            "year": year, "session_scope": "undated"}}
     for ex in EXCHANGES:
         days = json.loads(api.get_trading_dates_by_year(ex, year, year).to_json(orient="records"))
-        annual(ex, year, days, set(), False)
+        annual(ex, year, days, False)
         records = api.get_symbol_infos(sec_type1=1040, exchanges=ex, df=False)
         selected = select_contracts(records, ex, year)
         contracts = [r["symbol"] for r in selected]
