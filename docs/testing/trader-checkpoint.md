@@ -1243,3 +1243,7 @@ Owner qcore 736c435 由原 GM 包生成候选，生产 ctp-calendar check 返回
 ### Calendar 包集成
 
 ctp-calendar-generator 在同一进程直接调用 GM，取消品种白名单，归档可选。14 项离线测试通过。Python 3.12 隔离 wheel 导入 gm.api，模拟六所 SDK 响应及原始生命周期包回放生成 12 份文件与 736c435 候选字节一致。旧包已筛选，真实无白名单查询及新候选 Rust 校验待执行。正式日历未改。
+
+### Calendar generator 独立配置
+
+Owner qcore 11e0175：18 项测试、CLI、离线 sdist/wheel 构建通过。生成器默认读取工作目录 config/goldminer.local.toml，显式 --config 优先，归档回放无需凭证；模板随 wheel 分发。本次配置变更的测试和真实在线生成待 owner 验证。

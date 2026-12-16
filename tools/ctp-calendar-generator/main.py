@@ -50,7 +50,7 @@ def main():
             parser.error("use --save-archive only with online collection")
         data = evidence(args.from_archive)
     else:
-        config = args.config or Path.home() / ".config/ctp-calendar/goldminer.toml"
+        config = args.config or Path("config/goldminer.local.toml")
         if not config.is_file():
             parser.error(f"provide --config or configure {config}")
         data = download(config, policy)

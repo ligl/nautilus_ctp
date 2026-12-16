@@ -1,0 +1,6 @@
+/config/*.local.toml
+/.venv/
+/build/
+/dist/
+/*.egg-info/
+__pycache__/

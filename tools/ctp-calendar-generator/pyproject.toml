@@ -16,3 +16,4 @@ py-modules = ["main", "generate", "goldminer", "shfe"]
 
 [tool.setuptools.data-files]
 "share/ctp-calendar-generator/policies" = ["policies/*.toml"]
+"share/ctp-calendar-generator/config" = ["config/goldminer.example.toml"]
