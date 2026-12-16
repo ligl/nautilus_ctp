@@ -139,3 +139,10 @@ WH6 对账仍可能按独立配置访问 SMB。
 `replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。
 
 WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb` 保存项目内 WH6 配置，使用 rclone/FUSE 用户态只读挂载（工具不调用 sudo）。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。
+
+
+### Calendar 数据源探测（2026-12-16）
+
+从仓库根目录运行 `uv run --script tools/goldminer/calendar_probe.py --years 2025 2026 2027 --extra SHFE.au2306`。沿用 GM 本地配置，按六所逐年检查自然日覆盖和年内相邻交易日期，抓取当前期货代码及按批请求的实际月份合约时段。extra 单独检查到期合约能否查询，不代表历史时段生效日。输出目录内 summary.json 记录各项结果，原始日历、时段及筛选前代码列表分别保存。任一查询或结构检查失败返回 1。失败时仅保存 SDK 异常类型，不能直接判定权限不足。零退出仅表示所测结构一致，不能证明品种完整、节前夜盘、竞价阶段或历史有效期。探测脚本仅用于研究，未生成或发布日历。
+
+正式 Python 生产端可独立部署，只交付候选 TOML 目录。消费端发布前必须对同一候选目录运行已有 Rust `ctp-calendar --root <目录> check`（TradingCalendar::load），缺少校验程序或校验失败不得发布。可追加 `check --coverage SHFE RB 2026-01-05 2026-12-30` 检查指定范围。加载成功不能证明外部事实完整。
