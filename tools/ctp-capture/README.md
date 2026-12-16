@@ -399,3 +399,19 @@ receipt 而非交易所源时间，须人工核对业务日及最终交易阶段
 ### MD-only 证据元数据（B4/B6）
 
 每个新 MD-only run 在 native Create 前写 capture-request.json，记录实际配置的 MD 与 Trader 前置（后者未连接）、匹配端点组得到的环境名称、SDK pin/hash、请求合约、观察时长及启动时刻，不记录账户凭据。正常或可返回的失败结束写 summary.json：最后阶段、SDK 自报版本（若已取得）、实际订阅响应中见到的合约、观察开始/结束与完成时刻、全部订阅确认后的逐合约 Snapshot 计数。硬超时/崩溃可能仅有 request 或部分原始记录；缺 summary 不算通过。PASS 仅是采集程序在所请求窗口完成，允许零帧，既不证明行情完整也不证明日终最终性。截止后的 callback tail 未排空，明确保留限制。原有 events.jsonl 格式、订阅/观察时长及原生生命周期不变。原始 flow 不分享；只提供 request、summary、events（按隐私约束脱敏）供离线研究。真实收盘只能使用 simnow-simulation.local.toml；旧 capture 没有元数据仍可用于限定的原始观察，不得倒推环境或连续覆盖。
+
+离线检查器自动读取 `events.jsonl` 同目录的两个 sidecar，输出
+`capture_metadata`（含各 sidecar 的 SHA256）。状态分别为
+LEGACY_NO_METADATA、INCOMPLETE_METADATA、CAPTURE_FAILED、
+INCONSISTENT_METADATA、RECORDED_STREAM_CONSISTENT；最后一种仅说明已实施的
+交叉核对相符，不是原生行情验收 PASS。检查实际配置端点配对、请求/终结摘要、
+订阅终结及合约集合、全部确认后按原始记录顺序的逐合约/全日计数、MD 错误、
+接收时间与观察窗口。分析子集或目标业务日过滤不影响采集总计数；
+订阅终结后已排队的帧可以早于观察循环开始。未认证 SDK/远端身份、
+原始事件完整性、完整登录生命周期或源时间连续性。
+
+`daily_close_limitations` 单列非仿真端点、收盘 receipt cutoff 不在观察窗口内部、
+零观察帧、目标业务日缺收盘前/后帧、接收时钟倒退与未排空尾部。旧/失败/冲突记录
+仍提取可见统计，不改写原始数据；没有 events.jsonl 时本工具无法分析。
+报告及参考对账均保持 NOT_ESTABLISHED，不因 sidecar 一致而提高最终性判定。
+交易所身份变化（包含缺失与恢复）即使 OHLCV 相同也保留在变化点中。

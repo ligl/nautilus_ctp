@@ -309,3 +309,14 @@ B4日线最终性及B6原生覆盖仍待证据。详见
 ## 2026-12-16 B4/B6 证据采集补充
 
 原生日终采证尚未取得。MD-only 采集补充 capture-request.json / summary.json，记录实际配置端点归属及采集阶段、窗口与计数；不将程序 PASS 或订阅响应视为真实交易时段连续性。未修改生产，新增端点配对单元测试及 capture 构建待本机验证。见 [Bar 设计](../design/ctp-bar-aggregation.md) 与 [采集工具](../../tools/ctp-capture/README.md)。
+
+### 2026-12-16 B4/B6 离线证据交叉核对
+
+基于 cb1bc64e 的 MD-only sidecar 契约，离线日终分析器增加
+`capture_metadata`：同时核对请求/终结摘要与实际 events，按订阅终结后
+**记录顺序**统计所有请求合约、所有 TradingDay 的帧数（不按分析子集过滤），
+独立检查端点组、失败/缺失记录、订阅回复、MD 错误、观察窗口；保留原始
+目标日统计及交易所标识变化。RECORDED_STREAM_CONSISTENT 不是最终性、
+连续性或完整原生生命周期通过，未排空 tail 仍是限制。新增和原有 Python
+测试共 11/11 PASS，py_compile PASS（云端，仅合成输入，无联网、无 Rust/SDK）。
+未取得原厂日终真实证据，B4/B6 仍开放；生产 Bar 与交易逻辑不变。
