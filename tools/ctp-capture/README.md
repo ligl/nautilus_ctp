@@ -60,7 +60,7 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 
 ## SimNow 6.7.13 探针
 
-在线运行前先读[两套环境与开放时段](../../docs/development/test-environments.md#simnow-两套环境与开放时段现行研究基线2026-12-16)。`simnow.local.toml` 是第二套 API 测试（非全天开放），`simnow.first.local.toml` 是第一套。下面的通用第二套示例仅用于其服务窗口内的接口验证；真实收盘、日切、结算研究须选择第一套，不能用第二套回放行情替代。
+在线运行前先读[环境命名与开放时段](../../docs/development/test-environments.md#simnow-environments)。`simnow-7x24.local.toml` 是7×24 测试环境 API 测试（非全天开放），`simnow-simulation.local.toml` 是仿真环境。下面的通用7×24 测试环境示例仅用于其服务窗口内的接口验证；真实收盘、日切、结算研究须选择仿真环境，不能用7×24 测试环境回放行情替代。
 
 SimNow 与 TTS 共用回报采集器，分别构建对应 SDK 的二进制文件。在仓库根目录执行。
 
@@ -74,11 +74,11 @@ timeout 20s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
   config/test-environments/simnow.example.toml --sdk-smoke
 ```
 
-SDK smoke 校验两组库的哈希，创建、注册回调，在本机回环 TCP 前置执行 Init 并观察两端连接后释放 MD 和 Trader API。不连接柜台、不登录、不报单；不验证 CTP 协议握手。在线运行需要在 `config/test-environments/simnow.local.toml` 填写同一环境的两个前置及明确的 `production_mode`。只读模式还需账户字段。填入 AppID 和 AuthCode 时先认证再登录，二者留空时直接尝试登录。
+SDK smoke 校验两组库的哈希，创建、注册回调，在本机回环 TCP 前置执行 Init 并观察两端连接后释放 MD 和 Trader API。不连接柜台、不登录、不报单；不验证 CTP 协议握手。在线运行需要在 `config/test-environments/simnow-7x24.local.toml` 填写同一环境的两个前置及明确的 `production_mode`。只读模式还需账户字段。填入 AppID 和 AuthCode 时先认证再登录，二者留空时直接尝试登录。
 
 ```bash
 timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
-  config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+  config/test-environments/simnow.example.toml config/test-environments/simnow-7x24.local.toml --read-only
 ```
 
 用 `--connect-only` 可以单独验证前置连通。可选 `CTP_SIMNOW_INSTRUMENT` 增加合约查询和首条行情采集。运行目录在 `test_data/local/evidence/captures/simnow/`。[本地验证结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-sdk-smoke.md)
@@ -133,7 +133,7 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
   CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_RATE=1 \\
   CTP_CAPTURE_FEE_EXCHANGE=SHFE CTP_CAPTURE_QUERY_ONLY=1 \\
   timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \\
-    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+    config/test-environments/simnow.example.toml config/test-environments/simnow-7x24.local.toml --read-only
 )
 ```
 
@@ -151,7 +151,7 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
 
 ### 仅 SimNow 模拟账户的结算确认授权
 
-原厂 ErrorID 42 = SETTLEMENT_INFO_NOT_CONFIRMED。默认手续费实验不确认结算。如果操作者确实同意确认该模拟账户的结算结果，可在 --commission-test 额外设置 `CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1`；该开关不适用于只读模式或其他环境，沿用固定第二套前置及显式报单许可门禁。请求19须成功才进行实验，记录授权和确认回报；这不等于已验证结算正文。失败后先检查既有 run 的提交记录及持仓，不自动重跑。
+原厂 ErrorID 42 = SETTLEMENT_INFO_NOT_CONFIRMED。默认手续费实验不确认结算。如果操作者确实同意确认该模拟账户的结算结果，可在 --commission-test 额外设置 `CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1`；该开关不适用于只读模式或其他环境，沿用固定7×24 测试环境前置及显式报单许可门禁。请求19须成功才进行实验，记录授权和确认回报；这不等于已验证结算正文。失败后先检查既有 run 的提交记录及持仓，不自动重跑。
 
 
 ### 动态计费额度：两轮只读查询对照
@@ -164,9 +164,9 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
   export CTP_CAPTURE_QUOTA_EVIDENCE=1 CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
   unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT
   timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
-    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+    config/test-environments/simnow.example.toml config/test-environments/simnow-7x24.local.toml --read-only
   CTP_PRIVATE_REPLAY=1 timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
-    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+    config/test-environments/simnow.example.toml config/test-environments/simnow-7x24.local.toml --read-only
 )
 ```
 
@@ -199,7 +199,7 @@ python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
   CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_EXCHANGE=SHFE \
   CTP_CAPTURE_FEE_PRODUCT=rb \
   timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
-    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+    config/test-environments/simnow.example.toml config/test-environments/simnow-7x24.local.toml --read-only
 )
 ```
 
@@ -231,7 +231,7 @@ python3 tests/regression/extract-ctp-6713-evidence.py --m3-only \
 
 ### M3 四所纯今仓费用判别（仅 SimNow 7×24）
 
-新增 `--m3-commission-test`，固定第二套 40001/40011、独立 orders_enabled=true profile、CTP_CAPTURE_M3_TEST=1、CTP_CAPTURE_NATIVE_DIAGNOSTICS=1，目标仅 sc2701 / m2701 / MA701 / IF2701。显式授权且独占模拟账户才运行。先精确合约/费率查询（当前 Close 与 CloseToday 必须有差档），确认目标全空、无全账户活动单/冻结/特殊仓，保留其他仓位数量；单手限价 Open 后只有实际确认一手纯今投机多头和同一新成交才发一手 CloseToday（INE）或 Close（DCE/CZCE/CFFEX）。采用实际最优对手报价，不人为制造成交或指定偏移价格。不自动确认结算。工作单仅取消本次命令的已证原生归属；任何失败停止，不自动重试或发送未证清理单。完整查询、同一交易日、本地 ingress 稳定切面、身份与成交归属检查、基线恢复和前后费率一致后才输出观察 marker。已有非目标仓不要求平仓，但必须可核对；失败可能留下模拟仓/委托，先人工只读检查，不能直接重跑。
+新增 `--m3-commission-test`，固定7×24 测试环境 40001/40011、独立 orders_enabled=true profile、CTP_CAPTURE_M3_TEST=1、CTP_CAPTURE_NATIVE_DIAGNOSTICS=1，目标仅 sc2701 / m2701 / MA701 / IF2701。显式授权且独占模拟账户才运行。先精确合约/费率查询（当前 Close 与 CloseToday 必须有差档），确认目标全空、无全账户活动单/冻结/特殊仓，保留其他仓位数量；单手限价 Open 后只有实际确认一手纯今投机多头和同一新成交才发一手 CloseToday（INE）或 Close（DCE/CZCE/CFFEX）。采用实际最优对手报价，不人为制造成交或指定偏移价格。不自动确认结算。工作单仅取消本次命令的已证原生归属；任何失败停止，不自动重试或发送未证清理单。完整查询、同一交易日、本地 ingress 稳定切面、身份与成交归属检查、基线恢复和前后费率一致后才输出观察 marker。已有非目标仓不要求平仓，但必须可核对；失败可能留下模拟仓/委托，先人工只读检查，不能直接重跑。
 
 按前文 build，运行 `cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --no-default-features --features simnow --lib m3_commission` 和 `python3 tests/regression/verify-m3-simnow-trial.py --self-test`。明确接受上述模拟报撤单后，在仓库根目录 `bash tests/regression/run-m3-simnow.sh --execute`，串行四所且首个失败即停止，输出目录 m3-trades.*。仅分享各 JSON 摘要（不要上传原始 logs/flow/配置）。该出口是日内差分与候选估算观察，不是逐笔结算证明。0.005/手仅保留为历史诊断候选、不加入生产算法。只读重复/非零冻结/部分成交、今昨混仓、GFEX 差档、RESTART 有成交覆盖和最终结算仍须独立验证；不保证每个限价命令成交或出现工作单。工具候选尚待 Owner 本机编译运行。
 
@@ -253,26 +253,26 @@ DCE/CZCE/INE 已有纯今费率匹配实证，CFFEX 两腿残差约1.005 CNY；�
 
 #### GFEX discriminator / CFFEX fee diagnostics
 
-原生 ps2701 当前差档（Open/Close 0.0001、CloseToday 0）与合约数量字段已查询。仅固定第二套 SimNow 隔离账户、操作者明确授权时运行 `bash tests/regression/run-m3-simnow.sh --execute --confirm-settlement --gfex-only`。复用一手开/普通平，预检包括 ps2701；不推导生产 offset-specific 最小开仓量，不在失败后自动加量/重报。原有批量选择保持不变。IF2701 旧 capture 可直接使用 verify-m3-simnow-trial.py 再导出 accepted-cut 的账户 Commission/FrozenCommission 和目标仓位对应字段，缺失仓位行不等于累计费用0；不需要新报单。当前报撤单费率0/0/1/1仅为额外1元候选，剩余0.005不作常数。待本机测试。
+原生 ps2701 当前差档（Open/Close 0.0001、CloseToday 0）与合约数量字段已查询。仅固定SimNow 7×24 测试环境 隔离账户、操作者明确授权时运行 `bash tests/regression/run-m3-simnow.sh --execute --confirm-settlement --gfex-only`。复用一手开/普通平，预检包括 ps2701；不推导生产 offset-specific 最小开仓量，不在失败后自动加量/重报。原有批量选择保持不变。IF2701 旧 capture 可直接使用 verify-m3-simnow-trial.py 再导出 accepted-cut 的账户 Commission/FrozenCommission 和目标仓位对应字段，缺失仓位行不等于累计费用0；不需要新报单。当前报撤单费率0/0/1/1仅为额外1元候选，剩余0.005不作常数。待本机测试。
 
-#### M3 mixed holdings and replay (first SimNow fronts)
+#### M3 mixed holdings and replay (SimNow simulation fronts)
 
-`bash tests/regression/run-m3-replay.sh` uses the existing second-environment profile and actual day trades for sequential QUICK/RESTART read-only evidence. Share only replay.json. No settlement confirmation or order.
-Mixed trial deliberately retains one simulated lot between genuine Trader days. Use a separately configured private local TOML for the first SimNow fronts (Trader tcp://182.254.243.31:30001, MD tcp://182.254.243.31:30011), never a production account; no automatic credential/profile migration. Operator must explicitly agree to carry and settlement confirmation. Example: `bash tests/regression/run-m3-mixed.sh --seed --confirm-settlement m2701 FIRST_LOCAL.toml`. Keep output capture path and events_sha256. After a later actual Trader day, `bash tests/regression/run-m3-mixed.sh --resume --confirm-settlement m2701 FIRST_LOCAL.toml SEED_RUN SHA256` verifies original native trade and surviving old detail before opening one new lot and closing both individually. Supported m2701, MA701, IF2701, ps2701; run separately; no automatic batch seed or cleanup. Other holdings preserved in each session. Only share sanitized observation.json, not raw native IDs, log or credentials. Same-day resume, nonflat seed, fees not discriminating, rejected order or identity mismatch stops. Do not rerun failed seed or resume. Newly implemented candidate requires local compilation/tests; no production rule or settlement claim.
+`bash tests/regression/run-m3-replay.sh` uses the existing SimNow 7x24 profile and actual day trades for sequential QUICK/RESTART read-only evidence. Share only replay.json. No settlement confirmation or order.
+Mixed trial deliberately retains one simulated lot between genuine Trader days. Use a separately configured private local TOML for the SimNow simulation fronts (Trader tcp://182.254.243.31:30001, MD tcp://182.254.243.31:30011), never a production account; no automatic credential/profile migration. Operator must explicitly agree to carry and settlement confirmation. Example: `bash tests/regression/run-m3-mixed.sh --seed --confirm-settlement m2701 config/test-environments/simnow-simulation.local.toml`. Keep output capture path and events_sha256. After a later actual Trader day, `bash tests/regression/run-m3-mixed.sh --resume --confirm-settlement m2701 config/test-environments/simnow-simulation.local.toml SEED_RUN SHA256` verifies original native trade and surviving old detail before opening one new lot and closing both individually. Supported m2701, MA701, IF2701, ps2701; run separately; no automatic batch seed or cleanup. Other holdings preserved in each session. Only share sanitized observation.json, not raw native IDs, log or credentials. Same-day resume, nonflat seed, fees not discriminating, rejected order or identity mismatch stops. Do not rerun failed seed or resume. Newly implemented candidate requires local compilation/tests; no production rule or settlement claim.
 
-RESTART 只读采集可能在当前 query/login 等待阶段收到 typed Trader 报撤单错误回报。仅 SimNow read-only query-only RESTART 观察该类回报并保留原始证据，其余错误仍终止。不要把观察标记当作历史身份或 replay-complete。若已有完成的 QUICK，可用 `bash tests/regression/run-m3-replay.sh --quick-run EXISTING_QUICK_CAPTURE` 仅重新采集 RESTART，并导出两者的状态、脱敏错误统计；失败仍非零退出。混仓脚本示例 FIRST_LOCAL 必须替换为实际私有第一套 TOML，缺失时明确报错，不自动复制或创建凭据。待本机验证。
+RESTART 只读采集可能在当前 query/login 等待阶段收到 typed Trader 报撤单错误回报。仅 SimNow read-only query-only RESTART 观察该类回报并保留原始证据，其余错误仍终止。不要把观察标记当作历史身份或 replay-complete。若已有完成的 QUICK，可用 `bash tests/regression/run-m3-replay.sh --quick-run EXISTING_QUICK_CAPTURE` 仅重新采集 RESTART，并导出两者的状态、脱敏错误统计；失败仍非零退出。混仓脚本示例 SIMULATION_LOCAL 必须替换为实际私有仿真环境 TOML，缺失时明确报错，不自动复制或创建凭据。待本机验证。
 
 #### M3 nonzero close reservation and settlement availability
 
-Only with explicit authorization for the isolated second SimNow account: `bash tests/regression/run-m3-freeze.sh --execute --confirm-settlement rb2709 sc2701 m2701 MA701 IF2701 ps2701`. Each selected case requires its target flat and all account orders terminal/no freeze. Open one lot, submit one passive close at the native upper limit above the observed ask, record the actual working position/order fields, cancel the proven own order, verify release, close one lot; if the passive order filled and the target is provably flat, no further close. A working observation is not guaranteed, mismatches are evidence, and failed or ambiguous cases stop; do not rerun until checked. Share JSON summaries only. No production gate change. `bash tests/regression/run-m3-settlement.sh 20261211` is read-only and stores the statement body privately. Share availability.json only; an empty body or byte match does not verify settled fees. Mixed trial reports separate account and position Commission deltas where both rows are observed. Candidates require local validation.
+Only with explicit authorization for the isolated SimNow 7x24 account: `bash tests/regression/run-m3-freeze.sh --execute --confirm-settlement rb2709 sc2701 m2701 MA701 IF2701 ps2701`. Each selected case requires its target flat and all account orders terminal/no freeze. Open one lot, submit one passive close at the native upper limit above the observed ask, record the actual working position/order fields, cancel the proven own order, verify release, close one lot; if the passive order filled and the target is provably flat, no further close. A working observation is not guaranteed, mismatches are evidence, and failed or ambiguous cases stop; do not rerun until checked. Share JSON summaries only. No production gate change. `bash tests/regression/run-m3-settlement.sh 20261211` is read-only and stores the statement body privately. Share availability.json only; an empty body or byte match does not verify settled fees. Mixed trial reports separate account and position Commission deltas where both rows are observed. Candidates require local validation.
 
 #### M3 combined path experiment
 
-Prefer the independent path trial when explicitly authorized to carry TWO simulated long lots on one selected contract in the first SimNow environment. Run `bash tests/regression/run-m3-path.sh --seed --confirm-settlement m2701 FIRST_LOCAL.toml`; preserve Capture path and events_sha256. On a genuinely later Trader day run `--resume --confirm-settlement m2701 FIRST_LOCAL.toml SEED_RUN SHA256` with the same script. It opens one, closes twice, opens one, then leaves two simulated lots. Within THAT SAME Trader day use `--finish --confirm-settlement m2701 FIRST_LOCAL.toml RESUME_RUN SHA256`. Two read-only QUICK/RESTART sessions precede the final independent QUICK session; the latter verifies source snapshot and current native facts before closing the two remaining lots. No automatic retry, no automatic cleanup on ambiguous failure. Share only observation.json and QUICK/RESTART.json. Four eligible targets m2701/MA701/IF2701/ps2701. This is an evidence candidate; not an effective fee schedule, server coverage, or production admission. Existing one-lot mixed modes remain unchanged.
+Prefer the independent path trial when explicitly authorized to carry TWO simulated long lots on one selected contract in the SimNow simulation environment. Run `bash tests/regression/run-m3-path.sh --seed --confirm-settlement m2701 config/test-environments/simnow-simulation.local.toml`; preserve Capture path and events_sha256. On a genuinely later Trader day run `--resume --confirm-settlement m2701 config/test-environments/simnow-simulation.local.toml SEED_RUN SHA256` with the same script. It opens one, closes twice, opens one, then leaves two simulated lots. Within THAT SAME Trader day use `--finish --confirm-settlement m2701 config/test-environments/simnow-simulation.local.toml RESUME_RUN SHA256`. Two read-only QUICK/RESTART sessions precede the final independent QUICK session; the latter verifies source snapshot and current native facts before closing the two remaining lots. No automatic retry, no automatic cleanup on ambiguous failure. Share only observation.json and QUICK/RESTART.json. Four eligible targets m2701/MA701/IF2701/ps2701. This is an evidence candidate; not an effective fee schedule, server coverage, or production admission. Existing one-lot mixed modes remain unchanged.
 
 #### M3 六所只读普查、单步委托及结算核对
 
-先读[六所排程和证据矩阵](../../docs/design/ctp-exchange-rules-design.md)。以下命令中的 FIRST 必须指向第一套私有 TOML，所有 --run、run-m3-*.sh 都是在线入口，仅在取得对应授权后执行。脚本不代表授权，未授权时只跑离线 Python 和 Rust 测试。
+先读[六所排程和证据矩阵](../../docs/design/ctp-exchange-rules-design.md)。以下命令中的 SIMULATION_PROFILE 必须指向仿真环境私有 TOML，所有 --run、run-m3-*.sh 都是在线入口，仅在取得对应授权后执行。脚本不代表授权，未授权时只跑离线 Python 和 Rust 测试。
 
 ```bash
 python3 tests/regression/run-m3-fee-survey.py --self-test
@@ -282,12 +282,12 @@ python3 tests/regression/verify-ctp-6713-commission.py --self-test
 python3 tests/regression/test-m3-declaration-fees.py
 ```
 
-1. 在线只读用 run-m3-fee-survey.py --run FIRST --kind directory 获取每所期货目录，再单独 --kind depth 采集成交量。同日同所仅有一个行情来源时用于排序，行情缺失不推零。使用 --run FIRST --kind rates --from-directory DIR DEPTH 查询实际可选月份，按品种最多两个月。--only 可选指定月份，--exchange 可重复。建议先查 rates 再独立查 orders 隔离错误；二者都可用时 --kind both --from-directory DIR DEPTH 合并，同所每会话至多 8 合约，逐请求等终结。未传目录时仍可分别用 50/12 个静态候选，不代表当前挂牌。
+1. 在线只读用 run-m3-fee-survey.py --run SIMULATION_PROFILE --kind directory 获取每所期货目录，再单独 --kind depth 采集成交量。同日同所仅有一个行情来源时用于排序，行情缺失不推零。使用 --run SIMULATION_PROFILE --kind rates --from-directory DIR DEPTH 查询实际可选月份，按品种最多两个月。--only 可选指定月份，--exchange 可重复。建议先查 rates 再独立查 orders 隔离错误；二者都可用时 --kind both --from-directory DIR DEPTH 合并，同所每会话至多 8 合约，逐请求等终结。未传目录时仍可分别用 50/12 个静态候选，不代表当前挂牌。
 2. 离线 --review DIR DEPTH RATES ORDERS 重读各 survey.json 指向的原始 capture 并校验成功项哈希。实际日分组，按差档、成交量和到期排序，优先不同品种备份。screen_candidates 仅作预选，跳过冲突费率与 m2701。空响应保留，不替代显式零。产品级申报费不晋级客户适用。失败批保留路径与日志，不提升为成功。两次未证 Trader 登录中止。报告中的账户别名无法证明跨会话同一身份。
-3. 在线只读用 run-m3-path.sh --screen SYMBOL FIRST 预筛原普通平路径，已有 m2701 用 --observe SYMBOL FIRST SEED_RUN EVENTS_SHA256。新样本用 --sample-observe SYMBOL FIRST 取账户、委托、成交、持仓、明细、合约、费率和保证金基线。对新样本跨日，在新日首笔操作前离线执行 verify-m3-path.py OBS_RUN --sample-carry SYMBOL --source OPEN_RUN --source-sha256 HASH，逐 TradeID 核开仓日、方向、投保和数量。旧留样继续 --carry-observation，不可重新 seed。
-4. **模拟写操作**仅限明确授权的独占账户。新入口 run-m3-path.sh --sample --one-insert-cancel-remainder SYMBOL FIRST PLAN_JSON 每次最多一单，按新鲜对手价限价，可撤本次已确认归属的工作余量一次，无自动确认结算、重发或清仓。计划 JSON 由操作者核准并只留本机。day 为八位 Trader 日字符串，symbol 必须与命令和白名单一致，side 为持仓方向 long 或 short，offset 是字符串 0（开）、1（普通平）、3（沪能平今）、4（沪能平昨），quantity 为 1 或 2，before 为该方向 [今,昨]。min_available_cny 是按已核预算指定的正数，price_floor 和 price_ceiling 是委托限价上下界。baseline 为刚完成的当日只读原始目录，events_sha256 为其 events.jsonl 哈希。任何跨会话都须独立确认同一账户。资金阈值不能取代保证金核算。每腿重取计划。开仓要求当日无本目标委托或成交，禁止用于 m2701。
+3. 在线只读用 run-m3-path.sh --screen SYMBOL SIMULATION_PROFILE 预筛原普通平路径，已有 m2701 用 --observe SYMBOL SIMULATION_PROFILE SEED_RUN EVENTS_SHA256。新样本用 --sample-observe SYMBOL SIMULATION_PROFILE 取账户、委托、成交、持仓、明细、合约、费率和保证金基线。对新样本跨日，在新日首笔操作前离线执行 verify-m3-path.py OBS_RUN --sample-carry SYMBOL --source OPEN_RUN --source-sha256 HASH，逐 TradeID 核开仓日、方向、投保和数量。旧留样继续 --carry-observation，不可重新 seed。
+4. **模拟写操作**仅限明确授权的独占账户。新入口 run-m3-path.sh --sample --one-insert-cancel-remainder SYMBOL SIMULATION_PROFILE PLAN_JSON 每次最多一单，按新鲜对手价限价，可撤本次已确认归属的工作余量一次，无自动确认结算、重发或清仓。计划 JSON 由操作者核准并只留本机。day 为八位 Trader 日字符串，symbol 必须与命令和白名单一致，side 为持仓方向 long 或 short，offset 是字符串 0（开）、1（普通平）、3（沪能平今）、4（沪能平昨），quantity 为 1 或 2，before 为该方向 [今,昨]。min_available_cny 是按已核预算指定的正数，price_floor 和 price_ceiling 是委托限价上下界。baseline 为刚完成的当日只读原始目录，events_sha256 为其 events.jsonl 哈希。任何跨会话都须独立确认同一账户。资金阈值不能取代保证金核算。每腿重取计划。开仓要求当日无本目标委托或成交，禁止用于 m2701。
 5. 离线 verify-m3-path.py RUN --sample SYMBOL 输出实际数量变化及按各笔价格枚举的费用残差，普通平不预设费用分配。无成交、部分成交、撤单后仍有余量时逐项核实。稳定查询不能保证全局原子性。任何退出异常、状态不明或数量不符都先停止写操作，留存目录、核实柜台。不得直接重跑。
-6. 在线只读 run-m3-settlement.sh --day-snapshot FIRST 独立取全日账户、持仓、委托、成交与明细，离线用 verify-ctp-6713-commission.py --day-snapshot-run RUN 复核。run-m3-settlement.sh --status FIRST 查询确认状态，run-m3-settlement.sh YYYYMMDD FIRST 查询指定日结算和私有正文。三个入口均不确认结算。离线 verify-ctp-6713-commission.py --match-exchange EX --trade-run TRADE_RUN --settlement-run SETTLEMENT_RUN --day YYYYMMDD --instrument SYMBOL --same-account 仅在操作者已独立核实同账户时使用。TRADE_RUN 要求实际成交当日最后一笔之后的单组完整成交查询，结算来自更新的登录日。仅支持当前可识别的 GB18030 成交表。按唯一 TradeID 逐行比较交易条款，要求原生 OrderSysID 非空。STATEMENT_ROWS_MATCHED 不证明跨会话原始身份、独立报撤费或最终账户总额。缺表、跨日语义不明、无法关联的行不得按零处理。
+6. 在线只读 run-m3-settlement.sh --day-snapshot SIMULATION_PROFILE 独立取全日账户、持仓、委托、成交与明细，离线用 verify-ctp-6713-commission.py --day-snapshot-run RUN 复核。run-m3-settlement.sh --status SIMULATION_PROFILE 查询确认状态，run-m3-settlement.sh YYYYMMDD SIMULATION_PROFILE 查询指定日结算和私有正文。三个入口均不确认结算。离线 verify-ctp-6713-commission.py --match-exchange EX --trade-run TRADE_RUN --settlement-run SETTLEMENT_RUN --day YYYYMMDD --instrument SYMBOL --same-account 仅在操作者已独立核实同账户时使用。TRADE_RUN 要求实际成交当日最后一笔之后的单组完整成交查询，结算来自更新的登录日。仅支持当前可识别的 GB18030 成交表。按唯一 TradeID 逐行比较交易条款，要求原生 OrderSysID 非空。STATEMENT_ROWS_MATCHED 不证明跨会话原始身份、独立报撤费或最终账户总额。缺表、跨日语义不明、无法关联的行不得按零处理。
 
 ## TTS 7x24 跨日工程验证（2026-12-14）
 
@@ -323,7 +323,7 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
 字段不能解释成零值。原厂浮点 sentinel 按原样保留，不能当作有效价格。
 
 先按上文 SimNow 6.7.13 构建命令重新编译（现有本机 SDK 与 profile），
-只在操作者明确授权 MD-only 登录且第一套真实日盘收盘前运行。必须使用既有 `simnow.first.local.toml`（30011/30001），不是第二套 `simnow.local.toml`。举例在北京时间
+只在操作者明确授权 MD-only 登录且仿真环境真实日盘收盘前运行。必须使用既有 `simnow-simulation.local.toml`（30011/30001），不是7×24 测试环境 `simnow-7x24.local.toml`。举例在北京时间
 14:55 左右开始观察 3600 秒，覆盖 15:00 收盘和随后的可能更新。实际接收时段
 以记录为准；固定时长不构成最终性证据。禁止使用 TTS 7x24 代替真实收盘语义。
 
@@ -333,7 +333,7 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
   CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_QUOTE_SECONDS=3600 \
     timeout 3800s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
     config/test-environments/simnow.example.toml \
-    config/test-environments/simnow.first.local.toml --market-data-only
+    config/test-environments/simnow-simulation.local.toml --market-data-only
 )
 ```
 
@@ -344,10 +344,10 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
 现有录制可能只有 ClosePrice，仍可先离线读取；新增字段尚待采集器编译和
 真实验证。不得将包含私有账户信息的完整原始记录提交 Git。
 
-#### 第一套只读复核补充（2026-12-15）
+#### 仿真环境只读复核补充（2026-12-15）
 
-- run-m3-fee-survey.py --run FIRST --kind margins --from-directory DIR --only SYMBOL ... 单独查询明确的已挂牌备选，按交易所分组，每批至多 8 个，选择合约、交易所和投机。与目录、depth、rates、orders 一起 --review 时，native_rate_cells_by_day 按 Trader 日统计实际观察格数。margin_at_upper_limit_only 仅在同日同所唯一行情和唯一绝对客户保证金率均有效时按方向列示单手估值。不将相对费率、空响应或合约无效价格换算成保证金。
-- run-m3-settlement.sh --account-cny YYYYMMDD FIRST 是只读对照，要求先确认该登录用户对应目标 CNY AccountID。指定 InvestorID、AccountID、CurrencyID 和结算日，与默认空 AccountID、空 CurrencyID 选择器分开。终结和返回身份独立判断。--status 的 reported_confirm_date 只表示原生返回，不能据此认定完整账户范围。
+- run-m3-fee-survey.py --run SIMULATION_PROFILE --kind margins --from-directory DIR --only SYMBOL ... 单独查询明确的已挂牌备选，按交易所分组，每批至多 8 个，选择合约、交易所和投机。与目录、depth、rates、orders 一起 --review 时，native_rate_cells_by_day 按 Trader 日统计实际观察格数。margin_at_upper_limit_only 仅在同日同所唯一行情和唯一绝对客户保证金率均有效时按方向列示单手估值。不将相对费率、空响应或合约无效价格换算成保证金。
+- run-m3-settlement.sh --account-cny YYYYMMDD SIMULATION_PROFILE 是只读对照，要求先确认该登录用户对应目标 CNY AccountID。指定 InvestorID、AccountID、CurrencyID 和结算日，与默认空 AccountID、空 CurrencyID 选择器分开。终结和返回身份独立判断。--status 的 reported_confirm_date 只表示原生返回，不能据此认定完整账户范围。
 - check-ctp-settlement.py 的严格序列检查保持不变。verify-ctp-6713-commission.py --settlement-availability-run RUN --day YYYYMMDD 遇到多片段全零序号会额外核对原始接收顺序、各片段 SHA256 和完整长度，返回 BLOCKED 及非零退出码。不得把 CAPTURE_ORDER_ONLY_ALL_ZERO_SEQUENCE 用作逐笔结算证明。
 
 

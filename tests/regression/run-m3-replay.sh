@@ -30,7 +30,7 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONF
 export CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_CAPTURE_QUOTA_EVIDENCE=1 CTP_CAPTURE_POSITION_DETAIL=1
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
 profile=config/test-environments/simnow.example.toml
-local_profile=config/test-environments/simnow.local.toml
+local_profile=config/test-environments/simnow-7x24.local.toml
 [[ -x "$probe" && -f "$local_profile" ]] || exit 2
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-replay.XXXXXX)

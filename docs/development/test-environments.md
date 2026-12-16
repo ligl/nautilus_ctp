@@ -1,29 +1,41 @@
 # 测试环境选择与证据分工
 
-2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 第二套 API 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.md) · [TTS 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md) · [SimNow 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
+2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 7×24 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.md) · [TTS 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md) · [SimNow 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
 
-## SimNow 两套环境与开放时段（现行研究基线，2026-12-16）
+<a id="simnow-environments"></a>
 
-本节为仓库在线验证的统一时段及环境选择依据；后续排程先读本节、再核对实际私有 profile，不能仅依据前置连接超时推测柜台开放时间。时间统一为 Asia/Shanghai (UTC+8)。
+## SimNow 环境命名、能力与开放时段（2026-12-16）
+
+本节为仓库在线验证的统一命名、时段及环境选择依据。项目以用途命名，不以供方序号命名：
+
+| 规范名称 | 项目标识 | 旧称（仅供历史证据解释） |
+|---|---|---|
+| SimNow 仿真环境 | `simnow-simulation` | SimNow 第一套 |
+| SimNow 7×24 测试环境 | `simnow-7x24` | SimNow 第二套、7×24 API 测试 |
+| OpenCTP TTS 7×24 测试环境 | `tts-7x24` | TTS 7×24 |
+
+SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标识表达连接对象及业务能力，不是 SDK feature、生产模式或授权。7×24 保留供方命名，不代表连续开放。历史报告、原始记录、证据状态码及显式授权 token 维持原值，不追溯重写。新文档、CLI 参数占位符、操作指引使用规范名称。
+
+后续排程先读本节、再核对实际私有 profile，不能仅依据前置连接超时推测柜台开放时间。时间统一为 Asia/Shanghai (UTC+8)。
 
 | 子环境 | Trader 前置 | MD 前置 | 公布的常规服务时间 | 用途 |
 |---|---|---|---|---|
-| 第一套第1组 | tcp://182.254.243.31:30001 | tcp://182.254.243.31:30011 | 与实际生产环境一致 | 当期行情、真实业务日切换及结算研究 |
-| 第一套第2组 | tcp://182.254.243.31:30002 | tcp://182.254.243.31:30012 | 同上 | 同套备用组 |
-| 第一套第3组 | tcp://182.254.243.31:30003 | tcp://182.254.243.31:30013 | 同上 | 同套备用组 |
-| 第二套（7×24 API 测试） | tcp://182.254.243.31:40001 | tcp://182.254.243.31:40011 | 交易日16:00至次日09:00；非交易日16:00至次日12:00 | 盘后接口调试；不提供完整结算服务 |
+| 仿真环境第1组 | tcp://182.254.243.31:30001 | tcp://182.254.243.31:30011 | 与实际生产环境一致 | 当期行情、真实业务日切换及结算研究 |
+| 仿真环境第2组 | tcp://182.254.243.31:30002 | tcp://182.254.243.31:30012 | 同上 | 同套备用组 |
+| 仿真环境第3组 | tcp://182.254.243.31:30003 | tcp://182.254.243.31:30013 | 同上 | 同套备用组 |
+| 7×24 测试环境 | tcp://182.254.243.31:40001 | tcp://182.254.243.31:40011 | 交易日16:00至次日09:00；非交易日16:00至次日12:00 | 盘后接口调试；不提供完整结算服务 |
 
 来源：[CTP SimNow 接入说明镜像](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html) 列出以上地址和服务时段；[ctp-python 开发指南](https://cloudquant.github.io/ctp-python/development-guide/) 对主组地址交叉核对。此次官方站 https://www.simnow.com.cn/ 及 openctp 监控页无法直接访问，因此保留公开说明及既有实测的来源边界，而不是称为本轮重新取得官方服务承诺。较早资料的非交易日截止时刻曾写15:00，不覆盖现行研究基线的12:00。7×24是环境名称，不是全天可连接保证；节假日、维护与实际可达性仍可能变化。
 
-第一套具体品种的连续交易、竞价、夜盘及实际业务日参见 config/calendar 下年度日历和 schedule.toml；这些是市场时段，不是 MD/Trader 前置精确开关时间。公开说明未明确第一套午间登录可用性、盘前开启分钟、盘后断开分钟，不将其推定为固定保证。日终观察在日盘收盘前已连接第一套后保持订阅至盘后，实际断开与未收到盘后帧如实记录。
+仿真环境具体品种的连续交易、竞价、夜盘及实际业务日参见 config/calendar 下年度日历和 schedule.toml；这些是市场时段，不是 MD/Trader 前置精确开关时间。公开说明未明确仿真环境午间登录可用性、盘前开启分钟、盘后断开分钟，不将其推定为固定保证。日终观察在日盘收盘前已连接仿真环境后保持订阅至盘后，实际断开与未收到盘后帧如实记录。
 
-本机已存在两份独立私有配置（Owner 此前明确提供路径及第二套端点）：
+本机两份既有独立私有配置按以下名称迁移（不更改内容及端点）：
 
-- config/test-environments/simnow.first.local.toml：第一套，当前第1组30011/30001；用于 B4 当期日终 MD-only、真实日切及 M3 第一套研究。
-- config/test-environments/simnow.local.toml：第二套40011/40001；用于其开放窗口内的 API 验证。不可作为 B4 真实收盘采证的替代。
+- config/test-environments/simnow-simulation.local.toml：仿真环境，当前第1组30011/30001；用于 B4 当期日终 MD-only、真实日切及 M3 仿真环境研究。
+- config/test-environments/simnow-7x24.local.toml：7×24 测试环境40011/40001；用于其开放窗口内的 API 验证。不可作为 B4 真实收盘采证的替代。
 - 两份配置均 Git 忽略，凭据留本机；不自动换组、不修改私有配置、不因连接失败自动切至另一套。
 
-既有本机证据：[Trader checkpoint](../testing/trader-checkpoint.md) 中 run-1797243086932432174-510158 在12-14约18:11第一套连接超时，run-1797254778966629438-520300 随后第一套只读 preflight 完成（Trader day 20261215）。2026-12-16 12:30 Owner 回报 run-1797393651584309146-67863 使用 simnow.local.toml 的 MD-only 在 front_connected 前超时；按既有 profile 对应第二套，处于公开交易日服务窗口之外。此次未重新读取本机私有配置或测 TCP，不断言实际超时的网络根因；先修正采证命令为第一套，而不是改 SDK、加超时或重复探测已知关闭时段。
+既有本机证据：[Trader checkpoint](../testing/trader-checkpoint.md) 中 run-1797243086932432174-510158 在12-14约18:11仿真环境连接超时，run-1797254778966629438-520300 随后仿真环境只读 preflight 完成（Trader day 20261215）。2026-12-16 12:30 Owner 回报 run-1797393651584309146-67863 使用当时的 simnow.local.toml（今称 simnow-7x24.local.toml）的 MD-only 在 front_connected 前超时；按既有 profile 对应7×24 测试环境，处于公开交易日服务窗口之外。此次未重新读取本机私有配置或测 TCP，不断言实际超时的网络根因；先修正采证命令为仿真环境，而不是改 SDK、加超时或重复探测已知关闭时段。
 
 今后每次在线研究先明确所需环境能力、实际 profile、北京时间及业务日/夜盘锚点；已知窗口之外不安排该套在线测试。在窗口内才将连接失败作为待诊断的传输问题，记录实际回调和错误，不把计划窗口视为连接成功证据。默认离线及独立授权约束不变。
 
@@ -65,7 +77,7 @@ SDK 证据：[TraderApi.h 648–710](https://github.com/pseudocodes/ctp2rs/blob/
 
 监管依据（2026-12-14 核对）：[证监会 2018 年第27号公告发布说明](https://www.csrc.gov.cn/csrc/c100028/c1001191/content.shtml)、[2022 修订客户终端信息管理规定](https://www.cfachina.org/governmentrules/departmentregulations/201509/t20150901_1179.html)、[期货业协会外部信息系统接入管理规则](https://www.cfachina.org/governmentrules/selfdisciplinerules/businessspecificationclass/202603/t20260330_87368.html) 第7/9–14条。正式接入须由经纪商核验适用的系统、终端、客户授权和测试要求；不能把合成测试或仿真登录当作该审查。[现行期货公司监督管理办法](https://www.csrc.gov.cn/csrc/c106256/c1654011/content.shtml) 要求按经纪合同确认交易结算报告；[2026 修订第235号令](https://www.csrc.gov.cn/csrc/c101953/c7658242/content.shtml) **2027-01-01 生效**，[新办法第54/56条](https://www.cfachina.org/governmentrules/departmentregulations/202610/t20261016_91268.html) 仍要求依规定和合同确认结算，并规定外部系统评估与测试。本次为工程研究，不判定某一客户合同或具体部署已经合规。
 
-已知实证：SimNow 第二套 sc2701 曾收到 error 42；随后在明确隔离模拟授权下走请求19成功确认并完成部分 M3 交易实验。历史第一套有非空结算正文，第二套特定日曾完整空正文。由此可证明在所测环境未确认可能拒绝 insert，不能证明所有柜台、所有命令（尤其 cancel）、每日确认日期、空确认行的含义、或哪张账单须确认。既有 capture 的确认字段 account_alias=A 不能证明原生身份或跨 run 一致；不迁移现有实验确认逻辑到 Adapter。
+已知实证：SimNow 7×24 测试环境 sc2701 曾收到 error 42；随后在明确隔离模拟授权下走请求19成功确认并完成部分 M3 交易实验。历史仿真环境有非空结算正文，7×24 测试环境特定日曾完整空正文。由此可证明在所测环境未确认可能拒绝 insert，不能证明所有柜台、所有命令（尤其 cancel）、每日确认日期、空确认行的含义、或哪张账单须确认。既有 capture 的确认字段 account_alias=A 不能证明原生身份或跨 run 一致；不迁移现有实验确认逻辑到 Adapter。
 
 **最小设计：** 连接与 reported account、标准 reconciliation 仍走 Nautilus 原契约；读结算状态是原生业务事实，不另建 Settlement OMS，不使用 AccountState/OrderStatus 枚举冒充结算确认。确认动作作为交易用途 Execution bootstrap 的默认步骤（使用已获经纪合同及接入授权的账户）；每个新 native generation 先查真实状态，按柜台语义决定是否发送确认，不放在 strategy on_start 或报撤单重试路径。明确只读模式不执行确认。未知确认状态不应推断已确认，也不应直接禁止全部只读报告或将真实撤单拒绝推导为已撤单。Error 42 通过实际原生命令错误路径保留，禁止自动确认后重发原命令。生产发送仍关闭。
 

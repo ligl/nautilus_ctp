@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Explicit isolated first SimNow account only. Never retry a failed phase.
+# Explicit isolated SimNow simulation account only. Never retry a failed phase.
 set -euo pipefail
-usage() { echo 'Usage: run-m3-path.sh --sample-observe SYMBOL FIRST_LOCAL | --sample --one-insert-cancel-remainder SYMBOL FIRST_LOCAL PLAN_JSON | --preflight|--screen SYMBOL FIRST_LOCAL | --observe SYMBOL FIRST_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish|--finish-economic-only --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
+usage() { echo 'Usage: run-m3-path.sh --sample-observe SYMBOL SIMULATION_LOCAL | --sample --one-insert-cancel-remainder SYMBOL SIMULATION_LOCAL PLAN_JSON | --preflight|--screen SYMBOL SIMULATION_LOCAL | --observe SYMBOL SIMULATION_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL SIMULATION_LOCAL | --resume|--finish|--finish-economic-only --confirm-settlement SYMBOL SIMULATION_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 phase="$1"
 if [[ "$phase" == --preflight || "$phase" == --screen || "$phase" == --sample-observe ]]; then
@@ -52,14 +52,14 @@ unset CTP_CAPTURE_M3_SAMPLE CTP_CAPTURE_M3_SAMPLE_ACK CTP_CAPTURE_FEE_SURVEY CTP
       CTP_CAPTURE_FEE_RATE CTP_CAPTURE_FEE_EXCHANGE CTP_CAPTURE_ORDER_FEE_RATE CTP_CAPTURE_POSITION_DETAIL \
       CTP_CAPTURE_MARGIN_RATE CTP_CAPTURE_TRADING_PARAMS CTP_CAPTURE_ORDER_MEMO CTP_CAPTURE_ORDER_IDENTITY
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
-[[ -x "$probe" && -f "$local_profile" ]] || { echo 'Missing probe or first private TOML'; exit 2; }
+[[ -x "$probe" && -f "$local_profile" ]] || { echo 'Missing probe or private SimNow simulation TOML'; exit 2; }
 python3 - "$local_profile" <<'PY'
 import sys,tomllib
 try:
     c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
     if (c["trader_front"],c["md_front"])!=("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"): raise ValueError
 except (OSError,ValueError,KeyError,AssertionError):
-    raise SystemExit("Invalid first SimNow endpoint profile") from None
+    raise SystemExit("Invalid SimNow simulation endpoint profile") from None
 PY
 export CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_SIMNOW_INSTRUMENT="$symbol"
 if [[ "$phase" == --observe ]]; then

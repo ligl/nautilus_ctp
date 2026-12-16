@@ -53,7 +53,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-**当前主线（2026-12-14）：** 已完成[总规范 §13.57–13.73](docs/architecture/ctp-refactoring-implementation.md) 的规划静态审查范围与后续集中 Hot Path 候选验收（见 [checkpoint](docs/testing/trader-checkpoint.md)）。冻结 `eb42ca2` 为已测本地实现基线；M4 计划内离线恢复、停机、查询连续性和 receipt/fill 交接专项已收尾，保留未知历史费用、缺失身份、历史窗口、gross position 和上游停机/经济修正限制。恢复 M3 原生经济事实主线：已有六所日内费率/单手冻结与非空 QUICK/RESTART 实证不重复；优先实际跨交易日混仓、结算实收和费率有效性，第一套 SimNow 跨日种子此前因连接超时未建立。在线验证须独立授权，真实事实不足时保持门禁。M5 正式比较器输出、两个独立 allocation 断言和尾延迟根因隔离仍未补齐，不因已完成局部优化解除生产门禁。
+**当前主线（2026-12-14）：** 已完成[总规范 §13.57–13.73](docs/architecture/ctp-refactoring-implementation.md) 的规划静态审查范围与后续集中 Hot Path 候选验收（见 [checkpoint](docs/testing/trader-checkpoint.md)）。冻结 `eb42ca2` 为已测本地实现基线；M4 计划内离线恢复、停机、查询连续性和 receipt/fill 交接专项已收尾，保留未知历史费用、缺失身份、历史窗口、gross position 和上游停机/经济修正限制。恢复 M3 原生经济事实主线：已有六所日内费率/单手冻结与非空 QUICK/RESTART 实证不重复；优先实际跨交易日混仓、结算实收和费率有效性，SimNow 仿真环境 跨日种子此前因连接超时未建立。在线验证须独立授权，真实事实不足时保持门禁。M5 正式比较器输出、两个独立 allocation 断言和尾延迟根因隔离仍未补齐，不因已完成局部优化解除生产门禁。
 
 在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离开仓报单必须具备当前会话已验证的适用费率，否则本地拒绝，不在报单路径临时查询合约或费率。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 

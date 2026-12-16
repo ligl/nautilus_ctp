@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# First SimNow fronts only. Explicit seed holds a lot overnight; resume is
+# SimNow simulation fronts only. Explicit seed holds a lot overnight; resume is
 # never automatic and never retries failed orders. Local profile stays private.
 set -euo pipefail
 usage() {
-    echo 'Usage: bash tests/regression/run-m3-mixed.sh --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume --confirm-settlement SYMBOL FIRST_LOCAL SEED_RUN SHA256' >&2
+    echo 'Usage: bash tests/regression/run-m3-mixed.sh --seed --confirm-settlement SYMBOL SIMULATION_LOCAL | --resume --confirm-settlement SYMBOL SIMULATION_LOCAL SEED_RUN SHA256' >&2
     exit 2
 }
 [[ $# -ge 4 && "$2" == "--confirm-settlement" ]] || usage
@@ -26,8 +26,8 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_M3_TEST \
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
 [[ -x "$probe" ]] || { echo "Missing probe: $probe; build first" >&2; exit 2; }
 [[ -f "$local_profile" ]] || {
-    echo "Missing private first-environment TOML: $local_profile" >&2
-    echo "Select the actual local SimNow first-front profile; no credentials or profile are copied automatically." >&2
+    echo "Missing private SimNow simulation TOML: $local_profile" >&2
+    echo "Select the actual local SimNow simulation profile; no credentials or profile are copied automatically." >&2
     exit 2
 }
 export CTP_CAPTURE_M3_MIXED_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1

@@ -3,11 +3,11 @@
 set -euo pipefail
 selector=default
 if [[ "${1:-}" == --account-cny ]]; then
-    [[ $# == 3 && "$2" =~ ^[0-9]{8}$ ]] || { echo 'Usage: --account-cny YYYYMMDD FIRST_LOCAL'; exit 2; }
+    [[ $# == 3 && "$2" =~ ^[0-9]{8}$ ]] || { echo 'Usage: --account-cny YYYYMMDD SIMULATION_LOCAL'; exit 2; }
     selector=account_cny
     shift
 fi
-[[ ( $# == 1 || $# == 2 ) && ( "$1" =~ ^[0-9]{8}$ || "$1" == --status || ( "$1" == --day-snapshot && $# == 2 ) ) ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD|--status [SIMNOW_LOCAL.toml] | --day-snapshot FIRST_LOCAL'; exit 2; }
+[[ ( $# == 1 || $# == 2 ) && ( "$1" =~ ^[0-9]{8}$ || "$1" == --status || ( "$1" == --day-snapshot && $# == 2 ) ) ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD|--status [SIMNOW_PROFILE.toml] | --day-snapshot SIMULATION_LOCAL'; exit 2; }
 day="$1"
 umask 077
 unset CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY CTP_CAPTURE_M3_SAMPLE_ACK CTP_CAPTURE_M3_SAMPLE CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
@@ -28,10 +28,10 @@ else
 fi
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
 profile=config/test-environments/simnow.example.toml
-local_profile="${2:-config/test-environments/simnow.local.toml}"
+local_profile="${2:-config/test-environments/simnow-7x24.local.toml}"
 [[ -x "$probe" && -f "$local_profile" ]] || exit 2
 # A settlement observation must use the intended source account, not silently
-# fall back to the second fixed-day environment.
+# fall back to the SimNow 7x24 fixed-day environment.
 python3 - "$local_profile" "$day" "$selector" <<'PY'
 import sys,tomllib
 try:

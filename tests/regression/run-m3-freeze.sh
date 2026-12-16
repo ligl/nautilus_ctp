@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixed second SimNow environment, exclusive simulated account only.
+# Fixed SimNow 7x24 API-test environment, exclusive simulated account only.
 # One-lot open, one passive close, at most one cancel and one final close.
 set -euo pipefail
 [[ $# -ge 3 && "$1" == --execute && "$2" == --confirm-settlement ]] || {
@@ -22,7 +22,7 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_M3_TEST \
       CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 CTP_CAPTURE_ORDER_MEMO CTP_CAPTURE_ORDER_IDENTITY
 export CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_CAPTURE_M3_FREEZE_TEST=1 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
-local_profile=config/test-environments/simnow.local.toml
+local_profile=config/test-environments/simnow-7x24.local.toml
 [[ -x "$probe" && -f "$local_profile" ]] || { echo 'Missing probe or local profile'; exit 2; }
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-freeze.XXXXXX)

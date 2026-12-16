@@ -41,8 +41,8 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONF
       CTP_CAPTURE_ORDER_FEE_RATE
 export CTP_CAPTURE_M3_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
-local_profile=config/test-environments/simnow.local.toml
-[[ -x "$probe" && -f "$local_profile" ]] || { echo "Build probe and configure local SimNow first"; exit 2; }
+local_profile=config/test-environments/simnow-7x24.local.toml
+[[ -x "$probe" && -f "$local_profile" ]] || { echo "Build probe and configure the SimNow 7x24 profile"; exit 2; }
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-trades.XXXXXX)
 profile="$out/orders-profile.toml"

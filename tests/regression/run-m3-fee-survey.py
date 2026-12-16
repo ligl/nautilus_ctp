@@ -667,7 +667,7 @@ def main():
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--self-test",action="store_true")
     group.add_argument("--historical",action="store_true")
-    group.add_argument("--run",type=Path,metavar="FIRST_LOCAL_TOML")
+    group.add_argument("--run",type=Path,metavar="SIMULATION_LOCAL_TOML")
     group.add_argument("--review",type=Path,nargs="+",metavar="SURVEY_DIRECTORY")
     parser.add_argument("--exchange",choices=tuple(CANDIDATES),action="append")
     parser.add_argument("--kind",choices=("rates","orders","both","directory","depth","margins"),default="both")
