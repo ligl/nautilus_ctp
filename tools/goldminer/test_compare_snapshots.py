@@ -48,14 +48,15 @@ class SnapshotCompareTests(unittest.TestCase):
                 DeliveryYear=2027, DeliveryMonth=1, OpenDate="20260116", ExpireDate="20270115",
                 PriceTick="1", VolumeMultiple=10))) + "\n")
 
-    def run_compare(self, native_rows, gm_rows, connection=None):
+    def run_compare(self, native_rows, gm_rows, connection=None, *, offset=None,
+                    end="2026-12-14 09:01:00"):
         self.n.write_text("".join(json.dumps(r) + "\n" for r in native_rows))
         with self.g.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(gm_row(0, 1)))
             writer.writeheader()
             writer.writerows(gm_rows)
         return compare(self.n, self.g, self.i, "SHFE.rb2701", DAY, stamp("2026-12-14 09:00:00"),
-                       stamp("2026-12-14 09:01:00"), self.out, connection)
+                       stamp(end), self.out, connection, offset)
 
     def report(self):
         return json.loads((self.out / "report.json").read_text())
@@ -168,3 +169,80 @@ class SnapshotCompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             compare(self.n, archive, self.i, "SHFE.rb2701", DAY,
                     stamp("2026-12-14 09:00"), stamp("2026-12-14 09:01"), other)
+
+    def alignment(self):
+        return json.loads((self.out / "alignment-report.json").read_text())
+
+    def test_explicit_label_hypothesis_uses_shifted_end_and_keeps_raw_report(self):
+        self.assertEqual(self.run_compare(
+            [native(0, 1), native(0, 2, millis=500)],
+            [gm_row(0, 1, millis=500), gm_row(1, 2)],
+            offset=500, end="2026-12-14 09:00:01"), 0)
+        raw = self.report()
+        self.assertEqual(raw["gm"]["rows"], 1)
+        self.assertEqual(raw["status"], "OBSERVED_GROUPS_DIFFER")
+        aligned = self.alignment()
+        self.assertEqual(aligned["status"], "HYPOTHESIS_MATCHED")
+        self.assertEqual(aligned["gm_rows"], 2)
+        self.assertEqual(aligned["source_offset_us"], {"500000": 2})
+        self.assertEqual(aligned["groups_after_alignment"], {"equal": 2})
+        self.assertEqual(aligned["input_sha256"], raw["input_sha256"])
+        self.assertFalse(aligned["repair_authorized"])
+        self.assertEqual(aligned["native_coverage"], "NOT_ESTABLISHED")
+
+    def test_wrong_offset_is_not_matched(self):
+        self.assertEqual(self.run_compare(
+            [native(0, 1), native(1, 2)],
+            [gm_row(0, 1, millis=500), gm_row(1, 2, millis=500)],
+            offset=0), 1)
+        self.assertEqual(self.alignment()["status"], "HYPOTHESIS_NOT_MATCHED")
+
+    def test_aligned_times_do_not_hide_changed_fields(self):
+        self.assertEqual(self.run_compare(
+            [native(0, 1), native(1, 2)],
+            [gm_row(0, 1, millis=500), gm_row(1, 2, millis=500, price=3001)],
+            offset=500), 1)
+        report = self.alignment()
+        self.assertEqual(report["different_fields"], {"last": 1})
+        self.assertEqual(report["groups_after_alignment"], {"equal": 1, "different": 1})
+
+    def test_alignment_does_not_clip_unpaired_edges(self):
+        self.assertEqual(self.run_compare(
+            [native(0, 1), native(1, 2), native(2, 3)],
+            [gm_row(1, 2, millis=500), gm_row(2, 3, millis=500)],
+            offset=500), 1)
+        report = self.alignment()
+        self.assertEqual(report["unpaired_ctp_rows"], 1)
+        self.assertEqual(report["groups_after_alignment"], {"native_only": 1, "equal": 2})
+
+    def test_alignment_preserves_repeated_counters_and_same_time_order(self):
+        self.assertEqual(self.run_compare(
+            [native(0, 1), native(0, 1, LastPrice="3001"), native(1, 2)],
+            [gm_row(0, 1, millis=500), gm_row(0, 1, millis=500, price=3001),
+             gm_row(1, 2, millis=500)],
+            offset=500), 0)
+        self.assertEqual(self.alignment()["groups_after_alignment"], {"equal": 2})
+        self.assertEqual(self.alignment()["paired_rows"], 3)
+
+    def test_alignment_without_observations_is_not_success(self):
+        self.assertEqual(self.run_compare([native(0, 1)], [], offset=500), 2)
+        self.assertEqual(self.alignment()["status"], "NO_OBSERVATIONS")
+
+    def test_empty_cli_path_rejected_before_discovery(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from compare_snapshots import main
+        with (
+            patch("sys.argv", ["compare_snapshots.py", "--native", "", "--gm", "data.csv",
+                              "--symbol", "SHFE.rb2701", "--trading-day", "2026-12-14",
+                              "--start", "2026-12-14 09:00", "--end", "2026-12-14 09:01",
+                              "--out", "report"]),
+            patch("compare_snapshots.resolve_instrument") as resolve,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            with self.assertRaises(SystemExit) as exc:
+                main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("path is empty", err.getvalue())
+            resolve.assert_not_called()

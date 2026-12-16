@@ -8,9 +8,9 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
-from gm import ROOT, TZ, dec, integer, instrument_facts, plans, rb_symbol, sha, stamp, tick_rows, write_json
+from gm import (ROOT, TZ, dec, integer, instrument_facts, nonempty_path, plans, rb_symbol,
+                resolve_instrument, sha, stamp, tick_rows, write_json)
 
 FIELDS = ("volume", "turnover", "last", "open", "high", "low", "open_interest",
           "bid_price", "bid_volume", "ask_price", "ask_volume")
@@ -155,9 +155,10 @@ def group_rows(rows, key):
     return groups
 
 
-def compare_groups(native, gm, path, by_counter=False):
+def compare_groups(native, gm, path, by_counter=False, gm_offset=timedelta(0)):
     key = (lambda r: r.counters) if by_counter else (lambda r: r.time)
-    a, b = group_rows(native, key), group_rows(gm, key)
+    gm_key = key if by_counter else lambda r: r.time - gm_offset
+    a, b = group_rows(native, key), group_rows(gm, gm_key)
     counts = Counter()
     with path.open("x", encoding="utf-8") as out:
         for k in sorted(a.keys() | b.keys()):
@@ -184,7 +185,42 @@ def compare_groups(native, gm, path, by_counter=False):
     return dict(counts)
 
 
-def compare(native_path, gm_path, instrument, symbol, day, start, end, out, connection=None):
+def verify_label_offset(native, gm, start, end, offset, out, context):
+    """Explicit hypothesis over the whole native window, without rewriting either source."""
+    counts = compare_groups(native, gm, out / "alignment-groups.jsonl", gm_offset=offset)
+    offsets, fields = Counter(), Counter()
+    different = 0
+    for a, b in zip(native, gm):
+        delta = (b.time - a.time) // timedelta(microseconds=1)
+        offsets[delta] += 1
+        if a.values != b.values:
+            different += 1
+            fields.update(name for name, l, r in zip(FIELDS, a.values, b.values, strict=True)
+                          if l != r)
+    expected = offset // timedelta(microseconds=1)
+    anomaly = any(v for rows in (native, gm) for k, v in stats(rows).items()
+                  if k.endswith("_regressions"))
+    matched = (bool(native) and len(native) == len(gm) and different == 0
+               and offsets == {expected: len(native)} and set(counts) == {"equal"}
+               and not anomaly)
+    status = ("HYPOTHESIS_MATCHED" if matched else "NO_OBSERVATIONS" if not native or not gm
+              else "HYPOTHESIS_NOT_MATCHED")
+    report = {**context, "status": status, "expected_gm_minus_native_us": expected,
+              "native_request": [start, end], "gm_label_request": [start + offset, end + offset],
+              "ctp_rows": len(native), "gm_rows": len(gm),
+              "paired_rows": min(len(native), len(gm)), "mismatched_rows": different,
+              "unpaired_ctp_rows": max(0, len(native) - len(gm)),
+              "unpaired_gm_rows": max(0, len(gm) - len(native)),
+              "different_fields": dict(fields), "source_offset_us": dict(offsets),
+              "groups_after_alignment": counts, "source_regression_observed": anomaly,
+              "native_coverage": "NOT_ESTABLISHED", "repair_authorized": False,
+              "ordinal_pairing": "diagnostic; not identity when rows differ"}
+    write_json(out / "alignment-report.json", report)
+    return 0 if matched else 2 if status == "NO_OBSERVATIONS" else 1
+
+
+def compare(native_path, gm_path, instrument, symbol, day, start, end, out, connection=None,
+            gm_label_offset_ms=None):
     raw_symbol = rb_symbol(symbol)
     if out.exists():
         raise ValueError("output directory already exists")
@@ -203,6 +239,9 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
         raise ValueError("instrument lifetime does not cover selected trading day")
     native, connection, lifecycle = load_native(native_path, raw_symbol, day, start, end, connection)
     gm = load_gm(gm_path, symbol, start, end)
+    offset = timedelta(milliseconds=gm_label_offset_ms) if gm_label_offset_ms is not None else None
+    aligned_gm = (load_gm(gm_path, symbol, start + offset, end + offset)
+                  if offset is not None else None)
     if hashes != {name: sha(p) for name, p in paths.items()}:
         raise ValueError("input changed while reading; use immutable captures")
     nstats, gstats = stats(native), stats(gm)
@@ -234,30 +273,43 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
                               "counter keys are diagnostic and only unique within observed overlap",
                               "no unit scaling, tolerance, timestamp shifting, deduplication or repair",
                               "one-sided observations do not establish packet loss or source authority"]}
+    if offset is not None:
+        result["alignment_report"] = "alignment-report.json"
     write_json(out / "report.json", result)
+    if offset is not None:
+        return verify_label_offset(native, aligned_gm, start, end, offset, out,
+                                   {"symbol": symbol, "trading_day": day, "connection": connection,
+                                    "input_sha256": hashes})
     return 2 if overlap is None else int(anomaly or status == "OBSERVED_GROUPS_DIFFER")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--gm", type=Path, required=True, help="raw gm_ticks.csv or its archive")
-    parser.add_argument("--instrument-capture", type=Path, required=True)
+    parser.add_argument("--native", type=nonempty_path, required=True)
+    parser.add_argument("--gm", type=nonempty_path, required=True, help="raw gm_ticks.csv or its archive")
+    parser.add_argument("--instrument-capture", default="auto",
+                        help="completed native instrument query or auto (local evidence only)")
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--trading-day", type=date.fromisoformat, required=True)
     parser.add_argument("--start", type=stamp, required=True)
     parser.add_argument("--end", type=stamp, required=True, help="exclusive source-time endpoint")
     parser.add_argument("--connection")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=nonempty_path, required=True)
+    parser.add_argument("--gm-label-offset-ms", type=int,
+                        help="explicit GM-minus-CTP label hypothesis; separate alignment report and exit status")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        result = compare(args.native, args.gm, args.instrument_capture, args.symbol,
-                         args.trading_day, args.start, args.end, args.out, args.connection)
+        instrument = resolve_instrument(args.symbol, args.instrument_capture)
+        result = compare(args.native, args.gm, instrument, args.symbol,
+                         args.trading_day, args.start, args.end, args.out, args.connection,
+                         args.gm_label_offset_ms)
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, ArithmeticError) as exc:
         print("Snapshot comparison failed:", exc, file=sys.stderr)
         return 2
     print("Snapshot comparison:", args.out / "report.json")
+    if args.gm_label_offset_ms is not None:
+        print("Label alignment:", args.out / "alignment-report.json")
     return result
 
 
