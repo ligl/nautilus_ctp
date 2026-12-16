@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import compare_snapshots as cs
-import gm
+import goldminer_tool as gm
 
 
 def download_bounds(start, end, offsets):
@@ -133,3 +133,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

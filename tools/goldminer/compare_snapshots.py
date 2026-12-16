@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from gm import (ROOT, TZ, dec, futures_identity, integer, instrument_facts, nonempty_path, plans,
+from goldminer_tool import (ROOT, TZ, dec, futures_identity, integer, instrument_facts, nonempty_path, plans,
                 resolve_instrument, sha, stamp, tick_rows, write_json)
 
 FIELDS = ("volume", "turnover", "last", "open", "high", "low", "open_interest",
@@ -323,3 +323,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

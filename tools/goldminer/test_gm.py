@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
-import gm
+import goldminer_tool as gm
 
 
 class GoldminerTests(unittest.TestCase):
@@ -405,3 +405,4 @@ class GoldminerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

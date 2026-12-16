@@ -5,7 +5,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from gm import stamp
+from goldminer_tool import stamp
 from compare_snapshots import compare, scope
 
 DAY = date(2026, 12, 14)
@@ -254,7 +254,7 @@ class SnapshotCompareTests(unittest.TestCase):
                 self.assertFalse(report["repair_authorized"])
 
     def test_czce_delivery_identity(self):
-        from gm import instrument_facts
+        from goldminer_tool import instrument_facts
         record = json.loads(self.i.read_text())
         record["data"].update(ExchangeID="CZCE", InstrumentID="MA701", ProductID="MA")
         self.i.write_text(json.dumps(record) + "\n")
@@ -309,3 +309,4 @@ class SnapshotCompareTests(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
             self.assertIn("path is empty", err.getvalue())
             resolve.assert_not_called()
+

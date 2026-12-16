@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import compare_batch as batch
-import gm
+import goldminer_tool as gm
 from test_compare_snapshots import native, gm_row, DAY
 
 
@@ -71,3 +71,4 @@ class BatchTests(unittest.TestCase):
             summary = json.loads((folder / "out/summary.json").read_text())
             self.assertEqual([r["status"] for r in summary["symbols"].values()], ["ERROR", "ERROR"])
             self.assertFalse(summary["repair_authorized"])
+

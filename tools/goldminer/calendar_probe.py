@@ -106,7 +106,7 @@ def main():
     args = parser.parse_args()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     years = args.years or [now.year - 1, now.year, now.year + 1]
-    config = runpy.run_path(str(HERE / "gm.py"))
+    config = runpy.run_path(str(HERE / "goldminer_tool.py"))
     sys.path[:] = [p for p in sys.path if Path(p).resolve() != HERE]
     import gm.api as api
     addr = config["resolve_serv_addr"]()
@@ -121,3 +121,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -252,3 +252,12 @@ uv run --locked --offline --project tools/ctp-calendar-generator \
 
 上例只研究实际重叠的日盘连续区间。若合约身份查找失败或 GM 返回
 权限/标识异常，保存原始下载结果或日志，不猜测 GM 合约别名。
+
+
+### Python 模块名约束
+
+本项目离线研究实现位于 `goldminer_tool.py`；内部 Python 导入使用
+`import goldminer_tool`，不得使用 `import gm` 引用项目工具。
+`gm` 是掘金 SDK 的模块名，部分 SDK 环境可能在解释器启动阶段已加载
+该命名空间。`gm.py` 仍保留原命令行入口及旧离线直接加载兼容层，
+无需修改已有下载/回放命令。在线调用仍使用 SDK 的 `gm.api`。

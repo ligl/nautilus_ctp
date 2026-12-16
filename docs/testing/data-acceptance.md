@@ -390,3 +390,11 @@ rb2709 4260、sc2701 5816、y2709 6787。计数是整个 capture，不能等同
 使用 compare_batch.py 针对其余八个实际合约开展独立 GM 下载、0/500ms
 显式假设比较；单合约失败继续收集其他证据。云端新增四项批次合成测试，
 Goldminer 离线 54/54 PASS；真实批次待 Owner 执行。
+
+
+Owner 在 SDK uv 环境运行 compare_batch.py 时出现 ImportError:
+cannot import name ROOT from gm (unknown location)。项目 Python 工具模块
+改用独立命名 goldminer_tool.py，保留 gm.py CLI，SDK 仍走 gm.api。
+新增预加载模拟 SDK 命名空间的独立进程回归，覆盖五个 CLI help 入口，
+不清除或替换 SDK 模块。离线 Goldminer 55/55 PASS；Owner 真实 SDK
+批次尚待复跑，本次未验证 RPC 或行情结果。
