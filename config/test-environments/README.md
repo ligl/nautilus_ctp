@@ -22,4 +22,4 @@ timeout 15s target/ctp-sdk-version "$PWD/test_data/local/sdk/tts/6.7.11/lib/thos
 
 本机 TTS 7×24 凭据可放在同目录的 `tts-7x24.local.env`。该文件由 Git 忽略，权限设为 `0600`，通过子 shell 加载到探针环境。[运行命令](../../tools/ctp-capture/README.md#只读测试)
 
-本机 SimNow 参数位于同目录的 `simnow.local.toml`。文件由 Git 忽略，权限设为 `0600`。当前选用第二套 API 测试前置，SDK 模式为 `production_mode=true`。[SimNow 探针运行说明](../../tools/ctp-capture/README.md#simnow-6713-探针)
+本机 SimNow 参数位于同目录的 `simnow.local.toml`。文件由 Git 忽略，权限设为 `0600`。该文件为第二套 API 测试前置，SDK 模式为 `production_mode=true`。第一套已有独立私有配置 `simnow.first.local.toml`，同样 Git 忽略、权限 0600；真实收盘、跨日及结算采证必须使用第一套。两套端点、服务时间及适用证据见[统一环境说明](../../docs/development/test-environments.md#simnow-两套环境与开放时段现行研究基线2026-12-16)。[SimNow 探针运行说明](../../tools/ctp-capture/README.md#simnow-6713-探针)

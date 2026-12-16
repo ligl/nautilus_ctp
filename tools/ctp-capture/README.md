@@ -60,6 +60,8 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 
 ## SimNow 6.7.13 探针
 
+在线运行前先读[两套环境与开放时段](../../docs/development/test-environments.md#simnow-两套环境与开放时段现行研究基线2026-12-16)。`simnow.local.toml` 是第二套 API 测试（非全天开放），`simnow.first.local.toml` 是第一套。下面的通用第二套示例仅用于其服务窗口内的接口验证；真实收盘、日切、结算研究须选择第一套，不能用第二套回放行情替代。
+
 SimNow 与 TTS 共用回报采集器，分别构建对应 SDK 的二进制文件。在仓库根目录执行。
 
 ```bash
@@ -321,7 +323,7 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
 字段不能解释成零值。原厂浮点 sentinel 按原样保留，不能当作有效价格。
 
 先按上文 SimNow 6.7.13 构建命令重新编译（现有本机 SDK 与 profile），
-只在操作者明确授权 MD-only 登录且真实日盘收盘前运行。举例在北京时间
+只在操作者明确授权 MD-only 登录且第一套真实日盘收盘前运行。必须使用既有 `simnow.first.local.toml`（30011/30001），不是第二套 `simnow.local.toml`。举例在北京时间
 14:55 左右开始观察 3600 秒，覆盖 15:00 收盘和随后的可能更新。实际接收时段
 以记录为准；固定时长不构成最终性证据。禁止使用 TTS 7x24 代替真实收盘语义。
 
@@ -331,7 +333,7 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
   CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_QUOTE_SECONDS=3600 \
     timeout 3800s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
     config/test-environments/simnow.example.toml \
-    config/test-environments/simnow.local.toml --market-data-only
+    config/test-environments/simnow.first.local.toml --market-data-only
 )
 ```
 

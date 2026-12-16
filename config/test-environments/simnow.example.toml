@@ -35,6 +35,9 @@ service_window = "UNCONFIRMED"
 settlement_coverage = "UNCONFIRMED"
 production_mode_status = "PASS_SECOND_API_TEST_TRUE"
 # Online front addresses and production_mode come from the local file.
+# simnow.first.local.toml: first environment (current market / settlement research).
+# simnow.local.toml: second environment (scheduled API testing, not truly 24h).
+# Canonical service-window reference: docs/development/test-environments.md.
 
 [credentials]
 broker_id_env = "CTP_SIMNOW_BROKER_ID"

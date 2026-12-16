@@ -2,6 +2,31 @@
 
 2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 第二套 API 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.md) · [TTS 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md) · [SimNow 只读采集](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
 
+## SimNow 两套环境与开放时段（现行研究基线，2026-12-16）
+
+本节为仓库在线验证的统一时段及环境选择依据；后续排程先读本节、再核对实际私有 profile，不能仅依据前置连接超时推测柜台开放时间。时间统一为 Asia/Shanghai (UTC+8)。
+
+| 子环境 | Trader 前置 | MD 前置 | 公布的常规服务时间 | 用途 |
+|---|---|---|---|---|
+| 第一套第1组 | tcp://182.254.243.31:30001 | tcp://182.254.243.31:30011 | 与实际生产环境一致 | 当期行情、真实业务日切换及结算研究 |
+| 第一套第2组 | tcp://182.254.243.31:30002 | tcp://182.254.243.31:30012 | 同上 | 同套备用组 |
+| 第一套第3组 | tcp://182.254.243.31:30003 | tcp://182.254.243.31:30013 | 同上 | 同套备用组 |
+| 第二套（7×24 API 测试） | tcp://182.254.243.31:40001 | tcp://182.254.243.31:40011 | 交易日16:00至次日09:00；非交易日16:00至次日12:00 | 盘后接口调试；不提供完整结算服务 |
+
+来源：[CTP SimNow 接入说明镜像](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html) 列出以上地址和服务时段；[ctp-python 开发指南](https://cloudquant.github.io/ctp-python/development-guide/) 对主组地址交叉核对。此次官方站 https://www.simnow.com.cn/ 及 openctp 监控页无法直接访问，因此保留公开说明及既有实测的来源边界，而不是称为本轮重新取得官方服务承诺。较早资料的非交易日截止时刻曾写15:00，不覆盖现行研究基线的12:00。7×24是环境名称，不是全天可连接保证；节假日、维护与实际可达性仍可能变化。
+
+第一套具体品种的连续交易、竞价、夜盘及实际业务日参见 config/calendar 下年度日历和 schedule.toml；这些是市场时段，不是 MD/Trader 前置精确开关时间。公开说明未明确第一套午间登录可用性、盘前开启分钟、盘后断开分钟，不将其推定为固定保证。日终观察在日盘收盘前已连接第一套后保持订阅至盘后，实际断开与未收到盘后帧如实记录。
+
+本机已存在两份独立私有配置（Owner 此前明确提供路径及第二套端点）：
+
+- config/test-environments/simnow.first.local.toml：第一套，当前第1组30011/30001；用于 B4 当期日终 MD-only、真实日切及 M3 第一套研究。
+- config/test-environments/simnow.local.toml：第二套40011/40001；用于其开放窗口内的 API 验证。不可作为 B4 真实收盘采证的替代。
+- 两份配置均 Git 忽略，凭据留本机；不自动换组、不修改私有配置、不因连接失败自动切至另一套。
+
+既有本机证据：[Trader checkpoint](../testing/trader-checkpoint.md) 中 run-1797243086932432174-510158 在12-14约18:11第一套连接超时，run-1797254778966629438-520300 随后第一套只读 preflight 完成（Trader day 20261215）。2026-12-16 12:30 Owner 回报 run-1797393651584309146-67863 使用 simnow.local.toml 的 MD-only 在 front_connected 前超时；按既有 profile 对应第二套，处于公开交易日服务窗口之外。此次未重新读取本机私有配置或测 TCP，不断言实际超时的网络根因；先修正采证命令为第一套，而不是改 SDK、加超时或重复探测已知关闭时段。
+
+今后每次在线研究先明确所需环境能力、实际 profile、北京时间及业务日/夜盘锚点；已知窗口之外不安排该套在线测试。在窗口内才将连接失败作为待诊断的传输问题，记录实际回调和错误，不把计划窗口视为连接成功证据。默认离线及独立授权约束不变。
+
 ## 生产交付与测试环境的边界（2026-12-06 修订）
 
 正式期货公司 CTP 柜台是本项目唯一最终生产交付目标。SimNow 是原厂仿真验证，不是正式生产验收；TTS/LocalCTP 是测试兼容环境，不决定生产 SDK 或公共接口。目标构建契约以 [实施规范 §9.4](https://github.com/ligl/nautilus_ctp/blob/46c9e5c4a147585b48922dec8b357eb091de4722/docs/ctp-refactoring-implementation.md#94-sdk-构建诊断与独立验收) 为准：默认原厂 6.7.13 候选 SDK，OpenCTP 6.7.11 显式测试兼容构建，无 SDK 路径仅用于独立模块验证。ABI 相容时，原厂模拟/测评/正式柜台使用同一原厂构建产物，通过运行时配置决定连接，正式接入需独立核实期货公司认可的 SDK、前置、认证与适用终端信息采集要求；实盘交易须另行授权并通过业务安全门禁。当前正式柜台尚无验收证据；P1.1 实现候选已切换根 feature，待本地编译验证。
