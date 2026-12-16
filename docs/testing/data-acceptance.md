@@ -463,3 +463,15 @@ GM 额外候选、可能插入位置歧义、边界和冲突分别统计。源�
 全量 Python 离线 78/78 PASS（新增14项）。无 Rust/SDK 真实运行，
 无生产代码变更。候选清单绝不表示自动修复授权、B4/B6 或 Historical
 Provider 验收。设计见 [H2 实施记录](../design/ctp-historical-market-data.md#h2-实施记录2026-12-16)。
+
+### H2 Owner 真实验收与 H3 时间审计准备（2026-12-16）
+
+Owner plan-20261216-204251：8/8 CANDIDATE_ONLY，退出0；1571 个确定
+额外 GM 行均有唯一相对插入位置（m932/jd8/y89/MA165/IF377），m 另有
+4 个身份模糊的额外重数；确定额外键全原生窗口未见1531、已见40。
+48703 个确定配对（不计独立 RB2701）；无内部 unresolved，边界未验证。
+H2 真实候选清单验收通过，不等于缺包或原生覆盖。H3 新增独立只读
+audit_candidate_times.py：时间前后半段偏移分布、条件候选标签上下界及
+训练段偏移相容性；不分配原生时间/receipt、不生产历史流。
+87/87 Goldminer Python 离线测试 PASS（新增9项），实际 H3 待验证；
+B4/B6、生产补齐与 Historical Provider 仍关闭。

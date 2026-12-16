@@ -311,3 +311,22 @@ ambiguous_extra_multiplicity。每个候选夹在共同锚点中，记录锚点�
 不是可回放流或修复后的行情，不推导 native timestamp、receipt、逐笔或 Bar。
 退出 0=候选清单生成且无未解析区间（边界仍未确认），1=存在未解析状态，
 2=输入/校验错误；单个合约错误不阻止其余合约。任何状态都无修复授权。
+
+### H3 离线候选时间审计
+
+在 H2 真实生成成功后：
+
+```bash
+python3 -B tools/goldminer/audit_candidate_times.py \
+    --plan "$PLAN" --expected-plan-sha256 "$PLAN_SHA256" --out "$OUT"
+```
+
+要求固定 H2 summary SHA、决策清单 SHA 和原始输入 SHA；不调用 SDK。
+只接受 CANDIDATE_ONLY 的连续阶段。按原始请求窗口中点划为两半，
+报告各半所有确定状态对之间精确 source label 差（微秒）。
+检查第一半常数偏移是否被第二半拒绝；一致也不是时间语义证明。
+对确定额外行给出假定同一单调原生标签序列下的前后邻居条件闭区间，
+及第一半观察偏移集合中落入区间的值数量。绝不将其视为真实时间；
+模糊额外重数保持无行级归属。输出每合约 report.json、
+candidate-time-bounds.jsonl 及总 summary.json；不输出新行情。
+退出0仅表示诊断成功，2表示输入/校验失败；每合约独立报告。
