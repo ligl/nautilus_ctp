@@ -176,7 +176,7 @@ class EvidenceBoundaryTests(unittest.TestCase):
             download.assert_called_once_with(config, 2020)
             self.assertEqual(evidence(archive), data)
 
-    def test_output_requires_explicit_research_policy(self):
+    def test_output_requires_source_config(self):
         import sys
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -202,7 +202,6 @@ class EvidenceBoundaryTests(unittest.TestCase):
         rows = GeneratorTests()
         rows.setUp()
         data = {"metadata": {"as_of": "2026-12-16"}}
-        policy = {"year": 2026}
         for exchange in EXCHANGES:
             symbol = f"{exchange}.a2605"
             data[f"{exchange}-2026"] = rows.rows
@@ -214,10 +213,9 @@ class EvidenceBoundaryTests(unittest.TestCase):
                      time_trading=[dict(start="9:00", end="15:00")],
                      time_auction=[dict(start="8:55", end="8:59")])
             ]
-            policy[exchange] = {"without_night": []}
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "candidate"
-            self.assertIsNone(generate(data, None, 2026, output, policy))
+            self.assertIsNone(generate(data, 2026, output))
             report = json.loads((output / "generation-report.json").read_text())
             self.assertNotIn("complete", report)
             self.assertEqual(report["pending"], [])

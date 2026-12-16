@@ -24,16 +24,15 @@ uv run --locked python main.py --year 2020 --save-archive /tmp/gm-2020.tar.gz
 
 因此当前免费授权不能证明任意年度的完整实际交易日历。生产数据源仅允许 Goldminer SDK；不使用交易所公告作为生产输入，不将标准时段或节假日推断伪装成已验证事实。
 
-## 旧 policy 研究回放（非生产）
+## 计划日历生成
 
 ```sh
-uv run --locked python main.py --year 2026 \
-    --from-archive /tmp/gm-2026.tar.gz \
-    --policy policies/2026.toml --output /tmp/candidate
+uv run --locked --offline python main.py --year 2026 --from-archive /tmp/gm-2026.tar.gz --output /tmp/candidate
+uv run --locked python main.py --year 2026 --output /tmp/calendar-2026
 ```
 
---output 必须显式指定 --policy。现有年度 policy 含人工审查的夜盘日期、上市日及同交易时段例外，仅供旧研究回放和结构对照，不是 Goldminer 生产事实。--rules 仅对照已有时段。旧归档必须显式 --archive-as-of YYYY-MM-DD；输出目录必须不存在。已挂牌或历史品种无时段仍失败；全部合约尚未挂牌的品种暂缓并在报告中列出。
+常规夜盘日期由相邻交易日推导，不再依赖年度 policy。特殊上市安排、临时休市及品种时段调整须独立核验并修正输出文件。已挂牌或历史品种缺失时段仍失败；尚未挂牌品种列入 generation-report.json 的 pending。旧归档须提供 --archive-as-of。输出目录必须不存在。
 
-generation-report.json 始终标记 complete=false，并列出未证明的日期级时段和研究 policy；不得发布为完整年度日历。消费端 PATH 中有 Rust ctp-calendar 后可执行 sh verify.sh /tmp/candidate 2026，验证 TOML 结构与消费端兼容性，而非市场事实。无自动发布，不修改 Adapter 已维护的日历。
+使用 PATH 中的 Rust ctp-calendar 执行 sh verify.sh /tmp/candidate 2026，验证文件契约而非历史市场事实。无自动发布。
 
 测试：uv run --locked --offline python -m unittest discover -s tests。

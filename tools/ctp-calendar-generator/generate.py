@@ -238,9 +238,9 @@ def schedule_text(exchange, config, observed, year, lifetimes=None):
     return "\n".join(lines + assignments)
 
 
-def generate(data, rules, year, out, policy):
-    if policy["year"] != year:
-        raise ValueError("policy year mismatch")
+def generate(data, year, out):
+    if data["metadata"].get("year", year) != year:
+        raise ValueError("archive year mismatch")
     if out.exists():
         raise FileExistsError(out)
     as_of = date.fromisoformat(data["metadata"]["as_of"])
@@ -249,17 +249,11 @@ def generate(data, rules, year, out, policy):
     with TemporaryDirectory(dir=out.parent) as tmp:
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
-            config = policy[ex]
-            raw = schedule_text(ex, config, observations(data, ex, as_of, pending), year,
+            raw = schedule_text(ex, {}, observations(data, ex, as_of, pending), year,
                                 coverage(data[ex + "-symbols"], ex, year))
             schedule = tomllib.loads(raw)
-            if rules and schedule != tomllib.loads((rules / ex / "schedule.toml").read_text()):
-                raise ValueError(f"{ex}: reference schedule differs")
             night = any(t.get("night") for t in schedule["schedules"].values())
-            text = annual(ex, year, data[f"{ex}-{year}"], set(config["without_night"]), night)
-            for product, first in config.get("day_session_launch", {}).items():
-                if first not in {r["date"] for r in tomllib.loads(text)["days"]}:
-                    raise ValueError(f"{ex}.{product}: launch outside trading days")
+            text = annual(ex, year, data[f"{ex}-{year}"], set(), night)
             folder = root / ex
             folder.mkdir(parents=True)
             (folder / "schedule.toml").write_text(raw)

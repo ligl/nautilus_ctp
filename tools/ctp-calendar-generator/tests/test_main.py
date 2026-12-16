@@ -38,12 +38,9 @@ class ConfigTests(unittest.TestCase):
                         generate.assert_not_called()
 
                 default.unlink()
-                policy = Path("research.toml")
-                policy.write_text("year = 2026\n")
                 output = Path("candidate")
                 with (
-                    patch("sys.argv", args + ["--output", str(output), "--policy",
-                                              str(policy), "--from-archive", str(archive)]),
+                    patch("sys.argv", args + ["--output", str(output), "--from-archive", str(archive)]),
                     patch("main.evidence", return_value=facts) as evidence,
                     patch("main.download") as download,
                     patch("main.generate") as generate,
@@ -52,7 +49,7 @@ class ConfigTests(unittest.TestCase):
                     main.main()
                     evidence.assert_called_once_with(archive)
                     download.assert_not_called()
-                    generate.assert_called_once_with(facts, None, 2026, output, {"year": 2026})
+                    generate.assert_called_once_with(facts, 2026, output)
 
                 with (
                     patch("sys.argv", args + ["--save-archive", str(archive)]),

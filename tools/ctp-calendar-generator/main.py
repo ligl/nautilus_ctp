@@ -1,10 +1,9 @@
-"""Collect annual Goldminer facts or render an explicitly unverified research candidate."""
+"""Collect Goldminer facts and generate a planned adapter calendar."""
 import argparse
 import io
 import json
 import os
 import tarfile
-import tomllib
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -25,34 +24,21 @@ def save(data, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--year", type=int, default=datetime.now(ZoneInfo("Asia/Shanghai")).year)
-    parser.add_argument("--policy", type=Path, help="reviewed policy for research candidates only")
-    parser.add_argument("--rules", type=Path, help="optional reference schedule directory")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--config", type=Path)
     source.add_argument("--from-archive", type=Path)
     parser.add_argument("--save-archive", type=Path)
     parser.add_argument("--archive-as-of", type=lambda s: datetime.strptime(s, "%Y-%m-%d").date(),
                         help="explicit collection date for legacy archives only")
-    parser.add_argument("--output", type=Path, help="unverified research candidate directory (requires --policy)")
+    parser.add_argument("--output", type=Path, help="planned calendar output directory")
     args = parser.parse_args()
     os.umask(0o077)
     if args.output is None and args.save_archive is None:
-        parser.error("provide --save-archive for SDK facts or --output for research")
+        parser.error("provide --save-archive or --output")
     if args.save_archive is not None and args.save_archive.exists():
         parser.error("archive already exists")
-    policy = None
-    if args.output is not None:
-        if args.output.exists():
-            parser.error("output directory already exists")
-        if args.policy is None:
-            parser.error("--output requires explicit --policy for research only; use --save-archive for SDK facts")
-        if not args.policy.is_file():
-            parser.error("research policy file not found")
-        policy = tomllib.loads(args.policy.read_text())
-        if policy["year"] != args.year:
-            parser.error("policy year mismatch")
-    elif args.policy is not None or args.rules is not None:
-        parser.error("--policy and --rules require --output")
+    if args.output is not None and args.output.exists():
+        parser.error("output directory already exists")
     if args.from_archive:
         if args.save_archive:
             parser.error("use --save-archive only with online collection")
@@ -73,8 +59,8 @@ def main():
         if args.save_archive:
             save(data, args.save_archive)
     if args.output is not None:
-        generate(data, args.rules, args.year, args.output, policy)
-        print("UNVERIFIED research candidate: dated sessions are not proven. Do not publish.")
+        generate(data, args.year, args.output)
+        print("Planned calendar generated; review special arrangements before deployment.")
     else:
         print("Annual SDK facts archived. No adapter calendar generated.")
 
