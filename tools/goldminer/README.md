@@ -272,3 +272,12 @@ uv run --locked --offline --project tools/ctp-calendar-generator \
 逐字段差值与成交额比例。GM 标签窗口含已下载的边界余量。
 这些诊断均不证明快照身份、源端完整性或字段可修正性；不自动
 归一化字段、移位、补齐或修改任何原始文件。输出 `study.json`。
+
+`study_batch.py` 还报告唯一完整状态锚点之间的 GM 多重集额外状态：
+只有区间内 CTP 是 GM 的有序子序列时才计入，边界余量和未解析区间
+单列。显式研究选项 `--price-grid SYMBOL=CAPTURE` 以原批次的合约
+查询文件 SHA 校验 PriceTick，检查价格距离最近合法刻度的残差不超过
+min(1e-12, PriceTick/1e6)；`--turnover-multiple SYMBOL=CAPTURE`
+检验原生成交额乘以该合约 VolumeMultiple 的假设。原始状态报告
+始终保留，变换仅用于比较键。精简结果写入 `audit-summary.json`，
+完整报告仍为 `study.json`，两者均不授权修复。

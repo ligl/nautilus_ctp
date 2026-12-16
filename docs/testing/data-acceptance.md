@@ -418,3 +418,21 @@ state multiplicity, unique state offset, ordered subsequence existence and
 explicit field-exclusion projections; separate fixed-time unique-pair numeric
 deltas. These are diagnostics, not repair authority. 59/59 offline tests pass;
 the real batch study is pending Owner execution; no repeat downloads required.
+
+Owner study-20261216-202351, original batch SHA256
+14e0c7dec627819f414854f49cca6972273b9a1b8ff95a6b28b92977aec91851:
+exact native subsequences of GM for RB2709 (4257), DCE.m2701 (7145),
+jd2709 (503), y2709 (6784), CFFEX.IF2701 (8137), GFEX.ps2701 (6294).
+GM download counts 4258/8083/512/6873/8516/6296 respectively, including
+label margins; not packet-loss counts. SC2701 5813 fixed +500ms unique
+time groups; every one of 3645 price-field discrepancies (1206 bid,
+1259 ask, 1180 last) is GM minus native -1e-13; 8 other fields exact.
+MA701 excluding turnover: 9781/9782 native multiset rows common,
+9706 unique projected pairs, all GM/native turnover ratio exactly 10.
+New opt-in, offline diagnostic hypotheses use original instrument SHA:
+exact integer PriceTick coordinates with residual <= min(1e-12, tick/1e6)
+and native turnover times VolumeMultiple. Gap diagnostic counts GM
+multiplicity excess inside ordered unique anchors only where the native
+gap is a subsequence, separates edge rows and unresolved intervals.
+No source timestamps, values or repair authority changed. Offline tests
+64/64 PASS. Actual instrument hypotheses and anchor gaps pending Owner.

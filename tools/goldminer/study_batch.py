@@ -5,8 +5,10 @@ import json
 import os
 import sys
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import date, timedelta
 from fractions import Fraction
+from pathlib import Path
 
 import compare_snapshots as cs
 import goldminer_tool as gm
@@ -78,15 +80,156 @@ def time_study(native, history, offset):
                                tuple(range(len(cs.FIELDS))))}
 
 
+def anchor_gaps(native, history):
+    """Bound extra states between unique exact-state anchors, never infer packet loss."""
+    a, b = [r.values for r in native], [r.values for r in history]
+    ac, bc = Counter(a), Counter(b)
+    index = {v: i for i, v in enumerate(b) if bc[v] == 1}
+    anchors = [(i, index[v]) for i, v in enumerate(a) if ac[v] == 1 and v in index]
+    conflicts = sum(j >= k for (_, j), (_, k) in zip(anchors, anchors[1:]))
+    result = {"anchors": len(anchors), "adjacent_order_conflicts": conflicts,
+              "repair_authorized": False}
+    if len(anchors) < 2 or conflicts:
+        return {**result, "status": "UNRESOLVED_ANCHORS"}
+    first, last = anchors[0], anchors[-1]
+    result.update(status="DIAGNOSTIC_ONLY",
+                  native_prefix_rows=first[0], gm_prefix_rows=first[1],
+                  native_suffix_rows=len(a)-last[0]-1, gm_suffix_rows=len(b)-last[1]-1)
+    counts = Counter()
+    examples = []
+    for (i, j), (k, l) in zip(anchors, anchors[1:]):
+        left, right = a[i+1:k], b[j+1:l]
+        if left == right:
+            continue
+        if not subsequence(left, right):
+            counts["unresolved_intervals"] += 1
+            counts["unresolved_native_rows"] += len(left)
+            counts["unresolved_gm_rows"] += len(right)
+            if len(examples) < 8:
+                examples.append({"kind": "unresolved", "native_anchor_ordinals":
+                                 [native[i].ordinal, native[k].ordinal],
+                                 "gm_anchor_ordinals": [history[j].ordinal, history[l].ordinal],
+                                 "native_rows": len(left), "gm_rows": len(right)})
+            continue
+        extra = Counter(right) - Counter(left)
+        counts["intervals_with_gm_excess"] += 1
+        counts["interior_gm_excess_rows"] += sum(extra.values())
+        counts["interior_gm_excess_state_absent_in_native_window"] += sum(
+            n for v, n in extra.items() if v not in ac)
+        counts["interior_gm_excess_state_seen_in_native_window"] += sum(
+            n for v, n in extra.items() if v in ac)
+        if len(examples) < 8:
+            examples.append({"kind": "gm_excess", "native_anchor_ordinals":
+                             [native[i].ordinal, native[k].ordinal],
+                             "gm_anchor_ordinals": [history[j].ordinal, history[l].ordinal],
+                             "native_rows": len(left), "gm_rows": len(right)})
+    return {**result, **{key: counts[key] for key in
+                        ("unresolved_intervals", "unresolved_native_rows", "unresolved_gm_rows",
+                         "intervals_with_gm_excess", "interior_gm_excess_rows",
+                         "interior_gm_excess_state_absent_in_native_window",
+                         "interior_gm_excess_state_seen_in_native_window")},
+            "examples": examples}
+
+
+def price_grid(rows, tick):
+    """Diagnostic exact integer tick coordinates with a strict sub-tick residual bound."""
+    tick = Fraction(tick)
+    if tick <= 0:
+        raise ValueError("invalid price tick")
+    bound = min(Fraction(1, 10**12), tick / 10**6)
+    fields = tuple(cs.FIELDS.index(f) for f in ("last", "open", "high", "low", "bid_price", "ask_price"))
+    changed, maximum, transformed = Counter(), Fraction(0), []
+    for row in rows:
+        values = list(row.values)
+        for i in fields:
+            value = Fraction(values[i])
+            units = round(value / tick)
+            residual = abs(value - units * tick)
+            if residual > bound:
+                raise ValueError(f"off-grid price: ordinal {row.ordinal}, field {cs.FIELDS[i]}")
+            if residual:
+                changed[cs.FIELDS[i]] += 1
+                maximum = max(maximum, residual)
+            values[i] = units
+        transformed.append(replace(row, values=tuple(values)))
+    return transformed, {"nonzero_residuals": dict(changed), "maximum_residual": str(maximum),
+                         "residual_bound": str(bound)}
+
+
+def scaled_turnover(rows, multiple):
+    if type(multiple) is not int or multiple <= 0:
+        raise ValueError("invalid turnover multiplier")
+    index = cs.FIELDS.index("turnover")
+    return [replace(r, values=r.values[:index] + (Fraction(r.values[index]) * multiple,)
+                    + r.values[index+1:]) for r in rows]
+
+
+def hypothesis_instrument(batch, symbol, entry, capture, day):
+    """Check the original comparison's instrument hash, not a newly chosen definition."""
+    exchange, raw, _, _ = gm.futures_identity(symbol)
+    report_path = Path(entry["results"][0]["report"])
+    report = json.loads((batch / symbol / report_path.parent.name / "report.json").read_text())
+    h = gm.sha(capture)
+    if report["symbol"] != symbol or report["input_sha256"]["instrument"] != h:
+        raise ValueError("instrument differs from original batch comparison")
+    facts = gm.instrument_facts(capture, raw, exchange)
+    if not facts[4] <= day.strftime("%Y%m%d") <= facts[5] or gm.sha(capture) != h:
+        raise ValueError("instrument lifetime or checksum invalid")
+    return facts, h
+
+
+def parse_hypotheses(items):
+    result = {}
+    for kind, args in items:
+        for arg in args:
+            symbol, sep, path = arg.partition("=")
+            gm.futures_identity(symbol)
+            if not sep or not path or symbol in result:
+                raise ValueError("require unique SYMBOL=INSTRUMENT_CAPTURE hypotheses")
+            result[symbol] = kind, Path(path).expanduser()
+    return result
+
+
+def compact_audit(result):
+    def state(value):
+        return {k: value[k] for k in ("common_multiset_rows", "native_multiset_excess",
+                "gm_multiset_excess", "native_sequence_is_subsequence_of_gm",
+                "gm_sequence_is_subsequence_of_native")}
+    def gaps(value):
+        return {k: v for k, v in value.items() if k != "examples"}
+
+    symbols = {}
+    for symbol, value in result["symbols"].items():
+        row = symbols[symbol] = {}
+        if "error" in value:
+            row["error"] = value["error"]
+        if "exact_state" in value:
+            row.update(native_rows=value["native"]["rows"], gm_rows=value["gm"]["rows"],
+                       state=state(value["exact_state"]), anchor_gaps=gaps(value["exact_anchor_gaps"]))
+        if "explicit_hypothesis" in value:
+            h = value["explicit_hypothesis"]
+            row["hypothesis"] = {**h, "state": state(h["state"]), "anchor_gaps": gaps(h["anchor_gaps"])}
+    return {"batch_sha256": result["batch_sha256"], "native_sha256": result["native_sha256"],
+            "native_coverage": "NOT_ESTABLISHED", "repair_authorized": False, "symbols": symbols}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", required=True, type=gm.nonempty_path)
     parser.add_argument("--native", type=gm.nonempty_path, help="native capture override; SHA must match batch")
     parser.add_argument("--out", required=True, type=gm.nonempty_path)
+    parser.add_argument("--price-grid", action="append", default=[], metavar="SYMBOL=CAPTURE",
+                        help="explicit price-tick hypothesis using original instrument capture")
+    parser.add_argument("--turnover-multiple", action="append", default=[], metavar="SYMBOL=CAPTURE",
+                        help="explicit native turnover times original instrument VolumeMultiple")
     a = parser.parse_args()
+    hypotheses = parse_hypotheses((("price_grid", a.price_grid),
+                                   ("turnover_multiple", a.turnover_multiple)))
     os.umask(0o077)
     source = a.batch / "summary.json"
     summary = json.loads(source.read_text())
+    if hypotheses.keys() - summary["symbols"].keys():
+        parser.error("hypothesis symbol not in batch")
     native_path = a.native or gm.nonempty_path(summary["native"])
     native_sha = gm.sha(native_path)
     if native_sha != summary["native_sha256"]:
@@ -101,6 +244,8 @@ def main():
               "limitations": ["download window includes label margins",
                               "state multiplicity and ordered embeddings are diagnostic, not packet identity",
                               "excluded fields are hypothetical projections, not normalization",
+                              "anchor-bounded excess is not proof of source packet loss",
+                              "explicit instrument hypotheses transform only research comparison keys",
                               "unique pairs are unique only in the supplied windows"],
               "symbols": {}}
     for symbol, entry in summary["symbols"].items():
@@ -118,15 +263,29 @@ def main():
             result["symbols"][symbol] = {"native": cs.stats(n), "gm": cs.stats(g),
                 "gm_sha256": entry["gm_sha256"],
                 "gm_labels_outside_native_window": sum(not start <= row.time < end for row in g),
-                "exact_state": state_study(n, g),
+                "exact_state": state_study(n, g), "exact_anchor_gaps": anchor_gaps(n, g),
                 "excluding_turnover": state_study(n, g, (cs.FIELDS.index("turnover"),)),
                 "excluding_last_and_l1_prices": state_study(n, g, tuple(
                     cs.FIELDS.index(f) for f in ("last", "bid_price", "ask_price"))),
                 "fixed_label_diagnostics": [time_study(n, g, timedelta(milliseconds=ms))
                                             for ms in summary["offsets_ms"]]}
+            if symbol in hypotheses:
+                kind, capture = hypotheses[symbol]
+                facts, h = hypothesis_instrument(a.batch, symbol, entry, capture, day)
+                hypothesis = {"kind": kind, "instrument_sha256": h, "price_tick": str(facts[-1]),
+                              "volume_multiple": facts[-2]}
+                if kind == "price_grid":
+                    n2, nd = price_grid(n, facts[-1])
+                    g2, gd = price_grid(g, facts[-1])
+                    hypothesis.update(native_grid=nd, gm_grid=gd)
+                else:
+                    n2, g2 = scaled_turnover(n, facts[-2]), g
+                hypothesis.update(state=state_study(n2, g2), anchor_gaps=anchor_gaps(n2, g2))
+                result["symbols"][symbol]["explicit_hypothesis"] = hypothesis
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError, SyntaxError) as exc:
-            result["symbols"][symbol] = {"error": str(exc)}
+            result["symbols"].setdefault(symbol, {})["error"] = str(exc)
         gm.write_json(a.out / "study.json", result)
+        gm.write_json(a.out / "audit-summary.json", compact_audit(result))
     print("Evidence:", a.out / "study.json", flush=True)
     return 2 if any("error" in v for v in result["symbols"].values()) else 0
 

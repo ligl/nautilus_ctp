@@ -45,3 +45,48 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(report["pairs"], 1)
         self.assertEqual(report["ambiguous_common_time_groups"], 1)
         self.assertEqual(report["excluded_field_differences"]["last"]["delta_range"], ["1E-16", "1E-16"])
+
+
+class AnchorAndHypothesisTests(unittest.TestCase):
+    def test_anchor_bounded_excess_distinguishes_edges_and_states(self):
+        from study_batch import anchor_gaps
+        n = [row(0, 1), row(2, 2), row(3, 2), row(5, 3)]
+        g = [row(0, 9), row(1, 1), row(2, 2), row(3, 4),
+             row(4, 2), row(5, 2), row(6, 3), row(7, 9)]
+        report = anchor_gaps(n, g)
+        self.assertEqual(report["gm_prefix_rows"], 1)
+        self.assertEqual(report["gm_suffix_rows"], 1)
+        self.assertEqual(report["interior_gm_excess_rows"], 2)
+        self.assertEqual(report["interior_gm_excess_state_absent_in_native_window"], 1)
+        self.assertEqual(report["interior_gm_excess_state_seen_in_native_window"], 1)
+
+    def test_crossed_anchors_are_unresolved(self):
+        from study_batch import anchor_gaps
+        n = [row(0, 1), row(1, 2)]
+        g = [row(0, 2), row(1, 1)]
+        self.assertEqual(anchor_gaps(n, g)["status"], "UNRESOLVED_ANCHORS")
+
+    def test_missing_native_state_is_not_an_excess_only_gap(self):
+        from study_batch import anchor_gaps
+        n = [row(0, 1), row(1, 2), row(2, 3)]
+        g = [row(0, 1), row(1, 4), row(2, 3)]
+        report = anchor_gaps(n, g)
+        self.assertEqual(report["unresolved_intervals"], 1)
+        self.assertEqual(report["interior_gm_excess_rows"], 0)
+
+    def test_price_grid_preserves_raw_and_rejects_off_grid(self):
+        from study_batch import price_grid
+        a, b = [row(0, price="1.2000000000001")], [row(1, price="1.2")]
+        na, diag = price_grid(a, Decimal("0.1"))
+        nb, _ = price_grid(b, Decimal("0.1"))
+        self.assertEqual(na[0].values, nb[0].values)
+        self.assertEqual(diag["nonzero_residuals"], {"last": 1})
+        self.assertEqual(a[0].values[2], Decimal("1.2000000000001"))
+        with self.assertRaisesRegex(ValueError, "off-grid price"):
+            price_grid([row(0, price="1.2001")], Decimal("0.1"))
+
+    def test_turnover_multiplier_only_changes_diagnostic_key(self):
+        from study_batch import scaled_turnover
+        a, b = [row(0, turnover=10)], [row(1, turnover=100)]
+        self.assertEqual(scaled_turnover(a, 10)[0].values, b[0].values)
+        self.assertEqual(a[0].values[1], Decimal(10))
