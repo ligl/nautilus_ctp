@@ -21,15 +21,44 @@ class ConfigTests(unittest.TestCase):
                 default.touch()
                 explicit = Path("other.toml")
                 explicit.touch()
+                facts = {"metadata": {"as_of": "2026-12-16"}}
+                archive = Path("saved.tar.gz")
+                args = ["ctp-calendar-generator", "--year", "2026"]
                 for extra, expected in [([], default), (["--config", str(explicit)], explicit)]:
-                    with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate", *extra]), patch("main.download", return_value={}) as download, patch("main.generate"), contextlib.redirect_stdout(io.StringIO()):
+                    with (
+                        patch("sys.argv", args + ["--save-archive", str(archive), *extra]),
+                        patch("main.download", return_value=facts) as download,
+                        patch("main.save") as save,
+                        patch("main.generate") as generate,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
                         main.main()
-                        self.assertEqual(download.call_args.args[0], expected)
+                        download.assert_called_once_with(expected, 2026)
+                        save.assert_called_once_with(facts, archive)
+                        generate.assert_not_called()
+
                 default.unlink()
-                with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate", "--from-archive", "saved.tar.gz"]), patch("main.evidence", return_value={"metadata": {"as_of": "2026-12-16"}}), patch("main.download") as download, patch("main.generate"), contextlib.redirect_stdout(io.StringIO()):
+                policy = Path("research.toml")
+                policy.write_text("year = 2026\n")
+                output = Path("candidate")
+                with (
+                    patch("sys.argv", args + ["--output", str(output), "--policy",
+                                              str(policy), "--from-archive", str(archive)]),
+                    patch("main.evidence", return_value=facts) as evidence,
+                    patch("main.download") as download,
+                    patch("main.generate") as generate,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
                     main.main()
+                    evidence.assert_called_once_with(archive)
                     download.assert_not_called()
-                with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate"]), patch("main.download") as download, contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    generate.assert_called_once_with(facts, None, 2026, output, {"year": 2026})
+
+                with (
+                    patch("sys.argv", args + ["--save-archive", str(archive)]),
+                    patch("main.download") as download,
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
                     with self.assertRaises(SystemExit) as error:
                         main.main()
                     self.assertEqual(error.exception.code, 2)
