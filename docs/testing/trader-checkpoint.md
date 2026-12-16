@@ -1238,3 +1238,8 @@ Owner 在 6413f9d 在线生成并通过 Rust check。gm-calendar.tar.gz SHA256 2
 ### SO 上市边界验收
 
 Owner qcore 736c435 由原 GM 包生成候选，生产 ctp-calendar check 返回 calendar files are valid。合入 CZCE schedule 的 SO 分配，保留来源注释。按年度 242 日、21 品种离线比较：仅 SO 206 个上市前日期取消分配，11-12 仅日盘，11-13 起不变。Rust sessions 对未分配交易日返回 OutOfCoverage。此为源码核对，未执行逐日 Rust 查询或全量回归。
+
+
+### Calendar 包集成
+
+ctp-calendar-generate 在同一进程直接调用 GM，取消品种白名单，归档可选。14 项离线测试通过。Python 3.12 隔离 wheel 导入 gm.api，模拟六所 SDK 响应及原始生命周期包回放生成 12 份文件与 736c435 候选字节一致。旧包已筛选，真实无白名单查询及新候选 Rust 校验待执行。正式日历未改。

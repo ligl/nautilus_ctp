@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from fetch import select_contracts, query_batch
+from ctp_calendar.goldminer import select_contracts, query_batch
 
 
 class FetchTests(unittest.TestCase):
@@ -13,13 +13,13 @@ class FetchTests(unittest.TestCase):
                 row("ec2512", "2024-01-01", "2025-12-31"),
                 row("ec2802", "2027-01-01", "2028-02-01"),
                 row("ec601", "2025-01-01", "2026-01-01"), {"symbol": "INE.EC00"}]
-        result = select_contracts(rows, "INE", {"EC"}, 2026)
+        result = select_contracts(rows, "INE", 2026)
         self.assertEqual([r["symbol"] for r in result], ["INE.ec2702", "INE.ec601"])
         self.assertEqual(result[0]["listed_date"], "2026-12-31")
 
     def test_bad_lifetime(self):
         with self.assertRaises(ValueError):
-            select_contracts([{"symbol": "INE.ec2702"}], "INE", {"EC"}, 2026)
+            select_contracts([{"symbol": "INE.ec2702"}], "INE", 2026)
 
     def test_retry_only_missing(self):
         api = Mock()
@@ -42,3 +42,17 @@ class FetchTests(unittest.TestCase):
         api.get_trading_session.side_effect = [[], [dict(symbol="INE.ec2703")]]
         with self.assertRaises(ValueError):
             query_batch(api, ["INE.ec2702"])
+
+    def test_unlisted_in_policy_is_discovered(self):
+        from ctp_calendar.generate import observations, schedule_text
+        import tomllib
+        rows = [dict(symbol="DCE.new2701", listed_date="2026-01-01", delisted_date="2027-01-01")]
+        selected = select_contracts(rows, "DCE", 2026)
+        data = {"DCE-symbols": selected, "DCE-sessions-0": []}
+        with self.assertRaisesRegex(ValueError, "missing sessions"):
+            observations(data, "DCE")
+        data["DCE-sessions-0"].append(dict(symbol="DCE.new2701", exchange="DCE",
+            time_trading=[dict(start="9:00", end="10:15")],
+            time_auction=[dict(start="8:55", end="8:59")]))
+        result = schedule_text("DCE", {}, observations(data, "DCE"), 2026)
+        self.assertEqual(tomllib.loads(result)["assignments"][0]["products"], ["NEW"])

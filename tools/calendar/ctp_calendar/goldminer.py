@@ -1,21 +1,13 @@
-# /// script
-# requires-python = ">=3.13,<3.14"
-# dependencies = ["gm==3.0.193", "pandas", "six"]
-# ///
-"""Read-only standalone GM export for generate.py."""
-import argparse
+"""Goldminer SDK access for six exchanges."""
 import json
 import os
 import re
 import stat
-import tarfile
 import tomllib
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from generate import EXCHANGES, annual, observations, schedule_text
+from .generate import EXCHANGES, annual
 
 
 def market_date(value):
@@ -26,13 +18,13 @@ def market_date(value):
     return date.fromisoformat(str(value))
 
 
-def select_contracts(records, ex, wanted, year):
+def select_contracts(records, ex, year):
     """Use inclusive listing/last-trade bounds, never the digits in the name."""
     selected = {}
     for record in records:
         symbol = record["symbol"]
         match = re.fullmatch(ex + r"\.([A-Za-z-]+)[0-9]{3,4}", symbol)
-        if not match or match[1].upper() not in wanted:
+        if not match:
             continue
         try:
             first = market_date(record["listed_date"])
@@ -74,15 +66,15 @@ def query_batch(api, batch):
     return rows, diagnostics
 
 
-def collect(api, policy, folder):
+def collect(api, policy):
+    result = {}
     year = policy["year"]
     for ex in EXCHANGES:
         config = policy[ex]
         days = json.loads(api.get_trading_dates_by_year(ex, year, year).to_json(orient="records"))
         annual(ex, year, days, set(config["without_night"]), True)
         records = api.get_symbols(sec_type1=1040, exchanges=ex, skip_suspended=False, df=False)
-        wanted = set(config["products"]) | set(config.get("same_hours_as", {}))
-        selected = select_contracts(records, ex, wanted, year)
+        selected = select_contracts(records, ex, year)
         contracts = [r["symbol"] for r in selected]
         print(ex, year, "overlapping contracts", len(contracts), flush=True)
         data = {f"{ex}-{year}": days, ex + "-symbols": selected, ex + "-retry": []}
@@ -90,37 +82,20 @@ def collect(api, policy, folder):
             rows, diagnostics = query_batch(api, contracts[i:i+30])
             data[ex + "-retry"].extend(diagnostics)
             data[f"{ex}-sessions-{i}"] = rows
-        schedule_text(ex, config, observations(data, ex), year)
-        for key, rows in data.items():
-            (folder / (key + ".json")).write_text(json.dumps(rows, ensure_ascii=False))
+        result.update(data)
+    return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--policy", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    os.umask(0o077)
-    policy = tomllib.loads(args.policy.read_text())
-    with os.fdopen(os.open(args.config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+def download(config, policy):
+    with os.fdopen(os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise SystemExit("Use an owner-only GM configuration file (0600)")
         settings = tomllib.load(stream)
     import gm.api as api
-    with TemporaryDirectory() as tmp:
-        folder = Path(tmp)
-        try:
-            api.set_serv_addr(settings["serv_addr"])
-            api.set_token(settings["token"])
-            collect(api, policy, folder)
-        except Exception as exc:
-            raise SystemExit(f"GM collection failed: {type(exc).__name__}") from None
-        with tarfile.open(args.output, "x:gz") as archive:
-            for file in sorted(folder.iterdir()):
-                archive.add(file, arcname=file.name)
-
-
-if __name__ == "__main__":
-    main()
+    try:
+        api.set_serv_addr(settings["serv_addr"])
+        api.set_token(settings["token"])
+        return collect(api, policy)
+    except Exception as exc:
+        raise SystemExit(f"GM collection failed: {type(exc).__name__}") from None

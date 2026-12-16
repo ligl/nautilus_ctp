@@ -1,15 +1,18 @@
 [project]
-name = "ctp-calendar-generator"
-version = "0.1.0"
-requires-python = ">=3.11"
-dependencies = []
+name = "ctp-calendar"
+version = "0.2.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["gm==3.0.193", "pandas", "six"]
 
 [project.scripts]
-ctp-calendar-generate = "generate:main"
+ctp-calendar-generate = "ctp_calendar.__main__:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["generate"]
+packages = ["ctp_calendar"]
+
+[tool.setuptools.package-data]
+ctp_calendar = ["policies/*.toml"]

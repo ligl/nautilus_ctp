@@ -2,7 +2,7 @@ import unittest
 import tomllib
 from datetime import date, timedelta
 
-from generate import annual, observations
+from ctp_calendar.generate import annual, observations
 
 
 class GeneratorTests(unittest.TestCase):
@@ -35,12 +35,12 @@ class GeneratorTests(unittest.TestCase):
             observations({"SHFE-symbols": rows, "SHFE-sessions-0": rows}, "SHFE")
 
     def test_night(self):
-        from generate import signature, schedule_text
+        from ctp_calendar.generate import signature, schedule_text
         row = dict(time_trading=[dict(start="21:00", end="2:30"),
                                  dict(start="9:00", end="10:15")],
                    time_auction=[dict(start="20:55", end="20:59"),
                                  dict(start="8:55", end="8:59")])
-        config = {"products": ["AU"]}
+        config = {}
         raw = schedule_text("SHFE", config, {"AU": signature(row)}, 2026)
         template = tomllib.loads(raw)["schedules"]["NIGHT_0230"]
         self.assertEqual(template["night"][-1]["end_day_offset"], 1)
@@ -50,31 +50,31 @@ class GeneratorTests(unittest.TestCase):
             schedule_text("SHFE", config, {"AU": signature(row)}, 2026)
 
     def test_missing_product(self):
-        from generate import schedule_text
+        from ctp_calendar.generate import schedule_text
         with self.assertRaisesRegex(ValueError, "missing"):
-            schedule_text("SHFE", {"products": ["WR"]}, {}, 2026)
+            schedule_text("SHFE", {}, {}, 2026)
 
     def test_group_and_exception(self):
-        from generate import signature, schedule_text
+        from ctp_calendar.generate import signature, schedule_text
         hours = signature(dict(time_trading=[dict(start="9:00", end="10:15")],
                                time_auction=[dict(start="8:55", end="8:59")]))
-        config = {"products": ["B", "A"], "same_hours_as": {"A-F": "A"}}
+        config = {"same_hours_as": {"A-F": "A"}}
         observed = {"A": hours, "B": hours}
         raw = schedule_text("DCE", config, observed, 2026)
         self.assertEqual(tomllib.loads(raw)["assignments"][0]["products"], ["A", "A-F", "B"])
         with self.assertRaisesRegex(ValueError, "exception"):
-            schedule_text("DCE", config, dict(observed, **{"A-F": hours}), 2026)
+            schedule_text("DCE", config, dict(observed, **{"A-F": (hours[0] * 2, hours[1])}), 2026)
         observed["B"] = (hours[0] * 2, hours[1])
         with self.assertRaisesRegex(ValueError, "different sessions"):
             schedule_text("DCE", config, observed, 2026)
 
     def test_launch_is_product_specific(self):
-        from generate import signature, schedule_text
+        from ctp_calendar.generate import signature, schedule_text
         hours = signature(dict(time_trading=[dict(start="21:00", end="23:00"),
                                              dict(start="9:00", end="10:15")],
                                time_auction=[dict(start="20:55", end="20:59"),
                                              dict(start="8:55", end="8:59")]))
-        cfg = {"products": ["SO", "MA"], "day_session_launch": {"SO": date(2026, 11, 12)}}
+        cfg = {"day_session_launch": {"SO": date(2026, 11, 12)}}
         data = tomllib.loads(schedule_text("CZCE", cfg, {"SO": hours, "MA": hours}, 2026))
 
         def active(product, day):

@@ -1,5 +1,4 @@
 """Produce one year of candidate TOML from GM evidence and reviewed market rules."""
-import argparse
 import json
 import re
 import tarfile
@@ -75,6 +74,10 @@ def observations(data, exchange):
             value = signature(row)
             if not value[0] or observed.setdefault(product, value) != value:
                 raise ValueError(f"missing or conflicting sessions: {sym}")
+    required = {re.sub(r"[0-9]+$", "", symbol.split(".")[1]) for symbol in requested
+                if re.fullmatch(exchange + r"\.[A-Z-]+[0-9]{3,4}", symbol)}
+    if required - observed.keys():
+        raise ValueError(f"{exchange}: missing sessions for {sorted(required - observed.keys())}")
     return observed
 
 
@@ -125,18 +128,19 @@ def classify(exchange, value):
 def schedule_text(exchange, config, observed, year):
     lines = ["schema_version = 1", f'exchange = "{exchange}"', 'timezone = "Asia/Shanghai"', ""]
     assignments = []
-    approved = set(config["products"])
-    aliases = config.get("same_hours_as", {})
-    if not approved or len(approved) != len(config["products"]) or approved & aliases.keys():
-        raise ValueError(f"{exchange}: invalid product list")
-    missing = approved - observed.keys()
-    if missing:
-        raise ValueError(f"{exchange}: missing {sorted(missing)}")
+    products_found = set(observed)
+    if not products_found:
+        raise ValueError(f"{exchange}: missing sessions")
+    aliases = dict(config.get("same_hours_as", {}))
+    for product in sorted(products_found & aliases.keys()):
+        reference = aliases.pop(product)
+        if observed.get(reference) != observed[product]:
+            raise ValueError(f"{exchange}.{product}: review session exception")
     groups = {}
-    for product in sorted(approved):
+    for product in sorted(products_found):
         groups.setdefault(observed[product], []).append(product)
     for product, reference in aliases.items():
-        if reference not in approved or product in observed:
+        if reference not in products_found or product in observed:
             raise ValueError(f"{exchange}.{product}: review session exception")
         groups[observed[reference]].append(product)
     templates = {}
@@ -146,7 +150,7 @@ def schedule_text(exchange, config, observed, year):
             raise ValueError(f"{exchange}.{name}: different sessions share a name")
         templates[name] = value, products
     launches = config.get("day_session_launch", {})
-    if launches.keys() - approved:
+    if launches.keys() - products_found:
         raise ValueError(f"{exchange}: unknown launch product")
 
     def assign(name, products, start, end):
@@ -173,14 +177,11 @@ def schedule_text(exchange, config, observed, year):
             after = first + timedelta(days=1)
             assign(opening, [product], first, after)
             assign(name, [product], after, end)
-    print(exchange, "GM", len(approved), "local", sorted(aliases),
-          "unassigned", sorted(observed.keys() - approved))
+    print(exchange, "GM", len(products_found), "local", sorted(aliases))
     return "\n".join(lines + assignments)
 
 
-def generate(source, rules, year, out, policy_path):
-    data = evidence(source)
-    policy = tomllib.loads(policy_path.read_text())
+def generate(data, rules, year, out, policy):
     if policy["year"] != year:
         raise ValueError("policy year mismatch")
     if out.exists():
@@ -204,19 +205,3 @@ def generate(source, rules, year, out, policy_path):
             (folder / "schedule.toml").write_text(raw)
             (folder / f"{year}.toml").write_text(text)
         root.rename(out)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
-    parser.add_argument("--rules", type=Path, help="optional reference schedule directory")
-    parser.add_argument("--policy", required=True, type=Path)
-    parser.add_argument("--year", required=True, type=int)
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    generate(args.source, args.rules, args.year, args.output, args.policy)
-    print("Candidate only. Rust validation required before publication.")
-
-
-if __name__ == "__main__":
-    main()
