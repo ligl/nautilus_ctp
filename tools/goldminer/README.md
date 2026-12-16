@@ -337,3 +337,15 @@ H3 时间审计同时报告 `conditional_minute_membership`：在同一单调
 结束，检查区间内部特殊坐标（例外可以非单调）；不是将最后
 500ms 全部平移。第二种仅对应当前原生 SHFE 特定品种研究规则，
 其他品种是诊断假设；全部结果均非生产 Bar 归属或 OHLCV 认证。
+
+### H4 首个独立历史 Bar 研究入口
+
+`history_bars.py download` / `audit` 限定 SHFE RB 实际合约和一个
+已收盘业务日，需要完整原生 instrument capture。前者使用 SDK history
+60s/1d，显式无复权、不填充，分别保留 JSONL、查询范围、SHA 和失败
+类型；后者仅离线读原始证据及独立 WH6 min1/day CSV。按固定计划
+窗口、SDK 带时区 bob/eob 与 WH6 起点明确比较 OHLCV；缺失、重复或
+冲突不通过；日线只对当前明确收盘标签条件比较，其他标签留证。
+完整分钟时另外对照 1m 合成 vs GM 1d。OBSERVED_MATCH 不是最终性、
+覆盖、可见性或生产授权；DIAGNOSTIC_ONLY 不代表匹配。产物不
+合成 CTP Tick、不输出 Nautilus 数据集，退出0为工具执行成功。
