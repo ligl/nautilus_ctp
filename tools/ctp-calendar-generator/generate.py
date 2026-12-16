@@ -254,10 +254,8 @@ def generate(data, rules, year, out, policy):
             (folder / "schedule.toml").write_text(raw)
             (folder / f"{year}.toml").write_text(text)
         (root / "generation-report.json").write_text(json.dumps(
-            dict(as_of=str(as_of), year=year, complete=False, pending=pending,
-                 unverified=["date_specific_sessions", "research_policy"]),
+            dict(as_of=str(as_of), year=year, pending=pending),
             indent=2, sort_keys=True) + "\n")
         root.rename(out)
     for item in pending:
         print("Pending listing:", item["exchange"], item["product"], item["listed_date"])
-    return False

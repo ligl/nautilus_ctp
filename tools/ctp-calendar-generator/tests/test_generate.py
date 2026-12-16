@@ -181,7 +181,7 @@ class EvidenceBoundaryTests(unittest.TestCase):
             download.assert_not_called()
             self.assertFalse(output.exists())
 
-    def test_research_candidate_is_not_complete_even_without_pending(self):
+    def test_generation_report_records_pending_without_status(self):
         import json
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -205,8 +205,8 @@ class EvidenceBoundaryTests(unittest.TestCase):
             policy[exchange] = {"without_night": []}
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "candidate"
-            self.assertFalse(generate(data, None, 2026, output, policy))
+            self.assertIsNone(generate(data, None, 2026, output, policy))
             report = json.loads((output / "generation-report.json").read_text())
-            self.assertFalse(report["complete"])
+            self.assertNotIn("complete", report)
             self.assertEqual(report["pending"], [])
-            self.assertIn("date_specific_sessions", report["unverified"])
+            self.assertNotIn("unverified", report)
