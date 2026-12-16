@@ -1,41 +1,21 @@
 # Reviewed against config/calendar/*/2026.toml. Dates refer to trading days.
 year = 2026
 [SHFE]
+products = ["AD", "AG", "AL", "AO", "AU", "BR", "BU", "CU", "FU", "HC", "NI", "OP", "PB", "RB", "RU", "SN", "SP", "SS", "ZN"]
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
 [INE]
+products = ["BC", "EC", "LU", "NR", "SC"]
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
 [DCE]
+products = ["A", "B", "BZ", "C", "CS", "EB", "EG", "I", "J", "JD", "JM", "L", "LG", "LH", "M", "P", "PG", "PP", "V", "Y"]
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
-local_only = ["L-F", "PP-F", "V-F"]
+same_hours_as = { "L-F" = "L", "PP-F" = "PP", "V-F" = "V" }
 [CZCE]
+products = ["AP", "CF", "CJ", "CY", "FG", "MA", "OI", "PF", "PK", "PL", "PR", "PX", "RM", "SA", "SF", "SH", "SM", "SO", "SR", "TA", "UR"]
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
 [CFFEX]
+products = ["IC", "IF", "IH", "IM", "T", "TF", "TL", "TS"]
 without_night = []
 [GFEX]
+products = ["LC", "PD", "PS", "PT", "SI"]
 without_night = []
-
-[SHFE.groups]
-NIGHT_0100 = ["AD", "AL", "AO", "CU", "NI", "PB", "SN", "SS", "ZN"]
-NIGHT_0230 = ["AG", "AU"]
-NIGHT_2300 = ["BR", "BU", "FU", "HC", "OP", "RB", "RU", "SP"]
-
-[INE.groups]
-DAY_ONLY = ["EC"]
-NIGHT_0100 = ["BC"]
-NIGHT_0230 = ["SC"]
-NIGHT_2300 = ["LU", "NR"]
-
-[DCE.groups]
-DAY_ONLY = ["JD", "LG", "LH"]
-NIGHT_2300 = ["A", "B", "BZ", "C", "CS", "EB", "EG", "I", "J", "JM", "L", "L-F", "M", "P", "PG", "PP", "PP-F", "V", "V-F", "Y"]
-
-[CZCE.groups]
-DAY_ONLY = ["AP", "CJ", "PK", "SF", "SM", "UR"]
-NIGHT_2300 = ["CF", "CY", "FG", "MA", "OI", "PF", "PL", "PR", "PX", "RM", "SA", "SH", "SO", "SR", "TA"]
-
-[CFFEX.groups]
-INDEX_1500 = ["IC", "IF", "IH", "IM"]
-TREASURY_1515 = ["T", "TF", "TL", "TS"]
-
-[GFEX.groups]
-DAY_ONLY = ["LC", "PD", "PS", "PT", "SI"]

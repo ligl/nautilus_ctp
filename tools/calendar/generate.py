@@ -110,31 +110,47 @@ def render_template(name, value):
     return lines + [""]
 
 
+def classify(exchange, value):
+    windows, _ = value
+    if windows[0][0].hour == 21:
+        return "NIGHT_" + windows[0][1].strftime("%H%M")
+    if exchange == "CFFEX":
+        close = windows[-1][1].strftime("%H%M")
+        if close not in ("1500", "1515"):
+            raise ValueError(f"unsupported CFFEX close {close}")
+        return "INDEX_1500" if close == "1500" else "TREASURY_1515"
+    return "DAY_ONLY"
+
+
 def schedule_text(exchange, config, observed, year):
     lines = ["schema_version = 1", f'exchange = "{exchange}"', 'timezone = "Asia/Shanghai"', ""]
     assignments = []
-    approved = set()
-    local = set(config.get("local_only", []))
-    groups = config["groups"]
-    if not groups or local & observed.keys():
-        raise ValueError(f"{exchange}: empty groups or stale local exception")
-    for name, products in sorted(groups.items()):
-        if len(set(products)) != len(products) or approved.intersection(products):
-            raise ValueError(f"{exchange}: duplicate product")
-        approved.update(products)
-        missing = set(products) - local - observed.keys()
-        if missing:
-            raise ValueError(f"{exchange}: missing {sorted(missing)}")
-        values = {observed[p] for p in products if p not in local}
-        if len(values) != 1:
-            raise ValueError(f"{exchange}.{name}: missing or inconsistent group")
-        lines.extend(render_template(name, values.pop()))
+    approved = set(config["products"])
+    aliases = config.get("same_hours_as", {})
+    if not approved or len(approved) != len(config["products"]) or approved & aliases.keys():
+        raise ValueError(f"{exchange}: invalid product list")
+    missing = approved - observed.keys()
+    if missing:
+        raise ValueError(f"{exchange}: missing {sorted(missing)}")
+    groups = {}
+    for product in sorted(approved):
+        groups.setdefault(observed[product], []).append(product)
+    for product, reference in aliases.items():
+        if reference not in approved or product in observed:
+            raise ValueError(f"{exchange}.{product}: review session exception")
+        groups[observed[reference]].append(product)
+    templates = {}
+    for value, products in groups.items():
+        name = classify(exchange, value)
+        if name in templates:
+            raise ValueError(f"{exchange}.{name}: different sessions share a name")
+        templates[name] = value, products
+    for name, (value, products) in sorted(templates.items()):
+        lines.extend(render_template(name, value))
         assignments += ["[[assignments]]", f'schedule = "{name}"',
                         f"products = {json.dumps(sorted(products))}",
                         f"valid_from = {year}-01-01", f"valid_until = {year+1}-01-01", ""]
-    if local - approved:
-        raise ValueError(f"{exchange}: unknown exception")
-    print(exchange, "GM", len(approved - local), "local", sorted(local),
+    print(exchange, "GM", len(approved), "local", sorted(aliases),
           "unassigned", sorted(observed.keys() - approved))
     return "\n".join(lines + assignments)
 

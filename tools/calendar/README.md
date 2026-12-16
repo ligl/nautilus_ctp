@@ -16,10 +16,14 @@ sh tools/calendar/verify.sh /tmp/ctp-candidate-2026 2026
 
 只有退出 0 才可交付该候选。合并历史后对最终目录重新执行相同检查。无自动发布。Rust 检查结构和可加载性，外部事实仍须审定。
 
-## 输入边界
+## 在线导出（可选）
 
-- 对应 tools/goldminer/calendar_probe.py 的年度、代码、时段 JSON。日期必须完整，夜盘按前交易日锚定。without_night 是审核过的无前夜盘交易日，2026 来自六所已有年度文件，依据见各所 sources.md。后续年度须单独审核，不能复制例外。空年拒绝。
-- 年度 policy.groups 维护经审核的品种分组（2026 继承已有配置），从 GM 同组一致的连续与报单时段生成模板，按 2026 规则补齐报单后至开盘的一分钟撮合。跨午夜标记次日。--rules config/calendar 可选，仅比较解析后的时段，不参与生成。没有日期的 GM 快照无法证明历史生效日。当前只支持同年时段稳定的品种，冲突停止。local_only 仅允许明确列出的缺失品种。GM 独有品种打印待审，不自动加入。按品种核验，无法保证每份合约齐全。到期日特殊时段需合约上下文。
-- 2026 样本 SHA256 8de6e6468dd1035860f59fb340350cb97b2a953a910c21b8067aaac5e32fa07e。78 个共同品种匹配，DCE 三个带连字符品种沿用本地，13 个仅 GM 返回。2027 六所空。尚未实现独立在线采集。新年度须审核分组和有效期，不能直接套用旧年。
+单独部署整个 tools/calendar 目录，Linux 上从该目录运行以下命令。离线 wheel 不含在线脚本。配置含 serv_addr 和 token，权限 0600。输出文件必须不存在。
 
-测试在本目录运行 python3 -m unittest discover -s tests。
+```sh
+uv run --script fetch.py --config /path/to/goldminer.local.toml --policy policies/2026.toml --output /tmp/gm-export.tar.gz
+```
+
+生成时将上方输入包替换为导出文件。仅请求年度 products 及 same_hours_as 涉及的月份代码。按实际连续和竞价时段自动分组。若个别月份缺失则报告，只要同品种还有一致的样本仍可生成。整个品种缺失、同品种冲突或同名模板包含不同时段则拒绝。未按上市退市日过滤，不证明历史有效期。年度品种范围、无夜盘日期和 DCE 三项例外沿用已审核的 2026 配置，不自动添加新品种。若 GM 返回例外品种的直接证据须重新审核。在线导出只验证已选品种，不能据 unassigned 为空判断市场完整。
+
+原始探测包 SHA256 8de6e6468dd1035860f59fb340350cb97b2a953a910c21b8067aaac5e32fa07e。2026 六所 78 个直接品种、3 个例外。2027 空年拒绝。--rules 可选，仅对照已有时段。年度 policy 不可直接外推到下一年。离线测试 python3 -m unittest discover -s tests。
