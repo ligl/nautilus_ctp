@@ -105,3 +105,29 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(len(result["assignments"]), 3)
         self.assertEqual([r["valid_from"] for r in result["assignments"] if "WR" in r["products"]],
                          [date(2026, 3, 1), date(2026, 7, 1)])
+
+
+    def test_session_fallback(self):
+        from generate import coverage, schedule_text
+        rows = [
+            dict(symbol="SHFE.rb2701", listed_date="2025-01-01", delisted_date="2027-01-15"),
+            dict(symbol="SHFE.cm2705", listed_date="2026-12-18", delisted_date="2027-05-15"),
+        ]
+        session = dict(symbol="SHFE.rb2701", exchange="SHFE",
+                       time_trading=[dict(start="21:00", end="23:00"), dict(start="9:00", end="10:15")],
+                       time_auction=[dict(start="20:55", end="20:59"), dict(start="8:55", end="8:59")])
+        data = {"SHFE-symbols": rows, "SHFE-sessions-0": [session]}
+        with self.assertRaisesRegex(ValueError, "missing sessions"):
+            observations(data, "SHFE")
+        obs = observations(data, "SHFE", {"CM": "RB"})
+        result = tomllib.loads(schedule_text("SHFE", {"day_session_launch": {"CM": date(2026, 12, 18)}},
+                                             obs, 2026, coverage(rows, "SHFE", 2026)))
+        cm = [a for a in result["assignments"] if "CM" in a["products"]]
+        self.assertEqual([a["valid_from"] for a in cm], [date(2026, 12, 18), date(2026, 12, 19)])
+        with self.assertRaisesRegex(ValueError, "invalid session fallback"):
+            observations(data, "SHFE", {"UNKNOWN": "RB"})
+        data["SHFE-sessions-0"].append(dict(session, symbol="SHFE.cm2705"))
+        self.assertEqual(observations(data, "SHFE", {"CM": "RB"}), obs)
+        data["SHFE-sessions-0"][-1]["time_trading"] = [dict(start="9:00", end="10:15")]
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            observations(data, "SHFE", {"CM": "RB"})

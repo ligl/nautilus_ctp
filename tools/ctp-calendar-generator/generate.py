@@ -57,7 +57,7 @@ def signature(row):
                  for field in ("time_trading", "time_auction"))
 
 
-def observations(data, exchange):
+def observations(data, exchange, fallback=None):
     observed = {}
     requested = {x["symbol"].upper() for x in data[exchange + "-symbols"]}
     seen = set()
@@ -76,6 +76,12 @@ def observations(data, exchange):
                 raise ValueError(f"missing or conflicting sessions: {sym}")
     required = {re.sub(r"[0-9]+$", "", symbol.split(".")[1]) for symbol in requested
                 if re.fullmatch(exchange + r"\.[A-Z-]+[0-9]{3,4}", symbol)}
+    for product, reference in (fallback or {}).items():
+        if product not in required or reference not in observed:
+            raise ValueError(f"{exchange}.{product}: invalid session fallback")
+        if product in observed and observed[product] != observed[reference]:
+            raise ValueError(f"{exchange}.{product}: session fallback conflicts with SDK")
+        observed[product] = observed[reference]
     if required - observed.keys():
         raise ValueError(f"{exchange}: missing sessions for {sorted(required - observed.keys())}")
     return observed
@@ -227,7 +233,7 @@ def generate(data, rules, year, out, policy):
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
             config = policy[ex]
-            raw = schedule_text(ex, config, observations(data, ex), year,
+            raw = schedule_text(ex, config, observations(data, ex, config.get("session_fallback")), year,
                                 coverage(data[ex + "-symbols"], ex, year))
             schedule = tomllib.loads(raw)
             if rules and schedule != tomllib.loads((rules / ex / "schedule.toml").read_text()):

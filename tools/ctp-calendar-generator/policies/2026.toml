@@ -1,6 +1,9 @@
 # Reviewed against config/calendar/*/2026.toml. Dates refer to trading days.
 year = 2026
 [SHFE]
+# SHFE notice 2026-414: https://www.itf.com.cn/Services/detail/115333
+session_fallback = { CM = "RB" }
+day_session_launch = { CM = 2026-12-18 }
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
 [INE]
 without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 2026-09-28, 2026-10-08]
