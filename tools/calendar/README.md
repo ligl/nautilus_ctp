@@ -24,6 +24,6 @@ sh tools/calendar/verify.sh /tmp/ctp-candidate-2026 2026
 uv run --script fetch.py --config /path/to/goldminer.local.toml --policy policies/2026.toml --output /tmp/gm-export.tar.gz
 ```
 
-生成时将上方输入包替换为导出文件。仅请求年度 products 及 same_hours_as 涉及的月份代码。按实际连续和竞价时段自动分组。若个别月份缺失则报告，只要同品种还有一致的样本仍可生成。整个品种缺失、同品种冲突或同名模板包含不同时段则拒绝。未按上市退市日过滤，不证明历史有效期。年度品种范围、无夜盘日期和 DCE 三项例外沿用已审核的 2026 配置，不自动添加新品种。若 GM 返回例外品种的直接证据须重新审核。在线导出只验证已选品种，不能据 unassigned 为空判断市场完整。
+生成时将上方输入包替换为导出文件。仅请求年度 products 及 same_hours_as 涉及的月份代码。按实际连续和竞价时段自动分组。若个别月份缺失则报告，只要同品种还有一致的样本仍可生成。整个品种缺失、同品种冲突或同名模板包含不同时段则拒绝。按 listed_date 到 delisted_date 闭区间与目标年度求交，不按合约名猜日期。缺少或倒置日期时报错。新包 *-symbols.json 保留入选合约和日期。批量缺失的每个代码按原大小写单查一次，*-retry.json 保存结果类型，缺失仍按品种检查。年份重叠不能证明历史时段有效期。年度品种范围、无夜盘日期和 DCE 三项例外沿用已审核的 2026 配置，不自动添加新品种。若 GM 返回例外品种的直接证据须重新审核。在线导出只验证已选品种，不能据 unassigned 为空判断市场完整。
 
 原始探测包 SHA256 8de6e6468dd1035860f59fb340350cb97b2a953a910c21b8067aaac5e32fa07e。2026 六所 78 个直接品种、3 个例外。2027 空年拒绝。--rules 可选，仅对照已有时段。年度 policy 不可直接外推到下一年。离线测试 python3 -m unittest discover -s tests。

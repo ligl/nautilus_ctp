@@ -10,10 +10,68 @@ import re
 import stat
 import tarfile
 import tomllib
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from generate import EXCHANGES, annual, observations, schedule_text
+
+
+def market_date(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(ZoneInfo("Asia/Shanghai"))
+        return value.date()
+    return date.fromisoformat(str(value))
+
+
+def select_contracts(records, ex, wanted, year):
+    """Use inclusive listing/last-trade bounds, never the digits in the name."""
+    selected = {}
+    for record in records:
+        symbol = record["symbol"]
+        match = re.fullmatch(ex + r"\.([A-Za-z-]+)[0-9]{3,4}", symbol)
+        if not match or match[1].upper() not in wanted:
+            continue
+        try:
+            first = market_date(record["listed_date"])
+            last = market_date(record["delisted_date"])
+            if first > last:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            print(ex, "invalid listing dates", symbol, flush=True)
+            raise ValueError("missing or reversed listing dates") from None
+        if first.year <= year <= last.year:
+            if symbol.upper() in selected:
+                raise ValueError("ambiguous contract identity")
+            selected[symbol.upper()] = dict(symbol=symbol, listed_date=str(first),
+                                            delisted_date=str(last))
+    return sorted(selected.values(), key=lambda r: r["symbol"])
+
+
+def query_batch(api, batch):
+    expected = {s.upper(): s for s in batch}
+    rows = list(api.get_trading_session(batch, df=False))
+    missing = expected.keys() - {r["symbol"].upper() for r in rows}
+    diagnostics = []
+    for key in sorted(missing):
+        symbol = expected[key]
+        try:
+            single = list(api.get_trading_session(symbol, df=False))
+        except Exception as exc:
+            single = []
+            status = type(exc).__name__
+        else:
+            status = "returned" if single else "empty"
+        if single and (len(single) != 1 or single[0]["symbol"].upper() != key):
+            raise ValueError("unexpected single-contract response")
+        rows.extend(single)
+        diagnostics.append(dict(symbol=symbol, single=status))
+        print(symbol, "missing in batch, single query:", status, flush=True)
+    if any(r["symbol"].upper() not in expected for r in rows):
+        raise ValueError("unexpected session symbol")
+    return rows, diagnostics
 
 
 def collect(api, policy, folder):
@@ -22,25 +80,15 @@ def collect(api, policy, folder):
         config = policy[ex]
         days = json.loads(api.get_trading_dates_by_year(ex, year, year).to_json(orient="records"))
         annual(ex, year, days, set(config["without_night"]), True)
-        symbols = sorted(r["symbol"] for r in api.get_symbols(
-            sec_type1=1040, exchanges=ex, skip_suspended=False, df=False))
+        records = api.get_symbols(sec_type1=1040, exchanges=ex, skip_suspended=False, df=False)
         wanted = set(config["products"]) | set(config.get("same_hours_as", {}))
-        contracts = []
-        print(ex, "checking approved products", flush=True)
-        for symbol in symbols:
-            match = re.fullmatch(ex + r"\.([A-Za-z-]+)[0-9]{3,4}", symbol)
-            if match and match[1].upper() in wanted:
-                contracts.append(symbol)
-        data = {f"{ex}-{year}": days, ex + "-symbols": [{"symbol": s} for s in symbols]}
+        selected = select_contracts(records, ex, wanted, year)
+        contracts = [r["symbol"] for r in selected]
+        print(ex, year, "overlapping contracts", len(contracts), flush=True)
+        data = {f"{ex}-{year}": days, ex + "-symbols": selected, ex + "-retry": []}
         for i in range(0, len(contracts), 30):
-            batch = contracts[i:i+30]
-            expected = {s.upper() for s in batch}
-            rows = api.get_trading_session(batch, df=False)
-            if any(r["symbol"].upper() not in expected for r in rows):
-                raise ValueError(f"{ex}: unexpected session symbol")
-            missing = expected - {r["symbol"].upper() for r in rows}
-            if missing:
-                print(ex, "missing contracts", sorted(missing), flush=True)
+            rows, diagnostics = query_batch(api, contracts[i:i+30])
+            data[ex + "-retry"].extend(diagnostics)
             data[f"{ex}-sessions-{i}"] = rows
         schedule_text(ex, config, observations(data, ex), year)
         for key, rows in data.items():

@@ -1223,3 +1223,8 @@ Owner qcore 实测 c5ea7e7 离线无 SDK 构建 ctp-calendar 成功，六所候�
 ### Calendar 自动分组与 GM 导出
 
 qcore 在 dc40a38 省略 --rules 后通过 Rust check。按实际时段分组后原始包和模拟 SDK 导出重建的 12 份文件均与 dc40a38 逐字节相同，7 项测试通过。真实在线 fetch 及新候选 Rust 验收待执行，未发布。
+
+
+### Calendar 合约存续期与批量缺失诊断
+
+Owner qcore c6247f2 实测 GM 在线导出、六所生成、Rust check 通过。INE.ec2702 批量缺失，其他 EC 月份提供品种证据。新 fetch 过滤年度不相交合约并单查批量缺项。离线 12 项测试通过，旧包重建 12 文件字节一致。旧包无挂牌日期，真实筛选和单查仍待验证。
