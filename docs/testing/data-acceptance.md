@@ -436,3 +436,19 @@ multiplicity excess inside ordered unique anchors only where the native
 gap is a subsequence, separates edge rows and unresolved intervals.
 No source timestamps, values or repair authority changed. Offline tests
 64/64 PASS. Actual instrument hypotheses and anchor gaps pending Owner.
+
+### 2026-12-16 日盘双源状态研究收敛与历史准备设计
+
+Owner audit-20261216-202903/audit-summary.json：SC PriceTick=0.1，
+刻度转换后 5813/5813，3645 个 native residual 均 1e-13，GM residual=0。
+MA VolumeMultiple=10，成交额变换后 9781/9782，共同锚点之间无未解析；
+唯一未配对原生状态位于首个共同锚点之前。六所八合约当前窗口共同锚点均
+无未解析区间、无相邻逆序。内部 GM 额外 1575（全原生窗口未见状态 1531，
+已见状态重数 44），按合约 m936、jd8、y89、MA165、IF377；
+RB2709/SC/GFEX 为0。额外观测不证明网络丢包或真实市场覆盖。
+加既有 RB2701 7899/7899，原生 56614 条、匹配状态重数 56613（含两种
+显式字段假设），不是数据完整率。无新在线请求或生产实现。
+当前日盘基础状态研究收敛，正式历史补齐设计见
+[CTP 历史行情补齐与消费设计](../design/ctp-historical-market-data.md)。
+候选清单、时间归属及真实 Nautilus 消费仍待实施和验收；所有自动修复、
+历史 Provider 和 B4/B6 门禁保持关闭/待验。
