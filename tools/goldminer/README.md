@@ -222,3 +222,33 @@ GM 查询标签窗口整体加给定偏移（包含本例15:00标签，不裁剪
 退出码此时针对显式假设：0=HYPOTHESIS_MATCHED（非空、全部记录顺序、
 字段、时差、重数严格匹配且无所检查回退），1=不匹配，2=无观测或输入错误。
 默认无偏移参数，原出口状态不变。暂无生产时间映射、修复授权或自动补齐。
+
+### 多合约对账批次
+
+`compare_batch.py` 是显式联网研究入口：使用同一个已完成的原生 MD
+capture，逐合约下载历史 Tick，并复用 `compare_snapshots.py` 离线比较。
+每个合约保留下载日志、manifest 和独立比较报告；下载超时或身份缺失
+不会阻止其余合约。下载区间向外取整以覆盖全部显式标签假设；
+验证 manifest 的身份、范围与合并文件 SHA256。不指定 `--offset-ms`
+时只做原始时间组研究；可重复指定假设（例如 `--offset-ms 0 --offset-ms 500`），
+每个假设均单独比较完整请求窗口，未匹配的假设不会改变原始标签。
+批次 summary 中 MATCHED 只表示一个所检验假设匹配（无假设时仅观测交集
+一致），不认证源完整性。退出 0 表示各合约都有匹配结果，1 表示至少一个
+存在差异且无缺失/错误，2 表示错误或无观测。所有状态均不授权自动修复。
+
+以用户已完成的 2026-12-16 日盘九合约原生采集为例，RB2701 已单独研究，
+其余八个合约可在 Goldminer 历史服务可用时执行：
+
+```bash
+uv run --locked --offline --project tools/ctp-calendar-generator \
+    python tools/goldminer/compare_batch.py \
+    --native test_data/local/evidence/captures/simnow/run-1797397310034017870-71628/events.jsonl \
+    --symbols SHFE.rb2709 INE.sc2701 DCE.m2701 DCE.jd2709 DCE.y2709 CZCE.MA701 CFFEX.IF2701 GFEX.ps2701 \
+    --trading-day 2026-12-16 \
+    --start '2026-12-16 13:30:00' --end '2026-12-16 15:00:00' \
+    --offset-ms 0 --offset-ms 500 \
+    --out "test_data/local/evidence/validation/goldminer/native-batch-$(date +%Y%m%d-%H%M%S)"
+```
+
+上例只研究实际重叠的日盘连续区间。若合约身份查找失败或 GM 返回
+权限/标识异常，保存原始下载结果或日志，不猜测 GM 合约别名。
