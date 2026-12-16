@@ -73,7 +73,7 @@ def collect(api, policy):
         config = policy[ex]
         days = json.loads(api.get_trading_dates_by_year(ex, year, year).to_json(orient="records"))
         annual(ex, year, days, set(config["without_night"]), True)
-        records = api.get_symbols(sec_type1=1040, exchanges=ex, skip_suspended=False, df=False)
+        records = api.get_symbol_infos(sec_type1=1040, exchanges=ex, df=False)
         selected = select_contracts(records, ex, year)
         contracts = [r["symbol"] for r in selected]
         print(ex, year, "overlapping contracts", len(contracts), flush=True)

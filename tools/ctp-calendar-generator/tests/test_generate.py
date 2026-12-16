@@ -85,3 +85,23 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotIn("night", active("SO", date(2026, 11, 12))[0])
         self.assertIn("night", active("MA", date(2026, 11, 12))[0])
         self.assertIn("night", active("SO", date(2026, 11, 13))[0])
+
+
+    def test_annual_coverage(self):
+        from generate import coverage, schedule_text, signature
+        rows = [
+            dict(symbol="SHFE.rb2601", listed_date="2025-01-01", delisted_date="2026-01-15"),
+            dict(symbol="SHFE.rb2701", listed_date="2026-01-16", delisted_date="2027-01-15"),
+            dict(symbol="SHFE.wr2605", listed_date="2026-03-01", delisted_date="2026-05-15"),
+            dict(symbol="SHFE.wr2610", listed_date="2026-07-01", delisted_date="2026-10-15"),
+        ]
+        bounds = coverage(rows, "SHFE", 2026)
+        self.assertEqual(bounds["RB"], [(date(2026, 1, 1), date(2027, 1, 1))])
+        self.assertEqual(bounds["WR"], [(date(2026, 3, 1), date(2026, 5, 16)),
+                                       (date(2026, 7, 1), date(2026, 10, 16))])
+        hours = signature(dict(time_trading=[dict(start="9:00", end="10:15")],
+                               time_auction=[dict(start="8:55", end="8:59")]))
+        result = tomllib.loads(schedule_text("SHFE", {}, {"RB": hours, "WR": hours}, 2026, bounds))
+        self.assertEqual(len(result["assignments"]), 3)
+        self.assertEqual([r["valid_from"] for r in result["assignments"] if "WR" in r["products"]],
+                         [date(2026, 3, 1), date(2026, 7, 1)])

@@ -125,7 +125,32 @@ def classify(exchange, value):
     return "DAY_ONLY"
 
 
-def schedule_text(exchange, config, observed, year):
+def coverage(records, exchange, year):
+    """Union real contract lifetimes, clipped to the half-open civil year."""
+    begin, end = date(year, 1, 1), date(year + 1, 1, 1)
+    groups = {}
+    for row in records:
+        match = re.fullmatch(exchange + r"\.([A-Z-]+)[0-9]{3,4}", row["symbol"].upper())
+        if not match:
+            raise ValueError("unexpected contract in annual evidence")
+        first = date.fromisoformat(row["listed_date"])
+        last = date.fromisoformat(row["delisted_date"])
+        if first > last or first >= end or last < begin:
+            raise ValueError("invalid annual contract lifetime")
+        groups.setdefault(match[1], []).append(
+            (max(begin, first), min(end, last + timedelta(days=1))))
+    for product, intervals in groups.items():
+        merged = []
+        for left, right in sorted(intervals):
+            if merged and left <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(right, merged[-1][1]))
+            else:
+                merged.append((left, right))
+        groups[product] = merged
+    return groups
+
+
+def schedule_text(exchange, config, observed, year, lifetimes=None):
     lines = ["schema_version = 1", f'exchange = "{exchange}"', 'timezone = "Asia/Shanghai"', ""]
     assignments = []
     products_found = set(observed)
@@ -162,7 +187,14 @@ def schedule_text(exchange, config, observed, year):
     begin, end = date(year, 1, 1), date(year + 1, 1, 1)
     for name, (value, products) in sorted(templates.items()):
         lines.extend(render_template(name, value))
-        assign(name, set(products) - launches.keys(), begin, end)
+        intervals = {}
+        for product in sorted(set(products) - launches.keys()):
+            reference = aliases.get(product, product)
+            ranges = [(begin, end)] if lifetimes is None else lifetimes[reference]
+            for bounds in ranges:
+                intervals.setdefault(bounds, []).append(product)
+        for (left, right), members in sorted(intervals.items()):
+            assign(name, members, left, right)
         for product in sorted(set(products) & launches.keys()):
             first = launches[product]
             if not begin <= first < end or not name.startswith("NIGHT_"):
@@ -175,8 +207,12 @@ def schedule_text(exchange, config, observed, year):
                 opening = "LAUNCH_" + product
                 lines.extend(render_template(opening, day))
             after = first + timedelta(days=1)
+            ranges = [(first, end)] if lifetimes is None else lifetimes[product]
+            if not any(left <= first < right for left, right in ranges):
+                raise ValueError(f"{exchange}.{product}: launch lacks contract coverage")
             assign(opening, [product], first, after)
-            assign(name, [product], after, end)
+            for left, right in ranges:
+                assign(name, [product], max(left, after), right)
     print(exchange, "GM", len(products_found), "local", sorted(aliases))
     return "\n".join(lines + assignments)
 
@@ -191,7 +227,8 @@ def generate(data, rules, year, out, policy):
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
             config = policy[ex]
-            raw = schedule_text(ex, config, observations(data, ex), year)
+            raw = schedule_text(ex, config, observations(data, ex), year,
+                                coverage(data[ex + "-symbols"], ex, year))
             schedule = tomllib.loads(raw)
             if rules and schedule != tomllib.loads((rules / ex / "schedule.toml").read_text()):
                 raise ValueError(f"{ex}: reference schedule differs")
