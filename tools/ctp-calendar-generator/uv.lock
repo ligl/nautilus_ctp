@@ -19,7 +19,7 @@ wheels = [
 [[package]]
 name = "ctp-calendar-generator"
 version = "0.2.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "gm" },
     { name = "pandas" },

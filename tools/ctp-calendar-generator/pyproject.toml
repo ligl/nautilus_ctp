@@ -4,16 +4,5 @@ version = "0.2.0"
 requires-python = ">=3.12,<3.14"
 dependencies = ["gm==3.0.193", "pandas", "six"]
 
-[project.scripts]
-ctp-calendar-generator = "main:main"
-
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
-[tool.setuptools]
-py-modules = ["main", "generate", "goldminer", "shfe"]
-
-[tool.setuptools.data-files]
-"share/ctp-calendar-generator/policies" = ["policies/*.toml"]
-"share/ctp-calendar-generator/config" = ["config/goldminer.example.toml"]
+[tool.uv]
+package = false

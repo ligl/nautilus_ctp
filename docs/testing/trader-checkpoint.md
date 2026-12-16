@@ -1247,3 +1247,7 @@ ctp-calendar-generator 在同一进程直接调用 GM，取消品种白名单，
 ### Calendar generator 独立配置
 
 Owner qcore 11e0175：18 项测试、CLI、离线 sdist/wheel 构建通过。生成器默认读取工作目录 config/goldminer.local.toml，显式 --config 优先，归档回放无需凭证；模板随 wheel 分发。本次配置变更的测试和真实在线生成待 owner 验证。
+
+### Calendar generator 源码部署
+
+Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度策略随源码部署；移除构建及安装资源路径。锁文件和回归测试待本机验证，在线生成仍待执行。
