@@ -23,6 +23,16 @@ def evidence(path):
     return data
 
 
+def regular_night(prior, day):
+    """Infer the regular night anchor; exceptional closures require correction."""
+    cursor = prior + timedelta(days=1)
+    while cursor < day:
+        if cursor.weekday() < 5:
+            return None
+        cursor += timedelta(days=1)
+    return prior
+
+
 def annual(exchange, year, rows, closures, night):
     start, end = date(year, 1, 1), date(year, 12, 31)
     rows = sorted(rows, key=lambda r: r["date"])
@@ -45,7 +55,8 @@ def annual(exchange, year, rows, closures, night):
         if prior >= day or (not i and prior >= start) or (i and (
                 str(prior) != days[i-1]["date"] or days[i-1]["next_trade_date"] != str(day))):
             raise ValueError(f"{exchange}: inconsistent date links at {day}")
-        anchor = f", night = {prior}" if night and day not in closures else ""
+        night_date = regular_night(prior, day) if night and day not in closures else None
+        anchor = f", night = {night_date}" if night_date is not None else ""
         lines.append(f"    {{ date = {day}{anchor} }},")
     return "\n".join(lines + ["]", ""])
 

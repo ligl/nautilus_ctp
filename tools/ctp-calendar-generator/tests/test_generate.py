@@ -18,6 +18,18 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotIn("night", days[0])
         self.assertEqual(days[1]["night"], date(2026, 1, 9))
 
+    def test_regular_night(self):
+        from generate import regular_night
+        for prior, day, expected in [
+            (date(2026, 1, 8), date(2026, 1, 9), date(2026, 1, 8)),
+            (date(2026, 1, 9), date(2026, 1, 12), date(2026, 1, 9)),
+            (date(2026, 2, 13), date(2026, 2, 24), None),
+            (date(2026, 4, 3), date(2026, 4, 7), None),
+            (date(2025, 12, 31), date(2026, 1, 5), None),
+        ]:
+            with self.subTest(prior=prior, day=day):
+                self.assertEqual(regular_night(prior, day), expected)
+
     def test_invalid_year(self):
         for rows in ([], self.rows[:-1], self.rows[:-1] + self.rows[:1]):
             with self.assertRaises(ValueError):
