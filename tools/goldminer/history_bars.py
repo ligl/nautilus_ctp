@@ -191,7 +191,7 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                 if row["symbol"] != symbol:
                     raise ValueError("wrong instrument")
                 bob,eob = map(source_time,(row["bob"],row["eob"]))
-                if bob >= eob:
+                if frequency == "60s" and bob >= eob:
                     raise ValueError("nonpositive bar duration")
                 if previous_eob is not None and eob < previous_eob:
                     raise ValueError("regressing end label")
@@ -205,7 +205,8 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                     # Only a known close label and coverage of the first
                     # continuous minute qualifies for this comparison.
                     labels.append({"source":"gm","row":i,"bob":bob,"eob":eob})
-                    if eob != close or bob > windows[0][0]:
+                    if not (bob == eob == datetime.combine(day, time.min, gm.TZ)
+                            or (eob == close and bob <= windows[0][0])):
                         raise ValueError("daily label/coverage unresolved")
                     key = day
                 group(gm_rows[frequency],key,value)
@@ -242,12 +243,25 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
         for key in keys:
             l,r=gm_rows[f].get(key,[]),refs[f].get(key,[])
             status,diff=compare_key(l,r)
+            # Absence is not evidence of coverage. Preserve observed conflicts.
+            if status in ("both_absent", "missing_gm", "missing_wh6"):
+                status = ("gm_request_failed" if "error_type" in m["pages"][f]
+                          else "coverage_unproven")
             counter[status]+=1
             comparisons.append({"frequency":f,"key":key,"status":status,
                                 "different_fields":diff,"gm":l,"wh6":r})
         counts[f]=dict(counter)
     # Direct daily and minute aggregate are separate observations.
     aggregate = {"status":"INCOMPLETE_MINUTES_OR_DAILY"}
+    observed = [gm_rows["60s"][k][0] for k in windows
+                if len(gm_rows["60s"].get(k, [])) == 1]
+    if observed and len(gm_rows["1d"].get(day, [])) == 1:
+        combined = (observed[0][0], max(x[1] for x in observed),
+                    min(x[2] for x in observed), observed[-1][3], sum(x[4] for x in observed))
+        daily = gm_rows["1d"][day][0]
+        aggregate.update(observed_minute_aggregate=combined, direct_daily=daily,
+                         observed_minutes=len(observed), expected_minutes=len(windows),
+                         different_fields=[k for k,a,b in zip(gm.FIELDS,combined,daily) if a!=b])
     if (all(len(gm_rows["60s"].get(k,[]))==1 for k in windows)
             and len(gm_rows["1d"].get(day,[]))==1):
         v=[gm_rows["60s"][k][0] for k in windows]
