@@ -1,0 +1,16 @@
+# SimNow simulation environment: current market, rollover and settlement evidence.
+# Local connection template; copy to simnow-simulation.local.toml with mode 0600.
+# Use with the shared simnow.example.toml SDK profile. Never commit credentials.
+# Existing owner-local profiles should be migrated, not recreated from this template.
+
+[connection]
+trader_front = "tcp://182.254.243.31:30001"
+md_front = "tcp://182.254.243.31:30011"
+# production_mode = true  # Set explicitly as required by the selected front.
+
+[credentials]
+broker_id = ""
+user_id = ""
+password = ""
+app_id = ""
+auth_code = ""

@@ -29,7 +29,7 @@ SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标�
 
 仿真环境具体品种的连续交易、竞价、夜盘及实际业务日参见 config/calendar 下年度日历和 schedule.toml；这些是市场时段，不是 MD/Trader 前置精确开关时间。公开说明未明确仿真环境午间登录可用性、盘前开启分钟、盘后断开分钟，不将其推定为固定保证。日终观察在日盘收盘前已连接仿真环境后保持订阅至盘后，实际断开与未收到盘后帧如实记录。
 
-本机两份既有独立私有配置按以下名称迁移（不更改内容及端点）：
+本机两份既有独立私有配置按以下名称迁移（不更改内容及端点）。Git 跟踪的公开连接模板与共享 SDK 基线分离；既有私有文件使用 [一次性迁移脚本](../../config/test-environments/migrate-local-configs.py)，不从模板重建，详见[配置说明](../../config/test-environments/README.md)：
 
 - config/test-environments/simnow-simulation.local.toml：仿真环境，当前第1组30011/30001；用于 B4 当期日终 MD-only、真实日切及 M3 仿真环境研究。
 - config/test-environments/simnow-7x24.local.toml：7×24 测试环境40011/40001；用于其开放窗口内的 API 验证。不可作为 B4 真实收盘采证的替代。

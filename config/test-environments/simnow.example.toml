@@ -1,4 +1,6 @@
-# SDK baseline used by the isolated SimNow probe.
+# Shared SDK baseline for SimNow simulation and SimNow 7x24 API testing.
+# Connection templates: simnow-simulation.example.toml and simnow-7x24.example.toml.
+# This file is not a local account or endpoint profile.
 schema_version = 1
 environment_id = "simnow"
 role = "final_original_ctp_validation"
@@ -29,11 +31,11 @@ md_version_observed = "v6.7.13_20260225 14:16:30.12079"
 trader_version_observed = "v6.7.13_20260225 14:16:30.12079"
 
 [connection]
-subenvironment = "UNCONFIRMED"
+subenvironment = "selected_by_local_profile"
 md_front = ""
 trader_front = ""
-service_window = "UNCONFIRMED"
-settlement_coverage = "UNCONFIRMED"
+service_window = "see_environment_profile_and_docs"
+settlement_coverage = "environment_specific"
 production_mode_status = "PASS_SECOND_API_TEST_TRUE"
 # Online front addresses and production_mode come from the local file.
 # simnow-simulation.local.toml: simulation environment (current market / settlement research).

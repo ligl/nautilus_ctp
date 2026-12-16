@@ -1,0 +1,16 @@
+# SimNow 7x24 API-test environment: scheduled, not continuously available.
+# Local connection template; copy to simnow-7x24.local.toml with mode 0600.
+# Use with the shared simnow.example.toml SDK profile. Never commit credentials.
+# Existing owner-local profiles should be migrated, not recreated from this template.
+
+[connection]
+trader_front = "tcp://182.254.243.31:40001"
+md_front = "tcp://182.254.243.31:40011"
+production_mode = true  # Observed working mode for this environment.
+
+[credentials]
+broker_id = ""
+user_id = ""
+password = ""
+app_id = ""
+auth_code = ""

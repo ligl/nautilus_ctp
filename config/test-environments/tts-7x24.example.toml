@@ -1,4 +1,5 @@
-# Consumed by validation-probes/tts-probe; transport evidence only, not a Nautilus adapter.
+# OpenCTP TTS 7x24 test environment; consumed by tools/ctp-capture.
+# Owner-local credentials: tts-7x24.local.env (0600, Git ignored).
 schema_version = 1
 environment_id = "tts-7x24"
 role = "primary_online_testing"

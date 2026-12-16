@@ -3,7 +3,19 @@
 这些 TOML 文件登记 SDK 与连接参数。TTS配置已由[只读采集工具](../../tools/ctp-capture/README.md)读取；尚无Nautilus适配器配置加载器。独立版本探测工具直接接收库路径，不读取这些文件或任何 credentials 环境变量。
 
 - [TTS 7x24](tts-7x24.example.toml)是主要在线测试环境。6.7.11库加载、ctp2rs编译、双前置登录、只读查询以及一条回放行情采集已通过。[只读采集结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md)
-- [SimNow](simnow.example.toml)用于原厂 SDK 和柜台复验。6.7.13 已在7×24 测试环境 API 测试环境通过双前置登录、查询和首条行情采集。[SimNow 只读结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
+- [SimNow](simnow.example.toml)用于原厂 SDK 和柜台复验。6.7.13 已在7×24 测试环境通过双前置登录、查询和首条行情采集。[SimNow 只读结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
+
+## 文件分工
+
+| Git 跟踪文件 | 职责 |
+|---|---|
+| simnow.example.toml | 两种 SimNow 环境共用的原厂 SDK 基线 |
+| simnow-simulation.example.toml | 仿真环境连接模板（无凭据） |
+| simnow-7x24.example.toml | 7×24 测试环境连接模板（无凭据） |
+| tts-7x24.example.toml | OpenCTP TTS 7×24 SDK/连接配置 |
+| migrate-local-configs.py | 既有私有配置一次性迁移 |
+
+本机 `simnow-simulation.local.toml`、`simnow-7x24.local.toml`、`tts-7x24.local.env` 始终由 Git 忽略。新安装可从对应模板创建私有 TOML，先设权限0600再填凭据；仿真模板须显式填写实际前置要求的 production_mode。已有本机配置不要用模板覆盖。
 
 路径均相对于仓库根目录。SDK 与转码副本放在已忽略的 `test_data/local/sdk/`，采集状态在 `test_data/local/evidence/captures/`，仅可重建探测二进制放在 `target/`。旧本机自定义 profile 需同步更新。详见 [证据存储契约](../../docs/testing/evidence-storage.md)。原始头文件不修改，UTF-8构建副本单独保存，校验值见[准备记录](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
 
@@ -22,26 +34,17 @@ timeout 15s target/ctp-sdk-version "$PWD/test_data/local/sdk/tts/6.7.11/lib/thos
 
 本机 TTS 7×24 凭据可放在同目录的 `tts-7x24.local.env`。该文件由 Git 忽略，权限设为 `0600`，通过子 shell 加载到探针环境。[运行命令](../../tools/ctp-capture/README.md#只读测试)
 
-本机 SimNow 参数位于同目录的 `simnow-7x24.local.toml`。文件由 Git 忽略，权限设为 `0600`。该文件为7×24 测试环境 API 测试前置，SDK 模式为 `production_mode=true`。仿真环境已有独立私有配置 `simnow-simulation.local.toml`，同样 Git 忽略、权限 0600；真实收盘、跨日及结算采证必须使用仿真环境。两套端点、服务时间及适用证据见[统一环境说明](../../docs/development/test-environments.md#simnow-environments)。[SimNow 探针运行说明](../../tools/ctp-capture/README.md#simnow-6713-探针)
+本机 SimNow 参数位于同目录的 `simnow-7x24.local.toml`。文件由 Git 忽略，权限设为 `0600`。该文件为7×24 测试环境前置，SDK 模式为 `production_mode=true`。仿真环境已有独立私有配置 `simnow-simulation.local.toml`，同样 Git 忽略、权限 0600；真实收盘、跨日及结算采证必须使用仿真环境。两套端点、服务时间及适用证据见[统一环境说明](../../docs/development/test-environments.md#simnow-environments)。[SimNow 探针运行说明](../../tools/ctp-capture/README.md#simnow-6713-探针)
 
 
 ### 私有配置名称迁移（一次性）
 
-规范名称为 `simnow-simulation.local.toml`（原 `simnow.first.local.toml`，30011/30001）及 `simnow-7x24.local.toml`（原 `simnow.local.toml`，40011/40001）。在仓库根目录运行：
+在仓库根目录执行：
 
 ```bash
-(
-    cd config/test-environments &&
-    for pair in 'simnow.first.local.toml simnow-simulation.local.toml' 'simnow.local.toml simnow-7x24.local.toml'; do
-        read -r old new <<< "$pair"
-        if [ -f "$old" ] && [ ! -e "$new" ]; then
-            mv -n -- "$old" "$new"
-            chmod 600 "$new"
-        elif [ -e "$old" ] && [ -e "$new" ]; then
-            printf 'Both files exist; resolve manually: %s %s\n' "$old" "$new" >&2
-        fi
-    done
-)
+python3 -B config/test-environments/migrate-local-configs.py
 ```
 
-不覆盖现有新配置、不读取或复制凭据、不修改前置、权限及账户语义。旧路径不再作为脚本默认值，也不自动回退；如使用自定义私有 profile，可继续通过显式路径传入支持该参数的入口。两个新文件仍由既有 `*.local.toml` 规则忽略。共享 SDK 示例、构建 feature 与历史 capture 路径保持不变。
+Python 3.11+，仅标准库及 Git。把原 simnow.first.local.toml 迁移为 simnow-simulation.local.toml，原 simnow.local.toml 迁移为 simnow-7x24.local.toml。两个 profile 均预检后才开始改名：确认路径未跟踪且受 Git 忽略、普通文件、匹配已登记的同组 MD/Trader 端点、显式布尔 production_mode。拒绝旧新文件同时存在、缺文件、未知端点或格式错误，不打印凭据，不覆盖目标。保留文件内容并设0600；支持重复运行和中途部分完成后的继续运行（若同一文件两名称均存在须人工消歧）。TTS 私有配置不变。无需联网、编译或重输凭据。旧名称不作为默认路径，也不自动回退。
+
+离线验收：临时 Git 仓库和虚拟配置已验证成功及重复执行、错误端点、冲突、符号链接、缺失、TOML 格式错误、已跟踪文件七种场景；真实 owner-local 文件仍由操作者本机运行验证。

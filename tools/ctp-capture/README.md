@@ -60,7 +60,7 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 
 ## SimNow 6.7.13 探针
 
-在线运行前先读[环境命名与开放时段](../../docs/development/test-environments.md#simnow-environments)。`simnow-7x24.local.toml` 是7×24 测试环境 API 测试（非全天开放），`simnow-simulation.local.toml` 是仿真环境。下面的通用7×24 测试环境示例仅用于其服务窗口内的接口验证；真实收盘、日切、结算研究须选择仿真环境，不能用7×24 测试环境回放行情替代。
+本机旧 SimNow 私有配置先运行 `python3 -B config/test-environments/migrate-local-configs.py`，见[配置说明](../../config/test-environments/README.md)。在线运行前先读[环境命名与开放时段](../../docs/development/test-environments.md#simnow-environments)。`simnow-7x24.local.toml` 是7×24 测试环境 API 测试（非全天开放），`simnow-simulation.local.toml` 是仿真环境。下面的通用7×24 测试环境示例仅用于其服务窗口内的接口验证；真实收盘、日切、结算研究须选择仿真环境，不能用7×24 测试环境回放行情替代。
 
 SimNow 与 TTS 共用回报采集器，分别构建对应 SDK 的二进制文件。在仓库根目录执行。
 
