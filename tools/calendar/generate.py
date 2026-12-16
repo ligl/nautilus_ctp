@@ -145,11 +145,34 @@ def schedule_text(exchange, config, observed, year):
         if name in templates:
             raise ValueError(f"{exchange}.{name}: different sessions share a name")
         templates[name] = value, products
+    launches = config.get("day_session_launch", {})
+    if launches.keys() - approved:
+        raise ValueError(f"{exchange}: unknown launch product")
+
+    def assign(name, products, start, end):
+        if products and start < end:
+            assignments.extend(["[[assignments]]", f'schedule = "{name}"',
+                                f"products = {json.dumps(sorted(products))}",
+                                f"valid_from = {start}", f"valid_until = {end}", ""])
+
+    begin, end = date(year, 1, 1), date(year + 1, 1, 1)
     for name, (value, products) in sorted(templates.items()):
         lines.extend(render_template(name, value))
-        assignments += ["[[assignments]]", f'schedule = "{name}"',
-                        f"products = {json.dumps(sorted(products))}",
-                        f"valid_from = {year}-01-01", f"valid_until = {year+1}-01-01", ""]
+        assign(name, set(products) - launches.keys(), begin, end)
+        for product in sorted(set(products) & launches.keys()):
+            first = launches[product]
+            if not begin <= first < end or not name.startswith("NIGHT_"):
+                raise ValueError(f"{exchange}.{product}: invalid launch")
+            # A launch starts with the day session. Other products retain their night.
+            day = (value[0][1:], value[1][1:])
+            if "DAY_ONLY" in templates and templates["DAY_ONLY"][0] == day:
+                opening = "DAY_ONLY"
+            else:
+                opening = "LAUNCH_" + product
+                lines.extend(render_template(opening, day))
+            after = first + timedelta(days=1)
+            assign(opening, [product], first, after)
+            assign(name, [product], after, end)
     print(exchange, "GM", len(approved), "local", sorted(aliases),
           "unassigned", sorted(observed.keys() - approved))
     return "\n".join(lines + assignments)
@@ -173,6 +196,9 @@ def generate(source, rules, year, out, policy_path):
                 raise ValueError(f"{ex}: reference schedule differs")
             night = any(t.get("night") for t in schedule["schedules"].values())
             text = annual(ex, year, data[f"{ex}-{year}"], set(config["without_night"]), night)
+            for product, first in config.get("day_session_launch", {}).items():
+                if first not in {r["date"] for r in tomllib.loads(text)["days"]}:
+                    raise ValueError(f"{ex}.{product}: launch outside trading days")
             folder = root / ex
             folder.mkdir(parents=True)
             (folder / "schedule.toml").write_text(raw)

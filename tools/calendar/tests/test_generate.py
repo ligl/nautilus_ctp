@@ -67,3 +67,21 @@ class GeneratorTests(unittest.TestCase):
         observed["B"] = (hours[0] * 2, hours[1])
         with self.assertRaisesRegex(ValueError, "different sessions"):
             schedule_text("DCE", config, observed, 2026)
+
+    def test_launch_is_product_specific(self):
+        from generate import signature, schedule_text
+        hours = signature(dict(time_trading=[dict(start="21:00", end="23:00"),
+                                             dict(start="9:00", end="10:15")],
+                               time_auction=[dict(start="20:55", end="20:59"),
+                                             dict(start="8:55", end="8:59")]))
+        cfg = {"products": ["SO", "MA"], "day_session_launch": {"SO": date(2026, 11, 12)}}
+        data = tomllib.loads(schedule_text("CZCE", cfg, {"SO": hours, "MA": hours}, 2026))
+
+        def active(product, day):
+            return [data["schedules"][r["schedule"]] for r in data["assignments"]
+                    if product in r["products"] and r["valid_from"] <= day < r["valid_until"]]
+
+        self.assertEqual(active("SO", date(2026, 11, 11)), [])
+        self.assertNotIn("night", active("SO", date(2026, 11, 12))[0])
+        self.assertIn("night", active("MA", date(2026, 11, 12))[0])
+        self.assertIn("night", active("SO", date(2026, 11, 13))[0])

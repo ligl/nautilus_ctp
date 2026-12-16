@@ -1228,3 +1228,9 @@ qcore 在 dc40a38 省略 --rules 后通过 Rust check。按实际时段分组后
 ### Calendar 合约存续期与批量缺失诊断
 
 Owner qcore c6247f2 实测 GM 在线导出、六所生成、Rust check 通过。INE.ec2702 批量缺失，其他 EC 月份提供品种证据。新 fetch 过滤年度不相交合约并单查批量缺项。离线 12 项测试通过，旧包重建 12 文件字节一致。旧包无挂牌日期，真实筛选和单查仍待验证。
+
+### 2026 SO 上市边界
+
+Owner 在 6413f9d 在线生成并通过 Rust check。gm-calendar.tar.gz SHA256 24069b122de2082e5c9dd96ca732f211fad57eb190f57836010f09f2edb808fb。1553 个入选合约，1552 个时段，INE.ec2702 单查空。78 个直接品种中只有 SO 在年度前段没有存续且返回时段的合约，缺口为上市前 206 个交易日。此前配置可加载但把全年模板应用到了上市前。
+
+[郑商所公告转载](https://www.citicsf.com/e-futures/content/000204/826710?mobile=1)确认 SO 11 月 12 日日盘上市，当晚启动夜盘。day_session_launch 只用于已核实首日从日盘开始的夜盘品种，不自动从最早样本推断。11-12 仅日盘，11-13 交易日包含 11-12 夜盘。上市前无 assignment，按未知覆盖处理。旧包回归仅 CZCE/schedule.toml 的 SO 分配变化，13 项离线测试通过。新版候选仍须 Rust 验收，既有正式配置未改。
