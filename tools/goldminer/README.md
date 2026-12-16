@@ -330,3 +330,10 @@ python3 -B tools/goldminer/audit_candidate_times.py \
 模糊额外重数保持无行级归属。输出每合约 report.json、
 candidate-time-bounds.jsonl 及总 summary.json；不输出新行情。
 退出0仅表示诊断成功，2表示输入/校验失败；每合约独立报告。
+
+H3 时间审计同时报告 `conditional_minute_membership`：在同一单调
+原生标签序列假设下，候选的全部可能原生标签是否落入单个半开分钟，
+及采用精确 :59.500 特殊坐标例外时的条件结果。使用完整连续阶段
+结束，检查区间内部特殊坐标（例外可以非单调）；不是将最后
+500ms 全部平移。第二种仅对应当前原生 SHFE 特定品种研究规则，
+其他品种是诊断假设；全部结果均非生产 Bar 归属或 OHLCV 认证。

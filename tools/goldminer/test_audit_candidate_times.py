@@ -42,6 +42,22 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(candidate["native_time_qualification"], "UNKNOWN")
             self.assertNotIn("native_timestamp", candidate)
 
+    def test_minute_conditional_interior_exception_not_monotone(self):
+        self.assertEqual(audit.minute_membership(59_499_000, 59_501_000, 120_000_000),
+                         {"civil_half_open": 1, "exact_59_500_exception": 2})
+
+    def test_minute_exact_exception_and_phase_end(self):
+        self.assertEqual(audit.minute_membership(59_500_000, 59_500_000, 120_000_000),
+                         {"civil_half_open": 1, "exact_59_500_exception": 1})
+        self.assertEqual(audit.minute_membership(59_499_000, 59_501_000, 60_000_000),
+                         {"civil_half_open": 1, "exact_59_500_exception": 1})
+
+    def test_minute_closed_interval_crosses_boundary(self):
+        self.assertEqual(audit.minute_membership(59_900_000, 60_000_000, 120_000_000),
+                         {"civil_half_open": 2, "exact_59_500_exception": 2})
+        with self.assertRaises(ValueError):
+            audit.minute_membership(59_000_000, 60_000_000, 60_000_000)
+
     def test_shift_falsified_by_holdout(self):
         records, m = fixture([0, 0, 0, 100, 100, 100])
         report, _ = audit.inspect_decisions(records, m)
@@ -97,6 +113,8 @@ class TimingIntegrationTests(unittest.TestCase):
         out.mkdir()
         report = audit.audit_symbol(plan, summary, self.symbol, out)
         self.assertEqual(report["candidate_rows"], 1)
+        self.assertEqual(report["conditional_minute_membership"]["civil_half_open"], {"single": 1})
+        self.assertTrue(report["current_adapter_bar_product_supported"])
         self.assertEqual(report["native_time_qualified_rows"], 0)
         self.assertEqual(report["candidate_bounds_sha256"],
                          gm.sha(out / self.symbol / "candidate-time-bounds.jsonl"))

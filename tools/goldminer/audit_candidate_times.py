@@ -16,7 +16,32 @@ def micros(t):
     return gm.ns(gm.stamp(t)) // 1000
 
 
-def inspect_decisions(records, manifest):
+MINUTE_US = 60_000_000
+HALF_SECOND_US = 500_000
+
+
+def minute_membership(lo, hi, phase_end):
+    """Conservative closed-interval minute membership, not an assigned Bar.
+
+    Both policies are diagnostic. The exact :59.500 exception can be
+    nonmonotone, so checking only both endpoints is insufficient.
+    """
+    if not lo <= hi < phase_end:
+        raise ValueError("candidate interval outside continuous phase")
+    first, last = lo // MINUTE_US, hi // MINUTE_US
+    civil = set(range(first, last+1))
+    special = set(civil)
+    for minute in civil:
+        point = (minute+1)*MINUTE_US-HALF_SECOND_US
+        if lo <= point <= hi and phase_end-point > HALF_SECOND_US:
+            special.add(minute+1)
+            if lo == hi == point:
+                special.discard(minute)
+    return {"civil_half_open": len(civil),
+            "exact_59_500_exception": len(special)}
+
+
+def inspect_decisions(records, manifest, phase_end=None):
     """Validate row references and measure time relations without selecting an embedding."""
     index = {"native": {}, "gm": {}}
     counts = {s: Counter() for s in index}
@@ -80,6 +105,7 @@ def inspect_decisions(records, manifest):
     candidates = []
     compatibility = Counter()
     widths = []
+    minute_counts = {k: Counter() for k in ("civil_half_open", "exact_59_500_exception")}
     for ordinal, d in sorted(index["gm"].items()):
         if d["status"] != "extra_candidate":
             continue
@@ -106,10 +132,15 @@ def inspect_decisions(records, manifest):
                "none" if compatible == 0 else "one" if compatible == 1 else "multiple")
         compatibility[key] += 1
         widths.append(hi-lo)
+        membership = minute_membership(lo, hi, phase_end) if phase_end is not None else None
+        if membership is not None:
+            for policy, count in membership.items():
+                minute_counts[policy]["single" if count == 1 else "multiple"] += 1
         candidates.append({"gm_row": d["row"], "placement_status": d["placement_status"],
                            "conditional_native_label_bounds": [pred[0]["source_label"], succ[1]["source_label"]],
                            "conditional_bound_width_us": hi-lo,
                            "compatible_first_half_observed_offset_count": compatible,
+                           "conditional_minute_membership_counts": membership,
                            "native_time_qualification": "UNKNOWN", "repair_authorized": False})
     excess = manifest["bounded_excess"]
     if len(candidates) != excess["forced_extra_rows"]:
@@ -124,6 +155,7 @@ def inspect_decisions(records, manifest):
                                              "max": widths[-1], "zero_width_rows": widths.count(0)}
                                             if widths else None),
             "candidate_compatibility_with_first_half_offsets": dict(compatibility),
+            "conditional_minute_membership": {k: dict(v) for k, v in minute_counts.items()},
             "native_time_qualified_rows": 0, "repair_authorized": False}, candidates
 
 
@@ -139,7 +171,12 @@ def audit_symbol(plan, summary, symbol, out):
             or any(m[k] != v for k, v in entry.items())):
         raise ValueError("plan manifest differs from summary or is not eligible")
     start, end = map(gm.stamp, m["native_window"])
-    cs.scope(symbol, date.fromisoformat(m["trading_day"]), start, end, m["phase"])
+    day = date.fromisoformat(m["trading_day"])
+    exchange, product = cs.scope(symbol, day, start, end, m["phase"])
+    phase_ends = [gm.ns(b)//1000 for a, b, kind in gm.plans(symbol, day)[day]
+                  if a <= start < end <= b and kind == m["phase"]]
+    if len(phase_ends) != 1:
+        raise ValueError("continuous phase not unique")
     if m["sources"]["native"]["sha256"] != summary["native_sha256"]:
         raise ValueError("native hash differs from plan summary")
 
@@ -155,7 +192,7 @@ def audit_symbol(plan, summary, symbol, out):
     decision_path = path.parent / m["decision_file"]
     verify()
     with decision_path.open() as f:
-        report, candidates = inspect_decisions((json.loads(line) for line in f), m)
+        report, candidates = inspect_decisions((json.loads(line) for line in f), m, phase_ends[0])
     verify()
     target = out / symbol
     target.mkdir()
@@ -164,7 +201,8 @@ def audit_symbol(plan, summary, symbol, out):
         for row in candidates:
             f.write(json.dumps(row, sort_keys=True) + "\n")
     report.update(plan_manifest_sha256=manifest_sha, decision_sha256=m["decision_sha256"],
-                  candidate_bounds_sha256=gm.sha(candidate_path), status="DIAGNOSTIC_ONLY")
+                  candidate_bounds_sha256=gm.sha(candidate_path), status="DIAGNOSTIC_ONLY",
+                  current_adapter_bar_product_supported=(exchange == "SHFE" and product in {"RB", "HC", "BU"}))
     gm.write_json(target / "report.json", report)
     return report
 
@@ -190,7 +228,9 @@ def main():
               "limitations": ["matched states are not packet identity",
                               "candidate bounds conditional on a common monotone native-label sequence",
                               "observed offsets neither exhaustive nor a mapping",
-                              "no historical availability or receipt qualification"]}
+                              "no historical availability or receipt qualification",
+                              "minute membership conditional; exact :59.500 is a diagnostic hypothesis outside supported SHFE products",
+                              "single minute does not qualify prices, quantity allocation, OHLCV, finality or repair"]}
     for symbol in s["symbols"]:
         print("Auditing", symbol, flush=True)
         try:
