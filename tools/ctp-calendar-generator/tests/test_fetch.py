@@ -43,7 +43,7 @@ class FetchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             query_batch(api, ["INE.ec2702"])
 
-    def test_unlisted_in_policy_is_discovered(self):
+    def test_product_is_discovered(self):
         from generate import observations, schedule_text
         import tomllib
         rows = [dict(symbol="DCE.new2701", listed_date="2026-01-01", delisted_date="2027-01-01")]
@@ -54,5 +54,5 @@ class FetchTests(unittest.TestCase):
         data["DCE-sessions-0"].append(dict(symbol="DCE.new2701", exchange="DCE",
             time_trading=[dict(start="9:00", end="10:15")],
             time_auction=[dict(start="8:55", end="8:59")]))
-        result = schedule_text("DCE", {}, observations(data, "DCE"), 2026)
+        result = schedule_text("DCE", observations(data, "DCE"), 2026)
         self.assertEqual(tomllib.loads(result)["assignments"][0]["products"], ["NEW"])

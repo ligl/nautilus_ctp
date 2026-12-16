@@ -163,7 +163,8 @@ class EvidenceBoundaryTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "candidate"
             with patch.object(sys, "argv", ["main.py", "--year", "2026",
-                              "--output", str(output)]), patch("main.download") as download:
+                              "--output", str(output), "--config", str(Path(tmp) / "missing.toml")]), \
+                    patch("main.download") as download:
                 with self.assertRaises(SystemExit) as exc:
                     main()
             self.assertEqual(exc.exception.code, 2)
