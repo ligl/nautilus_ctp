@@ -116,3 +116,97 @@ class GeneratorTests(unittest.TestCase):
         for day in (date(2026, 12, 18), date(2027, 6, 1)):
             with self.assertRaisesRegex(ValueError, "missing sessions"):
                 observations(data, "SHFE", day, [])
+
+
+class EvidenceBoundaryTests(unittest.TestCase):
+    def test_collection_needs_no_policy(self):
+        import json
+        from goldminer import collect
+        from generate import EXCHANGES
+
+        rows = GeneratorTests()
+        rows.setUp()
+
+        class Frame:
+            def to_json(self, orient):
+                return json.dumps(rows.rows)
+
+        class Api:
+            def get_trading_dates_by_year(self, exchange, start, end):
+                assert start == end == 2026
+                return Frame()
+
+            def get_symbol_infos(self, **kwargs):
+                return []
+
+        data = collect(Api(), 2026)
+        self.assertEqual(data["metadata"]["session_scope"], "undated")
+        for exchange in EXCHANGES:
+            self.assertEqual(data[f"{exchange}-2026"], rows.rows)
+
+    def test_archive_only_without_policy(self):
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from main import main
+        from generate import evidence
+
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.touch()
+            archive = Path(tmp) / "annual.tar.gz"
+            data = {"metadata": {"as_of": "2026-12-16", "session_scope": "undated"}}
+            with patch.object(sys, "argv", ["main.py", "--year", "2020",
+                              "--config", str(config), "--save-archive", str(archive)]), \
+                    patch("main.download", return_value=data) as download:
+                main()
+            download.assert_called_once_with(config, 2020)
+            self.assertEqual(evidence(archive), data)
+
+    def test_output_requires_explicit_research_policy(self):
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from main import main
+
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "candidate"
+            with patch.object(sys, "argv", ["main.py", "--year", "2026",
+                              "--output", str(output)]), patch("main.download") as download:
+                with self.assertRaises(SystemExit) as exc:
+                    main()
+            self.assertEqual(exc.exception.code, 2)
+            download.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_research_candidate_is_not_complete_even_without_pending(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from generate import EXCHANGES, generate
+
+        rows = GeneratorTests()
+        rows.setUp()
+        data = {"metadata": {"as_of": "2026-12-16"}}
+        policy = {"year": 2026}
+        for exchange in EXCHANGES:
+            symbol = f"{exchange}.a2605"
+            data[f"{exchange}-2026"] = rows.rows
+            data[f"{exchange}-symbols"] = [
+                dict(symbol=symbol, listed_date="2025-01-01", delisted_date="2026-12-31")
+            ]
+            data[f"{exchange}-sessions-0"] = [
+                dict(symbol=symbol, exchange=exchange,
+                     time_trading=[dict(start="9:00", end="15:00")],
+                     time_auction=[dict(start="8:55", end="8:59")])
+            ]
+            policy[exchange] = {"without_night": []}
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "candidate"
+            self.assertFalse(generate(data, None, 2026, output, policy))
+            report = json.loads((output / "generation-report.json").read_text())
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["pending"], [])
+            self.assertIn("date_specific_sessions", report["unverified"])

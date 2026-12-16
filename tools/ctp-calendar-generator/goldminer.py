@@ -66,13 +66,13 @@ def query_batch(api, batch):
     return rows, diagnostics
 
 
-def collect(api, policy):
-    result = {"metadata": {"as_of": str(datetime.now(ZoneInfo("Asia/Shanghai")).date())}}
-    year = policy["year"]
+def collect(api, year):
+    """Collect GM facts without applying a calendar policy."""
+    result = {"metadata": {"as_of": str(datetime.now(ZoneInfo("Asia/Shanghai")).date()),
+                           "year": year, "session_scope": "undated"}}
     for ex in EXCHANGES:
-        config = policy[ex]
         days = json.loads(api.get_trading_dates_by_year(ex, year, year).to_json(orient="records"))
-        annual(ex, year, days, set(config["without_night"]), True)
+        annual(ex, year, days, set(), False)
         records = api.get_symbol_infos(sec_type1=1040, exchanges=ex, df=False)
         selected = select_contracts(records, ex, year)
         contracts = [r["symbol"] for r in selected]
@@ -86,7 +86,7 @@ def collect(api, policy):
     return result
 
 
-def download(config, policy):
+def download(config, year):
     with os.fdopen(os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -96,6 +96,8 @@ def download(config, policy):
     try:
         api.set_serv_addr(settings["serv_addr"])
         api.set_token(settings["token"])
-        return collect(api, policy)
+        return collect(api, year)
     except Exception as exc:
-        raise SystemExit(f"GM collection failed: {type(exc).__name__}") from None
+        status = getattr(exc, "status", None)
+        detail = f" (status={status})" if isinstance(status, int) else ""
+        raise SystemExit(f"GM collection failed: {type(exc).__name__}{detail}") from None
