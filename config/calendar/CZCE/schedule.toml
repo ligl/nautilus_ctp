@@ -34,6 +34,18 @@ valid_until = 2027-01-01
 
 [[assignments]]
 schedule = "NIGHT_2300"
-products = ["CF", "CY", "FG", "MA", "OI", "PF", "PL", "PR", "PX", "RM", "SA", "SH", "SO", "SR", "TA"]
+products = ["CF", "CY", "FG", "MA", "OI", "PF", "PL", "PR", "PX", "RM", "SA", "SH", "SR", "TA"]
 valid_from = 2026-01-01
+valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["SO"]
+valid_from = 2026-11-12
+valid_until = 2026-11-13
+
+[[assignments]]
+schedule = "NIGHT_2300"
+products = ["SO"]
+valid_from = 2026-11-13
 valid_until = 2027-01-01
