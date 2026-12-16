@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native CTP and raw GM RB snapshots; no merging or repair."""
+"""Compare native CTP and raw GM futures snapshots; no merging or repair."""
 import argparse
 import ast
 import json
@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from gm import (ROOT, TZ, dec, integer, instrument_facts, nonempty_path, plans, rb_symbol,
+from gm import (ROOT, TZ, dec, futures_identity, integer, instrument_facts, nonempty_path, plans,
                 resolve_instrument, sha, stamp, tick_rows, write_json)
 
 FIELDS = ("volume", "turnover", "last", "open", "high", "low", "open_interest",
@@ -32,11 +32,14 @@ class Snapshot:
                 "fields": dict(zip(FIELDS, self.values, strict=True))}
 
 
-def scope(symbol, day, start, end):
-    rb_symbol(symbol)
-    if start >= end or not any(a <= start < end <= b and phase == "continuous"
-                               for a, b, phase in plans().get(day, [])):
-        raise ValueError("request must be within one RB continuous phase of the selected trading day")
+def scope(symbol, day, start, end, phase="continuous"):
+    if phase not in ("continuous", "auction_ordering", "auction_matching"):
+        raise ValueError("unknown research phase")
+    exchange, _, product, _ = futures_identity(symbol)
+    if start >= end or not any(a <= start < end <= b and category == phase
+                               for a, b, category in plans(symbol, day).get(day, [])):
+        raise ValueError(f"request must be within one {product.upper()} {phase} phase of the selected trading day")
+    return exchange, product.upper()
 
 
 def native_time(raw):
@@ -81,7 +84,7 @@ def selected_quote(event, raw_symbol):
             and (event.get("data") or {}).get("InstrumentID") == raw_symbol)
 
 
-def load_native(path, raw_symbol, day, start, end, connection):
+def load_native(path, raw_symbol, day, start, end, connection, exchange="SHFE"):
     connections = {e.get("connection") for _, e in events(path) if selected_quote(e, raw_symbol)}
     if any(not isinstance(c, str) or not c for c in connections):
         raise ValueError("native snapshots require an identified MD connection")
@@ -102,10 +105,14 @@ def load_native(path, raw_symbol, day, start, end, connection):
         if not selected_quote(event, raw_symbol):
             continue
         raw = event["data"]
-        if raw.get("ExchangeID") not in ("", "SHFE"):
+        if raw.get("ExchangeID") not in ("", exchange):
             raise ValueError(f"unexpected native exchange at line {ordinal}")
         # Do not substitute receipt time, shift ActionDay, or infer an absent day.
         t = native_time(raw)
+        if raw.get("TradingDay") == day.strftime("%Y%m%d"):
+            metadata["target_day_action_date:" + t.date().isoformat()] += 1
+            if not start <= t < end:
+                metadata["target_day_outside_scope"] += 1
         if not start <= t < end:
             continue
         if raw["TradingDay"] != day.strftime("%Y%m%d"):
@@ -120,18 +127,17 @@ def load_native(path, raw_symbol, day, start, end, connection):
 
 
 def load_gm(path, symbol, start, end):
+    futures_identity(symbol)
     rows = []
     for ordinal, raw in enumerate(tick_rows(path), 1):
         if raw["symbol"] != symbol:
             raise ValueError(f"unexpected GM symbol at record {ordinal}")
         t = stamp(raw["created_at"])
-        # RB's observed historical grid; do not round or synthesize subsecond times.
+        # Observe the source label without imposing any market's timestamp grid.
         fraction = raw["created_at"].partition(".")[2]
         digits = fraction.split("+", 1)[0].split("-", 1)[0].rstrip("Z")
         if len(digits) > 6 and any(c != "0" for c in digits[6:]):
             raise ValueError(f"unsupported GM sub-microsecond time at record {ordinal}")
-        if t.microsecond not in (0, 500000):
-            raise ValueError(f"unexpected RB GM timestamp grid at record {ordinal}")
         if start <= t < end:
             rows.append(Snapshot(t, ordinal, gm_values(raw)))
     return rows
@@ -220,12 +226,12 @@ def verify_label_offset(native, gm, start, end, offset, out, context):
 
 
 def compare(native_path, gm_path, instrument, symbol, day, start, end, out, connection=None,
-            gm_label_offset_ms=None):
-    raw_symbol = rb_symbol(symbol)
+            gm_label_offset_ms=None, phase="continuous"):
+    exchange, raw_symbol, _, _ = futures_identity(symbol)
     if out.exists():
         raise ValueError("output directory already exists")
     paths = {"native": native_path, "gm": gm_path, "instrument": instrument}
-    calendar = ROOT / "config/calendar/SHFE"
+    calendar = ROOT / "config/calendar" / exchange
     for p in [calendar / "schedule.toml", *sorted(calendar.glob("[0-9][0-9][0-9][0-9].toml"))]:
         paths["calendar/" + p.name] = p
     for name in ("capture-request.json", "summary.json"):
@@ -233,11 +239,11 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
         if p.is_file():
             paths["native_sidecar/" + name] = p
     hashes = {name: sha(p) for name, p in paths.items()}
-    scope(symbol, day, start, end)
-    definition = instrument_facts(instrument, raw_symbol)
+    scope(symbol, day, start, end, phase)
+    definition = instrument_facts(instrument, raw_symbol, exchange)
     if not definition[4] <= day.strftime("%Y%m%d") <= definition[5]:
         raise ValueError("instrument lifetime does not cover selected trading day")
-    native, connection, lifecycle = load_native(native_path, raw_symbol, day, start, end, connection)
+    native, connection, lifecycle = load_native(native_path, raw_symbol, day, start, end, connection, exchange)
     gm = load_gm(gm_path, symbol, start, end)
     offset = timedelta(milliseconds=gm_label_offset_ms) if gm_label_offset_ms is not None else None
     aligned_gm = (load_gm(gm_path, symbol, start + offset, end + offset)
@@ -261,7 +267,7 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
     status = ("NO_OBSERVED_OVERLAP" if overlap is None else
               "OBSERVED_GROUPS_DIFFER" if set(times) - {"equal"} else "OBSERVED_GROUPS_EQUAL")
     result = {"symbol": symbol, "trading_day": day, "request": [start, end],
-              "observed_overlap": overlap, "status": status, "connection": connection,
+              "observed_overlap": overlap, "status": status, "connection": connection, "phase": phase,
               "input_sha256": hashes, "native": nstats, "gm": gstats,
               "native_outside_overlap": len(native) - len(ncommon),
               "gm_outside_overlap": len(gm) - len(gcommon),
@@ -269,7 +275,7 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
               "counter_groups": counters, "source_regression_observed": anomaly,
               "native_coverage": "NOT_ESTABLISHED",
               "repair_authorized": False,
-              "limitations": ["single RB continuous phase; raw source times, not receipt time",
+              "limitations": ["single explicitly selected calendar phase; raw source times, not receipt time",
                               "counter keys are diagnostic and only unique within observed overlap",
                               "no unit scaling, tolerance, timestamp shifting, deduplication or repair",
                               "one-sided observations do not establish packet loss or source authority"]}
@@ -278,7 +284,7 @@ def compare(native_path, gm_path, instrument, symbol, day, start, end, out, conn
     write_json(out / "report.json", result)
     if offset is not None:
         return verify_label_offset(native, aligned_gm, start, end, offset, out,
-                                   {"symbol": symbol, "trading_day": day, "connection": connection,
+                                   {"symbol": symbol, "trading_day": day, "connection": connection, "phase": phase,
                                     "input_sha256": hashes})
     return 2 if overlap is None else int(anomaly or status == "OBSERVED_GROUPS_DIFFER")
 
@@ -294,6 +300,8 @@ def main():
     parser.add_argument("--start", type=stamp, required=True)
     parser.add_argument("--end", type=stamp, required=True, help="exclusive source-time endpoint")
     parser.add_argument("--connection")
+    parser.add_argument("--phase", choices=("continuous", "auction_ordering", "auction_matching"),
+                        default="continuous", help="one explicitly selected research calendar phase")
     parser.add_argument("--out", type=nonempty_path, required=True)
     parser.add_argument("--gm-label-offset-ms", type=int,
                         help="explicit GM-minus-CTP label hypothesis; separate alignment report and exit status")
@@ -303,7 +311,7 @@ def main():
         instrument = resolve_instrument(args.symbol, args.instrument_capture)
         result = compare(args.native, args.gm, instrument, args.symbol,
                          args.trading_day, args.start, args.end, args.out, args.connection,
-                         args.gm_label_offset_ms)
+                         args.gm_label_offset_ms, args.phase)
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, ArithmeticError) as exc:
         print("Snapshot comparison failed:", exc, file=sys.stderr)
         return 2

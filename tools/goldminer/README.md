@@ -152,8 +152,15 @@ WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一�
 
 独立离线入口 `compare_snapshots.py`。先验证真实重叠样本的源时间、
 累计量额、OHLC/Last、OI 及 L1 价格/数量语义，避免用转换后同形的 CTP
-记录反证 GM 自身。当前限制为 SHFE RB 的一个已维护日历内连续阶段，
-请求区间为左闭右开，不包含竞价、阶段收盘端点或盘后统计。
+记录反证 GM 自身。研究入口接受 SHFE、INE、DCE、CZCE、CFFEX、GFEX
+实际期货合约，按其交易所、品种和业务日选择已维护的单一日历阶段。
+默认 continuous；可显式指定 --phase auction_ordering 或 auction_matching。
+区间左闭右开，不跨阶段、不含阶段结束端点或盘后统计。夜盘依据日历的
+night 锚点，跨午夜仍使用同一业务日；不重写 CTP ActionDay。
+郑商所三位合约的完整交割年依赖已完成的原生 Instrument 查询，不猜年代。
+所有市场（含 RB）都保留实际亚秒标签，不以半秒网格作为输入前提；
+非零亚微秒精度暂拒绝，不截断。竞价空观测、字段异常或日期冲突不算通过。
+六所研究入口不意味着六所已经实证通过，也不扩展 RB 专用生产回放转换。
 需要原生 MD events.jsonl、同一实际合约的原始 gm_ticks.csv（或含该文件的
 历史归档）、成功结束的 Trader Instrument 查询作为身份绑定（--instrument-capture auto 默认仅从本地证据发现，支持行情中
 空 ExchangeID，不把空标识直接猜作 SHFE）。选择一条原生 connection；
@@ -181,7 +188,7 @@ python3 tools/goldminer/compare_snapshots.py \
   状态的字段差、源时间差，以及多记录时的 ambiguous_counter_group。
   不宣称相同累计值必然是同一交易或同一网络帧；不自动选择多个候选。
 - `report.json`：输入及日历/所见 sidecar 的 SHA256、实际比较范围、
-  单侧观测、时间/量额/receipt 回退和连接事件计数。只比较双方观测源时刻
+  单侧观测、时间/量额/receipt 回退、连接事件及目标交易日 ActionDay 分布。只比较双方观测源时刻
   范围的交集，边缘未覆盖单列；即使两侧相等，完整性仍为 NOT_ESTABLISHED。
   sidecar 哈希不是其内容真实性或源端连续性的认证。输出目录必须不存在，
   不修改原数据。退出 0 表示观测时间组一致且未发现所检查的回退；

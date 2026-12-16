@@ -228,6 +228,69 @@ class SnapshotCompareTests(unittest.TestCase):
         self.assertEqual(self.run_compare([native(0, 1)], [], offset=500), 2)
         self.assertEqual(self.alignment()["status"], "NO_OBSERVATIONS")
 
+    def test_six_market_exact_research_with_non_grid_times(self):
+        for index, symbol in enumerate(("SHFE.rb2701", "INE.sc2701", "DCE.m2701",
+                                        "CZCE.MA701", "CFFEX.IF2701", "GFEX.ps2701")):
+            with self.subTest(symbol=symbol):
+                exchange, contract = symbol.split(".")
+                event = json.loads(self.i.read_text())
+                event["data"].update(ExchangeID=exchange, InstrumentID=contract,
+                                     ProductID=contract.rstrip("0123456789"))
+                self.i.write_text(json.dumps(event) + "\n")
+                n = native(0, 1, millis=125, InstrumentID=contract, ExchangeID=exchange,
+                           UpdateTime="13:30:00")
+                g = gm_row(0, 1, symbol=symbol, created_at="2026-12-14 13:30:00.125+08:00")
+                self.n.write_text(json.dumps(n) + "\n")
+                with self.g.open("w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=list(g))
+                    writer.writeheader()
+                    writer.writerow(g)
+                out = self.root / str(index)
+                self.assertEqual(compare(self.n, self.g, self.i, symbol, DAY,
+                                         stamp("2026-12-14 13:30"), stamp("2026-12-14 13:31"), out), 0)
+                report = json.loads((out / "report.json").read_text())
+                self.assertEqual(report["timestamp_groups"], {"equal": 1})
+                self.assertEqual(report["phase"], "continuous")
+                self.assertFalse(report["repair_authorized"])
+
+    def test_czce_delivery_identity(self):
+        from gm import instrument_facts
+        record = json.loads(self.i.read_text())
+        record["data"].update(ExchangeID="CZCE", InstrumentID="MA701", ProductID="MA")
+        self.i.write_text(json.dumps(record) + "\n")
+        instrument_facts(self.i, "MA701", "CZCE")
+        record["data"]["DeliveryYear"] = 2026
+        self.i.write_text(json.dumps(record) + "\n")
+        with self.assertRaisesRegex(ValueError, "invalid native instrument definition"):
+            instrument_facts(self.i, "MA701", "CZCE")
+        with self.assertRaisesRegex(ValueError, "wrong native instrument identity"):
+            instrument_facts(self.i, "MA701", "DCE")
+
+    def test_explicit_auction_phase(self):
+        start, end = stamp("2026-12-14 09:29"), stamp("2026-12-14 09:30")
+        self.assertEqual(scope("CFFEX.IF2701", DAY, start, end, "auction_matching"),
+                         ("CFFEX", "IF"))
+        with self.assertRaises(ValueError):
+            scope("CFFEX.IF2701", DAY, start, end)
+
+    def test_night_crosses_civil_midnight_with_one_business_day(self):
+        start, end = stamp("2026-12-11 23:59"), stamp("2026-12-12 00:01")
+        self.assertEqual(scope("INE.sc2701", DAY, start, end), ("INE", "SC"))
+        with self.assertRaises(ValueError):
+            scope("SHFE.rb2701", DAY, start, end)
+        from compare_snapshots import load_native
+        rows = [native(0, 1, InstrumentID="sc2701", ExchangeID="INE",
+                       ActionDay="20261211", UpdateTime="23:59:00"),
+                native(1, 2, InstrumentID="sc2701", ExchangeID="INE",
+                       ActionDay="20261212", UpdateTime="00:00:00"),
+                native(2, 3, InstrumentID="sc2701", ExchangeID="INE",
+                       ActionDay="20261214", UpdateTime="00:00:00")]
+        self.n.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        observed, _, meta = load_native(self.n, "sc2701", DAY, start, end, "md", "INE")
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(meta["target_day_action_date:2026-12-14"], 1)
+        self.assertEqual(meta["target_day_outside_scope"], 1)
+
     def test_empty_cli_path_rejected_before_discovery(self):
         import contextlib
         import io

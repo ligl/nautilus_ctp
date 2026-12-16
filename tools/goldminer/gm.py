@@ -93,10 +93,19 @@ def rb_symbol(symbol):
     return symbol.split(".")[1]
 
 
-def plans():
-    # Reuse the existing independent RB research calendar reader. The Rust
-    # calendar remains authoritative for production replay.
-    return runpy.run_path(str(ROOT / "tests/regression/compare-joinquant-wh6.py"))["calendar"]()
+def futures_identity(symbol):
+    """Actual ordinary futures code; delivery century/decade comes from native definition."""
+    match = re.fullmatch(r"(SHFE|INE|DCE|CZCE|CFFEX|GFEX)\.([A-Za-z-]+)([0-9]{3,4})", symbol)
+    if not match or not 1 <= int(match[3][-2:]) <= 12:
+        raise ValueError("expected an actual GM futures symbol")
+    return match[1], match[2] + match[3], match[2], match[3]
+
+
+def plans(symbol="SHFE.rb2701", requested_day=None):
+    # Independent research calendar reader; the Rust calendar remains authoritative.
+    exchange, _, product, _ = futures_identity(symbol)
+    calendar = runpy.run_path(str(ROOT / "tests/regression/compare-joinquant-wh6.py"))["calendar"]
+    return calendar(exchange=exchange, product=product.upper(), requested_day=requested_day)
 
 
 def recent_scope(calendar, today, days=3):
@@ -418,8 +427,9 @@ def convert(path, symbol, out):
     return out / "snapshots.jsonl"
 
 
-def instrument_facts(path, symbol):
-    """Match the recorded.rs admission contract before choosing a capture."""
+def instrument_facts(path, symbol, exchange="SHFE"):
+    """Require a successfully terminated native instrument query and real delivery identity."""
+    _, _, product, delivery = futures_identity(f"{exchange}.{symbol}")
     rows = []
     with path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -440,7 +450,7 @@ def instrument_facts(path, symbol):
             or any(r.get("error_id") not in (None, 0) for r in responses)):
         raise ValueError("instrument query not successfully completed")
     raw = event["data"]
-    if raw.get("ExchangeID") != "SHFE" or raw.get("ProductID", "").lower() != "rb":
+    if raw.get("ExchangeID") != exchange or raw.get("ProductID", "").upper() != product.upper():
         raise ValueError("wrong native instrument identity")
     strings = ("InstrumentID", "ExchangeID", "ProductID", "ProductClass",
                "OpenDate", "ExpireDate", "PriceTick")
@@ -449,23 +459,28 @@ def instrument_facts(path, symbol):
         raise ValueError("missing string instrument field")
     if any(type(raw.get(k)) is not int for k in integers):
         raise ValueError("missing integer instrument field")
-    if (raw["ProductClass"] != "1" or raw["DeliveryYear"] % 100 != int(symbol[2:4])
-            or raw["DeliveryMonth"] != int(symbol[4:6])
+    year_digits = len(delivery) - 2
+    if (raw["ProductClass"] != "1" or raw["DeliveryYear"] <= 0
+            or raw["DeliveryYear"] % (10 ** year_digits) != int(delivery[:-2])
+            or raw["DeliveryMonth"] != int(delivery[-2:])
             or raw["VolumeMultiple"] <= 0 or dec(raw["PriceTick"]) <= 0):
         raise ValueError("invalid native instrument definition")
-    datetime.strptime(raw["OpenDate"], "%Y%m%d")
-    datetime.strptime(raw["ExpireDate"], "%Y%m%d")
+    first = datetime.strptime(raw["OpenDate"], "%Y%m%d")
+    last = datetime.strptime(raw["ExpireDate"], "%Y%m%d")
+    if (first.strftime("%Y%m%d") != raw["OpenDate"] or last.strftime("%Y%m%d") != raw["ExpireDate"]
+            or first > last):
+        raise ValueError("invalid native instrument lifetime")
     return tuple(raw[k] for k in (*strings[:-1], *integers)) + (dec(raw["PriceTick"]),)
 
 
 def resolve_instrument(symbol, explicit=None, roots=None):
     """Search owner-local evidence only; never connect to a trading front."""
-    raw_symbol = rb_symbol(symbol)
+    exchange, raw_symbol, _, _ = futures_identity(symbol)
     if explicit and explicit != "auto":
         path = Path(explicit).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"instrument capture not found: {path}")
-        instrument_facts(path, raw_symbol)
+        instrument_facts(path, raw_symbol, exchange)
         print(f"Instrument capture: {path}", flush=True)
         return path
     roots = roots if roots is not None else (
@@ -476,7 +491,7 @@ def resolve_instrument(symbol, explicit=None, roots=None):
     valid = []
     for path in paths:
         try:
-            facts = instrument_facts(path, raw_symbol)
+            facts = instrument_facts(path, raw_symbol, exchange)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             continue
         valid.append((path, facts))
