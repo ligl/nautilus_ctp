@@ -394,3 +394,8 @@ source 填实际来源链接或证据标识，Volume 使用已确认的单边手
 receipt 而非交易所源时间，须人工核对业务日及最终交易阶段。即使候选匹配且
 后面未观测到变化，也不自动认证最终性；报告仍为 NOT_ESTABLISHED。
 不改变原始数据、不增加生产发布条件。
+
+
+### MD-only 证据元数据（B4/B6）
+
+每个新 MD-only run 在 native Create 前写 capture-request.json，记录实际配置的 MD 与 Trader 前置（后者未连接）、匹配端点组得到的环境名称、SDK pin/hash、请求合约、观察时长及启动时刻，不记录账户凭据。正常或可返回的失败结束写 summary.json：最后阶段、SDK 自报版本（若已取得）、实际订阅响应中见到的合约、观察开始/结束与完成时刻、全部订阅确认后的逐合约 Snapshot 计数。硬超时/崩溃可能仅有 request 或部分原始记录；缺 summary 不算通过。PASS 仅是采集程序在所请求窗口完成，允许零帧，既不证明行情完整也不证明日终最终性。截止后的 callback tail 未排空，明确保留限制。原有 events.jsonl 格式、订阅/观察时长及原生生命周期不变。原始 flow 不分享；只提供 request、summary、events（按隐私约束脱敏）供离线研究。真实收盘只能使用 simnow-simulation.local.toml；旧 capture 没有元数据仍可用于限定的原始观察，不得倒推环境或连续覆盖。

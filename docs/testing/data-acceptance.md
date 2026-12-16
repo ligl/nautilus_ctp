@@ -304,3 +304,8 @@ Bar P99残余退化8.14%，Raw吞吐残余退化3.48%；4组Soak总耗时配对�
 取得工程收敛证据，残余性能项及原生性能仍开放，非零回归或生产认证。
 B4日线最终性及B6原生覆盖仍待证据。详见
 [Bar聚合设计与验收](../design/ctp-bar-aggregation.md)。
+
+
+## 2026-12-16 B4/B6 证据采集补充
+
+原生日终采证尚未取得。MD-only 采集补充 capture-request.json / summary.json，记录实际配置端点归属及采集阶段、窗口与计数；不将程序 PASS 或订阅响应视为真实交易时段连续性。未修改生产，新增端点配对单元测试及 capture 构建待本机验证。见 [Bar 设计](../design/ctp-bar-aggregation.md) 与 [采集工具](../../tools/ctp-capture/README.md)。

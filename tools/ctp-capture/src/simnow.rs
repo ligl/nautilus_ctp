@@ -366,6 +366,16 @@ pub fn run(args: Vec<String>) -> Result<()> {
     run_collector(transport, login, instrument, quote_count, mode)
 }
 
+fn md_capture_environment(connection: &Connection) -> &'static str {
+    match (connection.trader_front.as_str(), connection.md_front.as_str()) {
+        ("tcp://182.254.243.31:30001", "tcp://182.254.243.31:30011")
+        | ("tcp://182.254.243.31:30002", "tcp://182.254.243.31:30012")
+        | ("tcp://182.254.243.31:30003", "tcp://182.254.243.31:30013") => "simnow-simulation",
+        ("tcp://182.254.243.31:40001", "tcp://182.254.243.31:40011") => "simnow-7x24",
+        _ => "UNVERIFIED",
+    }
+}
+
 fn capture_market_data(
     profile: TransportProfile,
     credentials: Login,
@@ -389,109 +399,194 @@ fn capture_market_data(
     );
     let dir = prepare_run(&profile)?;
     println!("Evidence directory: {}", dir.display());
-    let (tx, rx) = mpsc::sync_channel(4096);
-    let failed = Arc::new(AtomicBool::new(false));
-    let md = make_md(
-        &profile,
-        &dir.join("md-flow"),
-        Sink {
-            domain: "MD",
-            connection: "primary",
-            tx,
-            failed: failed.clone(),
-            execution_ingress: None,
-            expected_identity: Some(Arc::new((credentials.broker.clone(), credentials.user.clone()))),
-        },
-    )?;
-    let mut collector = Collector {
-        rx,
-        failed,
-        log: BufWriter::new(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.join("events.jsonl"))?,
-        ),
-        events: 0,
-        execution_ingress: Arc::new(AtomicU64::new(0)),
-        bridge: false,
-        observed_rejection: None,
-        read_only_restart: false,
-    };
-    md.api.register_front(&profile.connection.md_front);
-    md.init();
-    collector.wait("MD connect", |e| e["kind"] == "front_connected")?;
-    let mut login = CThostFtdcReqUserLoginField::default();
-    put(&mut login.BrokerID, &credentials.broker, "BrokerID")?;
-    put(&mut login.UserID, &credentials.user, "UserID")?;
-    put(&mut login.Password, &credentials.password, "Password")?;
-    let rc = md.api.req_user_login(&mut login, 2);
-    login.Password.fill(0);
-    ensure!(rc == 0, "MD login request failed ({rc})");
-    collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
-    ensure!(
-        md.api.subscribe_market_data(&instruments) == 0,
-        "MD subscribe request failed"
-    );
+    // Persist the actual configured environment before any native connection.
+    // This identifies the experiment, not the remote server's business state.
+    let request = json!({
+        "mode": "--market-data-only",
+        "environment": md_capture_environment(&profile.connection),
+        "md_front": profile.connection.md_front,
+        "configured_trader_front": profile.connection.trader_front,
+        "production_mode": profile.connection.production_mode,
+        "sdk_version": profile.sdk.version,
+        "binding_revision": REVISION,
+        "md_library_sha256": profile.sdk.md_sha256,
+        "requested_instruments": instruments,
+        "requested_observation_seconds": seconds,
+        "started_ns": now_ns().to_string(),
+        "credentials_recorded": false,
+        "trader_connected": false,
+        "orders_submitted": false
+    });
+    fs::write(dir.join("capture-request.json"), serde_json::to_vec_pretty(&request)?)?;
+    let mut phase = "create_md";
+    let mut md_api_version = None;
+    let mut observation_started_ns = None;
+    let mut observation_finished_ns = None;
     let mut confirmed = std::collections::BTreeSet::new();
-    let mut invalid_reply = false;
-    collector.wait("MD subscribe", |e| {
-        if e["kind"] != "subscribe" {
-            return false;
-        }
-        if let Some(symbol) = e["data"]["InstrumentID"].as_str() {
-            if !requested.contains(symbol) || !confirmed.insert(symbol.to_owned()) {
-                invalid_reply = true;
-            }
-        } else if !e["data"].is_null() || e["is_last"] != true {
-            invalid_reply = true;
-        }
-        e["is_last"] == true
-    })?;
-    ensure!(!invalid_reply && confirmed == requested, "MD subscription replies do not cover the requested instruments");
-    println!("MD subscriptions confirmed: {}", instruments.join(","));
-    let start = Instant::now();
-    let duration = Duration::from_secs(seconds);
     let mut quotes = 0;
     let mut counts: std::collections::BTreeMap<String, usize> =
-        instruments.into_iter().map(|symbol| (symbol, 0)).collect();
-    while let Some(remaining) = duration.checked_sub(start.elapsed()) {
+        instruments.iter().cloned().map(|symbol| (symbol, 0)).collect();
+    let result = (|| -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(4096);
+        let failed = Arc::new(AtomicBool::new(false));
+        let md = make_md(
+            &profile,
+            &dir.join("md-flow"),
+            Sink {
+                domain: "MD",
+                connection: "primary",
+                tx,
+                failed: failed.clone(),
+                execution_ingress: None,
+                expected_identity: Some(Arc::new((credentials.broker.clone(), credentials.user.clone()))),
+            },
+        )?;
+        phase = "open_event_log";
+        let mut collector = Collector {
+            rx,
+            failed,
+            log: BufWriter::new(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join("events.jsonl"))?,
+            ),
+            events: 0,
+            execution_ingress: Arc::new(AtomicU64::new(0)),
+            bridge: false,
+            observed_rejection: None,
+            read_only_restart: false,
+        };
+        md_api_version = Some(md.api.get_api_version());
+        phase = "connect";
+        md.api.register_front(&profile.connection.md_front);
+        md.init();
+        collector.wait("MD connect", |e| e["kind"] == "front_connected")?;
+        phase = "login";
+        let mut login = CThostFtdcReqUserLoginField::default();
+        put(&mut login.BrokerID, &credentials.broker, "BrokerID")?;
+        put(&mut login.UserID, &credentials.user, "UserID")?;
+        put(&mut login.Password, &credentials.password, "Password")?;
+        let rc = md.api.req_user_login(&mut login, 2);
+        login.Password.fill(0);
+        ensure!(rc == 0, "MD login request failed ({rc})");
+        collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
+        phase = "subscribe";
+        ensure!(
+            md.api.subscribe_market_data(&instruments) == 0,
+            "MD subscribe request failed"
+        );
+        let mut invalid_reply = false;
+        collector.wait("MD subscribe", |e| {
+            if e["kind"] != "subscribe" {
+                return false;
+            }
+            if let Some(symbol) = e["data"]["InstrumentID"].as_str() {
+                if !requested.contains(symbol) || !confirmed.insert(symbol.to_owned()) {
+                    invalid_reply = true;
+                }
+            } else if !e["data"].is_null() || e["is_last"] != true {
+                invalid_reply = true;
+            }
+            e["is_last"] == true
+        })?;
+        ensure!(!invalid_reply && confirmed == requested, "MD subscription replies do not cover the requested instruments");
+        println!("MD subscriptions confirmed: {}", instruments.join(","));
+        phase = "observe";
+        let start = Instant::now();
+        observation_started_ns = Some(now_ns().to_string());
+        let duration = Duration::from_secs(seconds);
+        while let Some(remaining) = duration.checked_sub(start.elapsed()) {
+            ensure!(
+                !collector.failed.load(Ordering::Acquire),
+                "MD callback queue failed"
+            );
+            match collector
+                .rx
+                .recv_timeout(remaining.min(Duration::from_millis(200)))
+            {
+                Ok(row) => {
+                    collector.record(&row)?;
+                    ensure!(
+                        row["kind"] != "front_disconnected",
+                        "MD disconnected after {quotes} snapshots"
+                    );
+                    ensure!(
+                        row["error_id"].as_i64().unwrap_or_default() == 0,
+                        "MD returned a capture error"
+                    );
+                    if row["kind"] == "quote_snapshot" {
+                        let symbol = row["data"]["InstrumentID"].as_str().context("Missing quote instrument")?;
+                        let count = counts.get_mut(symbol).context("Unexpected quote instrument")?;
+                        *count += 1;
+                        quotes += 1;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
         ensure!(
             !collector.failed.load(Ordering::Acquire),
             "MD callback queue failed"
         );
-        match collector
-            .rx
-            .recv_timeout(remaining.min(Duration::from_millis(200)))
-        {
-            Ok(row) => {
-                collector.record(&row)?;
-                ensure!(
-                    row["kind"] != "front_disconnected",
-                    "MD disconnected after {quotes} snapshots"
-                );
-                ensure!(
-                    row["error_id"].as_i64().unwrap_or_default() == 0,
-                    "MD returned a capture error"
-                );
-                if row["kind"] == "quote_snapshot" {
-                    let symbol = row["data"]["InstrumentID"].as_str().context("Missing quote instrument")?;
-                    let count = counts.get_mut(symbol).context("Unexpected quote instrument")?;
-                    *count += 1;
-                    quotes += 1;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(error) => return Err(error.into()),
+        observation_finished_ns = Some(now_ns().to_string());
+        phase = "release";
+        drop(md);
+        ensure!(
+            !collector.failed.load(Ordering::Acquire),
+            "MD callback queue failed during release"
+        );
+        phase = "completed";
+        println!("MD-only capture finished with {quotes} snapshots");
+        for (symbol, count) in &counts {
+            println!("  {symbol}: {count} snapshots after all subscriptions confirmed");
+        }
+        Ok(())
+    })();
+    // Missing summary after a crash or external timeout is not a PASS.
+    // No raw error text is copied into this metadata.
+    fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec_pretty(&json!({
+            "request": request,
+            "status": if result.is_ok() { "PASS" } else { "FAIL" },
+            "phase": phase,
+            "md_api_version": md_api_version,
+            "subscription_symbols_observed": confirmed,
+            "observation_started_ns": observation_started_ns,
+            "observation_finished_ns": observation_finished_ns,
+            "finished_ns": now_ns().to_string(),
+            "quote_snapshots_after_all_subscriptions": quotes,
+            "quote_counts_after_all_subscriptions": counts,
+            "callback_tail_after_deadline": "NOT_DRAINED",
+            "finality": "NOT_ESTABLISHED",
+            "native_stream_coverage": "NOT_ESTABLISHED"
+        }))?,
+    )?;
+    result
+}
+
+#[cfg(test)]
+mod md_capture_tests {
+    use super::*;
+
+    #[test]
+    fn environment_requires_a_matching_endpoint_pair() {
+        for (trader, md, expected) in [
+            (30001, 30011, "simnow-simulation"),
+            (30002, 30012, "simnow-simulation"),
+            (30003, 30013, "simnow-simulation"),
+            (40001, 40011, "simnow-7x24"),
+            (30001, 40011, "UNVERIFIED"),
+            (30001, 30012, "UNVERIFIED"),
+        ] {
+            let connection = Connection {
+                trader_front: format!("tcp://182.254.243.31:{trader}"),
+                md_front: format!("tcp://182.254.243.31:{md}"),
+                production_mode: true,
+            };
+            assert_eq!(md_capture_environment(&connection), expected);
         }
     }
-    ensure!(
-        !collector.failed.load(Ordering::Acquire),
-        "MD callback queue failed"
-    );
-    println!("MD-only capture finished with {quotes} snapshots");
-    for (symbol, count) in counts {
-        println!("  {symbol}: {count} snapshots after all subscriptions confirmed");
-    }
-    Ok(())
 }
