@@ -3,14 +3,15 @@ import argparse
 import io
 import json
 import os
+import sys
 import tarfile
 import tomllib
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .generate import evidence, generate
-from .goldminer import download
+from generate import evidence, generate
+from goldminer import download
 
 
 def save(data, path):
@@ -37,6 +38,8 @@ def main():
     if args.output.exists():
         parser.error("output directory already exists")
     policy_path = args.policy or Path(__file__).with_name("policies") / f"{args.year}.toml"
+    if args.policy is None and not policy_path.is_file():
+        policy_path = Path(sys.prefix) / "share/ctp-calendar-generator/policies" / f"{args.year}.toml"
     if not policy_path.is_file():
         parser.error(f"missing reviewed policy: {policy_path}")
     policy = tomllib.loads(policy_path.read_text())

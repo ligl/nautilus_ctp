@@ -11,7 +11,7 @@ from pathlib import Path
 from shfe import collect, coverage, publish
 
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 VALIDATOR = REPO / "target/debug/ctp-calendar"
 
 # Construct a page using the observed markup conventions and the independent

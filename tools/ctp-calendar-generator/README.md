@@ -1,9 +1,9 @@
-# CTP Calendar
+# CTP Calendar Generator
 
-在 Linux 上独立部署本目录，使用 uv sync --locked --python 3.13。也可 uv build 后安装 wheel，内含 SDK 接入模块和年度策略，安装时解析 gm、pandas、six。Python 入口 ctp-calendar-generate 与 Rust ctp-calendar 分开。
+在 Linux 上独立部署本目录，使用 uv sync --locked --python 3.13。也可 uv build 后安装 wheel，内含 SDK 接入模块和年度策略，安装时解析 gm、pandas、six。Python 入口 ctp-calendar-generator 与 Rust ctp-calendar 分开。
 
 ```sh
-uv run --locked ctp-calendar-generate --year 2026 --config /path/to/goldminer.local.toml --output /tmp/candidate
+uv run --locked ctp-calendar-generator --year 2026 --config /path/to/goldminer.local.toml --output /tmp/candidate
 ```
 
 默认读取 ~/.config/ctp-calendar/goldminer.toml（0600，serv_addr 和 token）。单进程调用 GM SDK，按挂牌至最后交易日与年度交集筛选六所月份代码，按返回时段归类。输出目录必须不存在。可选 --save-archive /tmp/gm.tar.gz 留存导出。--from-archive /tmp/gm.tar.gz 替代在线连接，旧包无法补出曾被过滤的合约。--policy 可指定年度策略文件。--rules 仅用于对照已有时段。

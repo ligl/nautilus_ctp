@@ -7,7 +7,7 @@ import tomllib
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from .generate import EXCHANGES, annual
+from generate import EXCHANGES, annual
 
 
 def market_date(value):

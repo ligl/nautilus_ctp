@@ -2,7 +2,7 @@ import unittest
 import tomllib
 from datetime import date, timedelta
 
-from ctp_calendar.generate import annual, observations
+from generate import annual, observations
 
 
 class GeneratorTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class GeneratorTests(unittest.TestCase):
             observations({"SHFE-symbols": rows, "SHFE-sessions-0": rows}, "SHFE")
 
     def test_night(self):
-        from ctp_calendar.generate import signature, schedule_text
+        from generate import signature, schedule_text
         row = dict(time_trading=[dict(start="21:00", end="2:30"),
                                  dict(start="9:00", end="10:15")],
                    time_auction=[dict(start="20:55", end="20:59"),
@@ -50,12 +50,12 @@ class GeneratorTests(unittest.TestCase):
             schedule_text("SHFE", config, {"AU": signature(row)}, 2026)
 
     def test_missing_product(self):
-        from ctp_calendar.generate import schedule_text
+        from generate import schedule_text
         with self.assertRaisesRegex(ValueError, "missing"):
             schedule_text("SHFE", {}, {}, 2026)
 
     def test_group_and_exception(self):
-        from ctp_calendar.generate import signature, schedule_text
+        from generate import signature, schedule_text
         hours = signature(dict(time_trading=[dict(start="9:00", end="10:15")],
                                time_auction=[dict(start="8:55", end="8:59")]))
         config = {"same_hours_as": {"A-F": "A"}}
@@ -69,7 +69,7 @@ class GeneratorTests(unittest.TestCase):
             schedule_text("DCE", config, observed, 2026)
 
     def test_launch_is_product_specific(self):
-        from ctp_calendar.generate import signature, schedule_text
+        from generate import signature, schedule_text
         hours = signature(dict(time_trading=[dict(start="21:00", end="23:00"),
                                              dict(start="9:00", end="10:15")],
                                time_auction=[dict(start="20:55", end="20:59"),

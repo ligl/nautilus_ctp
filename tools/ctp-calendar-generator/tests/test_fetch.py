@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from ctp_calendar.goldminer import select_contracts, query_batch
+from goldminer import select_contracts, query_batch
 
 
 class FetchTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class FetchTests(unittest.TestCase):
             query_batch(api, ["INE.ec2702"])
 
     def test_unlisted_in_policy_is_discovered(self):
-        from ctp_calendar.generate import observations, schedule_text
+        from generate import observations, schedule_text
         import tomllib
         rows = [dict(symbol="DCE.new2701", listed_date="2026-01-01", delisted_date="2027-01-01")]
         selected = select_contracts(rows, "DCE", 2026)
