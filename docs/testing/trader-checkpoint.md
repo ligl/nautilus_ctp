@@ -1208,3 +1208,8 @@ Owner 本机取消 CTP_API_INCLUDE_DIR 后，ctp/openctp + hotpath-alloc 各自 
 从仓库根目录运行 `uv run --script tools/goldminer/calendar_probe.py --years 2025 2026 2027 --extra SHFE.au2306`。沿用 GM 本地配置，按六所逐年检查自然日覆盖和年内相邻交易日期，抓取当前期货代码及按批请求的实际月份合约时段。extra 单独检查到期合约能否查询，不代表历史时段生效日。输出目录内 summary.json 记录各项结果，原始日历、时段及筛选前代码列表分别保存。任一查询或结构检查失败返回 1。失败时仅保存 SDK 异常类型，不能直接判定权限不足。零退出仅表示所测结构一致，不能证明品种完整、节前夜盘、竞价阶段或历史有效期。探测脚本仅用于研究，未生成或发布日历。
 
 正式 Python 生产端可独立部署，只交付候选 TOML 目录。消费端发布前必须对同一候选目录运行已有 Rust `ctp-calendar --root <目录> check`（TradingCalendar::load），缺少校验程序或校验失败不得发布。可追加 `check --coverage SHFE RB 2026-01-05 2026-12-30` 检查指定范围。加载成功不能证明外部事实完整。
+
+
+### Calendar 2026 候选生成
+
+见 tools/calendar/README.md。GM 样本六所 12 个 TOML 解析相等，独立 wheel 重现，4 项离线测试通过。消费端 Rust 检查未执行（缺程序），未发布。时段依赖已审定模板。
