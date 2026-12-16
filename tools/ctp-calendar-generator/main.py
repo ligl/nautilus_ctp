@@ -31,6 +31,8 @@ def main():
     source.add_argument("--config", type=Path)
     source.add_argument("--from-archive", type=Path)
     parser.add_argument("--save-archive", type=Path)
+    parser.add_argument("--archive-as-of", type=lambda s: datetime.strptime(s, "%Y-%m-%d").date(),
+                        help="explicit collection date for legacy archives only")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -46,15 +48,25 @@ def main():
         if args.save_archive:
             parser.error("use --save-archive only with online collection")
         data = evidence(args.from_archive)
+        if "metadata" not in data and args.archive_as_of:
+            data["metadata"] = {"as_of": str(args.archive_as_of)}
+        elif args.archive_as_of:
+            parser.error("archive already contains collection metadata")
+        elif "metadata" not in data:
+            parser.error("legacy archive requires --archive-as-of")
     else:
+        if args.archive_as_of:
+            parser.error("--archive-as-of requires --from-archive")
         config = args.config or Path("config/goldminer.local.toml")
         if not config.is_file():
             parser.error(f"provide --config or configure {config}")
         data = download(config, policy)
         if args.save_archive:
             save(data, args.save_archive)
-    generate(data, args.rules, args.year, args.output, policy)
+    complete = generate(data, args.rules, args.year, args.output, policy)
     print("Candidate only. Rust validation required before publication.")
+    if not complete:
+        print("INCOMPLETE: pending listings; do not publish as complete annual calendar.")
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ def query_batch(api, batch):
 
 
 def collect(api, policy):
-    result = {}
+    result = {"metadata": {"as_of": str(datetime.now(ZoneInfo("Asia/Shanghai")).date())}}
     year = policy["year"]
     for ex in EXCHANGES:
         config = policy[ex]

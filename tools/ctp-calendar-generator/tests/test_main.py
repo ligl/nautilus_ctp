@@ -26,7 +26,7 @@ class ConfigTests(unittest.TestCase):
                         main.main()
                         self.assertEqual(download.call_args.args[0], expected)
                 default.unlink()
-                with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate", "--from-archive", "saved.tar.gz"]), patch("main.evidence", return_value={}), patch("main.download") as download, patch("main.generate"), contextlib.redirect_stdout(io.StringIO()):
+                with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate", "--from-archive", "saved.tar.gz"]), patch("main.evidence", return_value={"metadata": {"as_of": "2026-12-16"}}), patch("main.download") as download, patch("main.generate"), contextlib.redirect_stdout(io.StringIO()):
                     main.main()
                     download.assert_not_called()
                 with patch("sys.argv", ["ctp-calendar-generator", "--year", "2026", "--output", "candidate"]), patch("main.download") as download, contextlib.redirect_stderr(io.StringIO()) as stderr:

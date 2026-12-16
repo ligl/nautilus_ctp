@@ -57,7 +57,7 @@ def signature(row):
                  for field in ("time_trading", "time_auction"))
 
 
-def observations(data, exchange, fallback=None):
+def observations(data, exchange, as_of=None, pending=None):
     observed = {}
     requested = {x["symbol"].upper() for x in data[exchange + "-symbols"]}
     seen = set()
@@ -76,14 +76,18 @@ def observations(data, exchange, fallback=None):
                 raise ValueError(f"missing or conflicting sessions: {sym}")
     required = {re.sub(r"[0-9]+$", "", symbol.split(".")[1]) for symbol in requested
                 if re.fullmatch(exchange + r"\.[A-Z-]+[0-9]{3,4}", symbol)}
-    for product, reference in (fallback or {}).items():
-        if product not in required or reference not in observed:
-            raise ValueError(f"{exchange}.{product}: invalid session fallback")
-        if product in observed and observed[product] != observed[reference]:
-            raise ValueError(f"{exchange}.{product}: session fallback conflicts with SDK")
-        observed[product] = observed[reference]
-    if required - observed.keys():
-        raise ValueError(f"{exchange}: missing sessions for {sorted(required - observed.keys())}")
+    missing = required - observed.keys()
+    for product in sorted(missing):
+        contracts = [r for r in data[exchange + "-symbols"]
+                     if re.fullmatch(exchange + r"\." + re.escape(product) + r"[0-9]{3,4}",
+                                     r["symbol"].upper())]
+        if as_of is not None and pending is not None and all(
+                date.fromisoformat(r["listed_date"]) > as_of for r in contracts):
+            pending.append(dict(exchange=exchange, product=product,
+                                listed_date=min(r["listed_date"] for r in contracts),
+                                reason="not_yet_listed"))
+        else:
+            raise ValueError(f"{exchange}: missing sessions for {product}")
     return observed
 
 
@@ -228,12 +232,14 @@ def generate(data, rules, year, out, policy):
         raise ValueError("policy year mismatch")
     if out.exists():
         raise FileExistsError(out)
+    as_of = date.fromisoformat(data["metadata"]["as_of"])
+    pending = []
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
             config = policy[ex]
-            raw = schedule_text(ex, config, observations(data, ex, config.get("session_fallback")), year,
+            raw = schedule_text(ex, config, observations(data, ex, as_of, pending), year,
                                 coverage(data[ex + "-symbols"], ex, year))
             schedule = tomllib.loads(raw)
             if rules and schedule != tomllib.loads((rules / ex / "schedule.toml").read_text()):
@@ -247,4 +253,10 @@ def generate(data, rules, year, out, policy):
             folder.mkdir(parents=True)
             (folder / "schedule.toml").write_text(raw)
             (folder / f"{year}.toml").write_text(text)
+        (root / "generation-report.json").write_text(json.dumps(
+            dict(as_of=str(as_of), year=year, complete=not pending, pending=pending),
+            indent=2, sort_keys=True) + "\n")
         root.rename(out)
+    for item in pending:
+        print("Pending listing:", item["exchange"], item["product"], item["listed_date"])
+    return not pending

@@ -15,4 +15,4 @@ uv run --locked python main.py --year 2026 --output /tmp/candidate
 
 消费端在 PATH 放入 Rust ctp-calendar 后执行 sh verify.sh /tmp/candidate 2026。只有验证通过且审核市场事实后才能合入，合并后再检查完整目录。无自动发布。测试命令 uv run --locked python -m unittest discover -s tests。
 
-`session_fallback` 仅用于已由基础码表发现、但全部月份缺少时段的品种，依据已审核公告指定同交易时段参考品种。保留自身存续区间；SDK 后续返回时段时必须一致，否则停止生成。不同于 `same_hours_as`，它不能引入码表中不存在的品种。
+归档 metadata 保存上海时区采集日期。旧归档必须显式指定 --archive-as-of YYYY-MM-DD。无时段且全部合约尚未挂牌的品种暂缓，generation-report.json 标记 complete=false 及待上市清单；不得作为完整年度日历发布。已挂牌或历史品种无时段仍失败。日期不推导具体交易时段。
