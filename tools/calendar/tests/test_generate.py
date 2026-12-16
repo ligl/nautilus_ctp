@@ -2,7 +2,7 @@ import unittest
 import tomllib
 from datetime import date, timedelta
 
-from generate import annual, check_sessions
+from generate import annual, observations
 
 
 class GeneratorTests(unittest.TestCase):
@@ -32,4 +32,24 @@ class GeneratorTests(unittest.TestCase):
         rows = [dict(exchange="SHFE", symbol=f"SHFE.rb270{i}", time_auction=[],
                      time_trading=[dict(start="9:00", end=f"10:1{i}")]) for i in (1, 2)]
         with self.assertRaisesRegex(ValueError, "conflicting"):
-            check_sessions({"SHFE-symbols": rows, "SHFE-sessions-0": rows}, "SHFE", {}, 2026, set())
+            observations({"SHFE-symbols": rows, "SHFE-sessions-0": rows}, "SHFE")
+
+    def test_night(self):
+        from generate import signature, schedule_text
+        row = dict(time_trading=[dict(start="21:00", end="2:30"),
+                                 dict(start="9:00", end="10:15")],
+                   time_auction=[dict(start="20:55", end="20:59"),
+                                 dict(start="8:55", end="8:59")])
+        config = {"groups": {"NIGHT_0230": ["AU"]}}
+        raw = schedule_text("SHFE", config, {"AU": signature(row)}, 2026)
+        template = tomllib.loads(raw)["schedules"]["NIGHT_0230"]
+        self.assertEqual(template["night"][-1]["end_day_offset"], 1)
+        self.assertEqual(template["day"][1]["phase"], "auction_matching")
+        row["time_auction"].pop()
+        with self.assertRaises(ValueError):
+            schedule_text("SHFE", config, {"AU": signature(row)}, 2026)
+
+    def test_missing_product(self):
+        from generate import schedule_text
+        with self.assertRaisesRegex(ValueError, "missing"):
+            schedule_text("SHFE", {"groups": {"DAY_ONLY": ["WR"]}}, {}, 2026)

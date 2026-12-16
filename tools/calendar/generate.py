@@ -58,7 +58,7 @@ def signature(row):
                  for field in ("time_trading", "time_auction"))
 
 
-def check_sessions(data, exchange, schedule, year, exceptions):
+def observations(data, exchange):
     observed = {}
     requested = {x["symbol"].upper() for x in data[exchange + "-symbols"]}
     seen = set()
@@ -75,24 +75,68 @@ def check_sessions(data, exchange, schedule, year, exceptions):
             value = signature(row)
             if not value[0] or observed.setdefault(product, value) != value:
                 raise ValueError(f"missing or conflicting sessions: {sym}")
-    approved = set()
-    for rule in schedule["assignments"]:
-        if rule["valid_from"] >= date(year+1, 1, 1) or rule["valid_until"] <= date(year, 1, 1):
+    return observed
+
+
+def render_template(name, value):
+    trading, auctions = value
+    has_night = name.startswith("NIGHT_")
+    if not trading or has_night != (trading[0][0].hour == 21):
+        raise ValueError(f"{name}: unexpected night session")
+    if has_night and trading[0][1].strftime("%H%M") != name[6:]:
+        raise ValueError(f"{name}: night close changed")
+    if len(auctions) != 1 + int(has_night):
+        raise ValueError(f"{name}: incomplete auctions")
+    lines = [f"[schedules.{name}]"]
+    for label, windows, auction in [
+        ("day", trading[int(has_night):], auctions[-1]),
+        ("night", trading[:int(has_night)], auctions[0]),
+    ]:
+        if label == "night" and not has_night:
             continue
-        template = schedule["schedules"][rule["schedule"]]
-        phases = template.get("night", []) + template["day"]
-        expected = tuple(tuple((p["start"], p["end"]) for p in phases if p["phase"] == phase)
-                         for phase in ("continuous", "auction_ordering"))
-        for product in rule["products"]:
-            approved.add(product)
-            if product not in observed and product in exceptions:
-                continue
-            if observed.get(product) != expected:
-                raise ValueError(f"{exchange}.{product}: absent or different GM sessions")
-    if not approved or exceptions - (approved - observed.keys()):
-        raise ValueError(f"{exchange}: no applicable assignments or stale exceptions")
-    print(exchange, "matched", len(approved & observed.keys()), "local only", sorted(exceptions),
-          "GM only", sorted(observed.keys() - approved))
+        start, end = auction
+        if not windows or start >= end or end.minute not in (29, 59):
+            raise ValueError(f"{name}: invalid auction")
+        opening = windows[0][0]
+        if (opening.hour * 60 + opening.minute) - (end.hour * 60 + end.minute) != 1:
+            raise ValueError(f"{name}: unverified matching interval")
+        lines += [f"{label} = [",
+                  f'    {{ start = {start}, end = {end}, phase = "auction_ordering" }},',
+                  f'    {{ start = {end}, end = {opening}, phase = "auction_matching" }},']
+        for left, right in windows:
+            offset = ", end_day_offset = 1" if right < left else ""
+            lines.append(f'    {{ start = {left}, end = {right}{offset}, phase = "continuous" }},')
+        lines.append("]")
+    return lines + [""]
+
+
+def schedule_text(exchange, config, observed, year):
+    lines = ["schema_version = 1", f'exchange = "{exchange}"', 'timezone = "Asia/Shanghai"', ""]
+    assignments = []
+    approved = set()
+    local = set(config.get("local_only", []))
+    groups = config["groups"]
+    if not groups or local & observed.keys():
+        raise ValueError(f"{exchange}: empty groups or stale local exception")
+    for name, products in sorted(groups.items()):
+        if len(set(products)) != len(products) or approved.intersection(products):
+            raise ValueError(f"{exchange}: duplicate product")
+        approved.update(products)
+        missing = set(products) - local - observed.keys()
+        if missing:
+            raise ValueError(f"{exchange}: missing {sorted(missing)}")
+        values = {observed[p] for p in products if p not in local}
+        if len(values) != 1:
+            raise ValueError(f"{exchange}.{name}: missing or inconsistent group")
+        lines.extend(render_template(name, values.pop()))
+        assignments += ["[[assignments]]", f'schedule = "{name}"',
+                        f"products = {json.dumps(sorted(products))}",
+                        f"valid_from = {year}-01-01", f"valid_until = {year+1}-01-01", ""]
+    if local - approved:
+        raise ValueError(f"{exchange}: unknown exception")
+    print(exchange, "GM", len(approved - local), "local", sorted(local),
+          "unassigned", sorted(observed.keys() - approved))
+    return "\n".join(lines + assignments)
 
 
 def generate(source, rules, year, out, policy_path):
@@ -107,16 +151,15 @@ def generate(source, rules, year, out, policy_path):
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
             config = policy[ex]
-            raw = (rules / ex / "schedule.toml").read_bytes()
-            schedule = tomllib.loads(raw.decode())
-            if schedule["exchange"] != ex or schedule["schema_version"] != 1:
-                raise ValueError(f"unexpected schedule for {ex}")
+            raw = schedule_text(ex, config, observations(data, ex), year)
+            schedule = tomllib.loads(raw)
+            if rules and schedule != tomllib.loads((rules / ex / "schedule.toml").read_text()):
+                raise ValueError(f"{ex}: reference schedule differs")
             night = any(t.get("night") for t in schedule["schedules"].values())
             text = annual(ex, year, data[f"{ex}-{year}"], set(config["without_night"]), night)
-            check_sessions(data, ex, schedule, year, set(config.get("local_only", [])))
             folder = root / ex
             folder.mkdir(parents=True)
-            (folder / "schedule.toml").write_bytes(raw)
+            (folder / "schedule.toml").write_text(raw)
             (folder / f"{year}.toml").write_text(text)
         root.rename(out)
 
@@ -124,7 +167,7 @@ def generate(source, rules, year, out, policy_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--rules", required=True, type=Path)
+    parser.add_argument("--rules", type=Path, help="optional reference schedule directory")
     parser.add_argument("--policy", required=True, type=Path)
     parser.add_argument("--year", required=True, type=int)
     parser.add_argument("--output", required=True, type=Path)

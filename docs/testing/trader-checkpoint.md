@@ -1213,3 +1213,8 @@ Owner 本机取消 CTP_API_INCLUDE_DIR 后，ctp/openctp + hotpath-alloc 各自 
 ### Calendar 2026 候选生成
 
 见 tools/calendar/README.md。GM 样本六所 12 个 TOML 解析相等，独立 wheel 重现，4 项离线测试通过。消费端 Rust 检查未执行（缺程序），未发布。时段依赖已审定模板。
+
+
+### Calendar GM 时段生成与消费验收
+
+Owner qcore 实测 c5ea7e7 离线无 SDK 构建 ctp-calendar 成功，六所候选 verify.sh 返回 calendar files are valid。新版改由 GM 时段生成模板，年度策略明确品种分组。6 项测试通过，隔离 wheel 无 --rules 生成 12 份 TOML 与旧候选解析相等。新版仍须单独进行 Rust 校验，未发布。

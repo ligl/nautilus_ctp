@@ -13,3 +13,29 @@ without_night = [2026-01-05, 2026-02-24, 2026-04-07, 2026-05-06, 2026-06-22, 202
 without_night = []
 [GFEX]
 without_night = []
+
+[SHFE.groups]
+NIGHT_0100 = ["AD", "AL", "AO", "CU", "NI", "PB", "SN", "SS", "ZN"]
+NIGHT_0230 = ["AG", "AU"]
+NIGHT_2300 = ["BR", "BU", "FU", "HC", "OP", "RB", "RU", "SP"]
+
+[INE.groups]
+DAY_ONLY = ["EC"]
+NIGHT_0100 = ["BC"]
+NIGHT_0230 = ["SC"]
+NIGHT_2300 = ["LU", "NR"]
+
+[DCE.groups]
+DAY_ONLY = ["JD", "LG", "LH"]
+NIGHT_2300 = ["A", "B", "BZ", "C", "CS", "EB", "EG", "I", "J", "JM", "L", "L-F", "M", "P", "PG", "PP", "PP-F", "V", "V-F", "Y"]
+
+[CZCE.groups]
+DAY_ONLY = ["AP", "CJ", "PK", "SF", "SM", "UR"]
+NIGHT_2300 = ["CF", "CY", "FG", "MA", "OI", "PF", "PL", "PR", "PX", "RM", "SA", "SH", "SO", "SR", "TA"]
+
+[CFFEX.groups]
+INDEX_1500 = ["IC", "IF", "IH", "IM"]
+TREASURY_1515 = ["T", "TF", "TL", "TS"]
+
+[GFEX.groups]
+DAY_ONLY = ["LC", "PD", "PS", "PT", "SI"]
