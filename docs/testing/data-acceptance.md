@@ -452,3 +452,14 @@ RB2709/SC/GFEX 为0。额外观测不证明网络丢包或真实市场覆盖。
 [CTP 历史行情补齐与消费设计](../design/ctp-historical-market-data.md)。
 候选清单、时间归属及真实 Nautilus 消费仍待实施和验收；所有自动修复、
 历史 Provider 和 B4/B6 门禁保持关闭/待验。
+
+### H2 候选记录生成实现（2026-12-16）
+
+独立 tools/goldminer/plan_completion.py 生成仅诊断的逐源决策清单及
+版本/哈希 manifest，强制配对、模糊配对、所有可行嵌入均不能配对的
+GM 额外候选、可能插入位置歧义、边界和冲突分别统计。源标签/receipt
+不被修改或伪造。H2 真实数据待 Owner 本机用现有历史下载批次执行
+（无新联网请求）。算法独立穷举小序列 3969 对；完整可行嵌入665对；
+全量 Python 离线 78/78 PASS（新增14项）。无 Rust/SDK 真实运行，
+无生产代码变更。候选清单绝不表示自动修复授权、B4/B6 或 Historical
+Provider 验收。设计见 [H2 实施记录](../design/ctp-historical-market-data.md#h2-实施记录2026-12-16)。

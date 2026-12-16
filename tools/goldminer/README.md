@@ -281,3 +281,33 @@ min(1e-12, PriceTick/1e6)；`--turnover-multiple SYMBOL=CAPTURE`
 检验原生成交额乘以该合约 VolumeMultiple 的假设。原始状态报告
 始终保留，变换仅用于比较键。精简结果写入 `audit-summary.json`，
 完整报告仍为 `study.json`，两者均不授权修复。
+
+### H2 离线历史行情候选清单
+
+`plan_completion.py --batch <existing-batch> --out <new-directory>` 只读
+已有完成的原生/GM 证据，必须为每个合约明确提供原批次 instrument capture：
+`--instrument SYMBOL=CAPTURE`（精确状态）、`--price-grid SYMBOL=CAPTURE`
+或 `--turnover-multiple SYMBOL=CAPTURE`（仅显式比较键假设）。
+可用 `--expected-batch-sha256` 固定已审查的批次 summary。仅接受连续阶段，
+验证原批次 scope、native/GM/合约/日历/sidecar SHA，以及 GM 下载 manifest
+和原页 SHA，拒绝时间/累计量额/receipt 回退、非法领域价格或缺少观察。
+
+对双方唯一且顺序一致的状态锚点之间的每个区间，求所有完整有序嵌入的
+最早/最晚可行位置；不枚举嵌入。每条原生或 GM 记录在
+`<symbol>/decisions.jsonl` 恰好有一个决定：
+
+- matched：唯一锚点或所有完整局部嵌入均强制的状态配对；不是网络包身份。
+- ambiguous：状态有可行对应位置但无法确定配对，给出带同值/顺序约束的范围。
+- extra_candidate：该 GM 行在局部所有完整嵌入中均不可能配对，
+  并另外判定它位于哪两个原生记录之间是否唯一；真实 native time 仍 UNKNOWN。
+- edge_unverified：首尾无双方锚点的边界记录。
+- unresolved：无足够锚点、锚点逆序或局部原生序列不是 GM 有序子序列。
+
+同状态重数更多但无法确定究竟哪条额外，不选择某次出现；summary 单列
+ambiguous_extra_multiplicity。每个候选夹在共同锚点中，记录锚点累计计数
+差（比较键单位）及原始行引用、原始标签、原生真实 receipt（GM 不填）。
+`<symbol>/manifest.json` 包含输入和工具文件哈希、策略、范围、输出 SHA
+与按来源的全记录统计；根 `summary.json` 为精简结果。输出是候选清单，
+不是可回放流或修复后的行情，不推导 native timestamp、receipt、逐笔或 Bar。
+退出 0=候选清单生成且无未解析区间（边界仍未确认），1=存在未解析状态，
+2=输入/校验错误；单个合约错误不阻止其余合约。任何状态都无修复授权。

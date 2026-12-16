@@ -177,3 +177,23 @@ DataEngine / DataActor、既有独立 market-replay oracle 作为消费验证路
 和独立 WH6/GM 参考在相同范围对账；不得把参考数据自身作为独立验证。
 在真实来源覆盖和时间策略均通过前，不开启 Historical Provider，不开放
 自动补齐、不写入生产数据或触发已发布 Live Bar 的修订。
+
+### H2 实施记录（2026-12-16）
+
+新增 `tools/goldminer/plan_completion.py`，在现有研究工具之外形成独立
+候选清单入口。明确绑定原批次 instrument SHA，重新验证 original report
+scope、native、GM/原页、calendar、sidecar 与 manifest，使用显式比较键规则。
+每条原始记录按源 ordinal 一次归类，确定配对为双向引用，模糊配对为可行范围；
+所有局部嵌入均不可能配对的 GM 记录另给出前驱/后继原生范围，若前驱范围
+为单点才称顺序插入位置唯一；但两种情况均未建立 native 事件时间。
+重复多出的状态重数无法确定所属 GM 行时，作为 ambiguous_extra_multiplicity
+保留，不分配虚假记录位置。受界候选重数 = forced_extra_rows +
+ambiguous_extra_multiplicity。所有候选无自动修复授权，保留未解析/边界；
+仅连续阶段可进入本阶段工具。输出从不生成合并行情。
+
+独立穷举校验长度 0–5 的二元序列共 3969 对（665 对有完整嵌入），
+逐行核对所有可行配对、强制匹配、必然额外及前驱位置上下界；
+大重复区间（5000 对 10000）不枚举嵌入；覆盖边缘、逆序、缺失/冲突、
+无锚点、回退、非法价格、合约/日历/原始文件及下载页篡改、产出
+确定性和原始 SHA 不变。Goldminer 全量离线 78/78 PASS。
+当前真实八合约 H2 候选产出待 Owner 本机执行，不宣称真实数据验收。
