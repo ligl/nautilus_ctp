@@ -146,3 +146,51 @@ WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一�
 从仓库根目录运行 `uv run --script tools/goldminer/calendar_probe.py --years 2025 2026 2027 --extra SHFE.au2306`。沿用 GM 本地配置，按六所逐年检查自然日覆盖和年内相邻交易日期，抓取当前期货代码及按批请求的实际月份合约时段。extra 单独检查到期合约能否查询，不代表历史时段生效日。输出目录内 summary.json 记录各项结果，原始日历、时段及筛选前代码列表分别保存。任一查询或结构检查失败返回 1。失败时仅保存 SDK 异常类型，不能直接判定权限不足。零退出仅表示所测结构一致，不能证明品种完整、节前夜盘、竞价阶段或历史有效期。探测脚本仅用于研究，未生成或发布日历。
 
 正式 Python 生产端可独立部署，只交付候选 TOML 目录。消费端发布前必须对同一候选目录运行已有 Rust `ctp-calendar --root <目录> check`（TradingCalendar::load），缺少校验程序或校验失败不得发布。可追加 `check --coverage SHFE RB 2026-01-05 2026-12-30` 检查指定范围。加载成功不能证明外部事实完整。
+
+## 原生 CTP 与 GM 原始 Snapshot 双源对账
+
+独立离线入口 `compare_snapshots.py`。先验证真实重叠样本的源时间、
+累计量额、OHLC/Last、OI 及 L1 价格/数量语义，避免用转换后同形的 CTP
+记录反证 GM 自身。当前限制为 SHFE RB 的一个已维护日历内连续阶段，
+请求区间为左闭右开，不包含竞价、阶段收盘端点或盘后统计。
+需要原生 MD events.jsonl、同一实际合约的原始 gm_ticks.csv（或含该文件的
+历史归档）、成功结束的 Trader Instrument 查询作为身份绑定（支持行情中
+空 ExchangeID，不把空标识直接猜作 SHFE）。选择一条原生 connection；
+不使用 GM convert 产生的 synthetic snapshot，不将不同仿真/真实行情源
+默认视为同一个市场。不联网、不读取 Token、不运行或修改 Adapter。
+
+示例（替换三份输入路径及实际重叠时间；例中业务日为 12-14）：
+
+```bash
+python3 tools/goldminer/compare_snapshots.py \
+    --native /path/to/native/events.jsonl \
+    --gm /path/to/gm_ticks.csv \
+    --instrument-capture /path/to/instrument/events.jsonl \
+    --symbol SHFE.rb2701 --trading-day 2026-12-14 \
+    --start '2026-12-14 09:01:00' --end '2026-12-14 09:10:00' \
+    --out test_data/local/evidence/validation/goldminer/native-compare-20261214
+```
+
+- `timestamp-groups.jsonl`：原生 ActionDay/UpdateTime/UpdateMillisec 与 GM
+  created_at 的精确源时间组，比较原始共同字段序列和重数；同时间戳不删除、
+  不补毫秒、不自动纠偏，不采用任意数值容差。Native ordinal 为 JSONL 行号，
+  GM ordinal 为 CSV 数据记录序号（不含表头）。原生 receipt 仅保留作证据，
+  不参与源时间对齐。
+- `counter-groups.jsonl`：以累计量/累计额为独立诊断坐标，报告双方唯一
+  状态的字段差、源时间差，以及多记录时的 ambiguous_counter_group。
+  不宣称相同累计值必然是同一交易或同一网络帧；不自动选择多个候选。
+- `report.json`：输入及日历/所见 sidecar 的 SHA256、实际比较范围、
+  单侧观测、时间/量额/receipt 回退和连接事件计数。只比较双方观测源时刻
+  范围的交集，边缘未覆盖单列；即使两侧相等，完整性仍为 NOT_ESTABLISHED。
+  sidecar 哈希不是其内容真实性或源端连续性的认证。输出目录必须不存在，
+  不修改原数据。退出 0 表示观测时间组一致且未发现所检查的回退；
+  1 表示差异或观察到回退；2 表示无观测交集或输入错误。
+
+原生记录为不可改写事实。单侧 Snapshot 只是差异，不能自动归因丢包或
+供应商损坏；历史 GM 记录不得伪造原生 receipt、SDK 字段、订阅或连接证据。
+后续若真实重叠样本证明可用，再设计带来源和证据的独立历史补齐副本，
+保持原始采集不可变；不得用 1m/1D Bar 反造不存在的原生快照。
+在此之前不提供自动 repair、不开放 Historical Provider，不改变 Live
+Bar/TradeTick 补发或重新打开已发布窗口的契约。
+
+离线回归：`python3 -B -m unittest discover -s tools/goldminer`。

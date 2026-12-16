@@ -63,3 +63,7 @@ bash test.sh --full --release
 [Goldminer 工具](../../tools/goldminer/README.md)：免费权限下的历史 Snapshot 采集、离线转换、现有 Rust 生产回放及 WH6 固定窗口对账。独立研究入口，不纳入默认联网测试；实际一致性和权限仍待验收。
 
 [Goldminer RB2701 2026-12-15 实证](goldminer-rb2701-20261215.md)：三日完整历史生产回放及独立成交量对账，复市证据链修正候选，WH6 尚未验收。
+
+原生 CTP / GM 原始双源 Snapshot 对账：见 [Goldminer 研究入口](../../tools/goldminer/README.md#原生-ctp-与-gm-原始-snapshot-双源对账)。
+比较同一 RB 连续阶段的实际重叠观测，不自动修复或认证原生流覆盖；
+实测状态见 [Data 验收记录](data-acceptance.md)。
