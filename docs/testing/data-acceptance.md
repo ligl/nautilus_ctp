@@ -398,3 +398,23 @@ cannot import name ROOT from gm (unknown location)。项目 Python 工具模块
 新增预加载模拟 SDK 命名空间的独立进程回归，覆盖五个 CLI help 入口，
 不清除或替换 SDK 模块。离线 Goldminer 55/55 PASS；Owner 真实 SDK
 批次尚待复跑，本次未验证 RPC 或行情结果。
+
+Owner batch native-batch-20261216-201823 completed all eight downloads and comparisons,
+exit 1 (differences, not errors). RB2709 4257/4257 rows match at +500ms, all
+11 fields exact; with prior RB2701 7899/7899 this is 12156 observed aligned rows.
+SC2701 5813/5813 labels align at +500ms, 2748 equal and 3065 different,
+only bid_price (1206), ask_price (1259), last (1180) differ.
+Raw [13:30,15:00) counts CTP/GM: DCE.m2701 7145/8081,
+jd2709 503/510, y2709 6784/6872, CZCE.MA701 9782/9947,
+CFFEX.IF2701 8137/8515, GFEX.ps2701 6294/6295. Neither 0 nor +500ms
+proves equality. CFFEX unique equal counter states 1622, with GM minus CTP
+900ms (1496) or 400ms (126); DCE and GFEX have variable offsets.
+CZCE no shared volume+turnover group in observed overlap. Do not interpret
+ordinal differences after insertions as payload corruption, or count differences
+as native loss. SC price representation/precision and CZCE turnover semantics
+remain hypotheses. Source labels must not be corrected automatically.
+New offline study_batch.py verifies original input SHA and diagnoses exact
+state multiplicity, unique state offset, ordered subsequence existence and
+explicit field-exclusion projections; separate fixed-time unique-pair numeric
+deltas. These are diagnostics, not repair authority. 59/59 offline tests pass;
+the real batch study is pending Owner execution; no repeat downloads required.
