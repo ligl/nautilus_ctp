@@ -72,6 +72,7 @@ mod native {
         trade_received: Rc<RefCell<bool>>,
         raw_route: Option<(InstrumentId, Option<ClientId>)>,
         raw_received: Rc<RefCell<bool>>,
+        raw_callback_witness: bool,
         book_route: Option<(InstrumentId, Option<ClientId>, NonZeroUsize)>,
         book_received: Rc<RefCell<bool>>,
         delta_route: Option<(InstrumentId, Option<ClientId>, NonZeroUsize)>,
@@ -86,6 +87,10 @@ mod native {
         if env::var("CTP_TEST_DELIVERY_LATENCY").as_deref() != Ok("1") {
             return None;
         }
+        wall_time_ns()
+    }
+
+    fn wall_time_ns() -> Option<u128> {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .ok().map(|duration| duration.as_nanos())
     }
@@ -327,6 +332,10 @@ mod native {
                     .is_some_and(|(id, _)| id == raw.instrument_id),
                 "Unexpected CTP raw instrument"
             );
+            if self.raw_callback_witness {
+                let actor_ns = delivered.or_else(wall_time_ns).context("Clock before Unix epoch")?;
+                println!("CTP probe raw callback actor_ns={actor_ns} {}", serde_json::to_string(raw)?);
+            }
             print_delivery("raw", raw.exchange_timestamp.unwrap_or(raw.ts_init).as_u64(),
                 raw.ts_init.as_u64(), delivered);
             println!(
@@ -751,6 +760,7 @@ mod native {
             trade_received: Rc::clone(&trade_received),
             raw_route,
             raw_received: Rc::clone(&raw_received),
+            raw_callback_witness: env::var("CTP_TEST_RAW_CALLBACK_WITNESS").as_deref() == Ok("1"),
             book_route,
             book_received: Rc::clone(&book_received),
             delta_route,

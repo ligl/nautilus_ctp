@@ -4,14 +4,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <mutex>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -36,6 +41,70 @@ constexpr OpeningTrade multiple_trades[] = {
     {"hc2701", "42", "73", THOST_FTDC_D_Sell, 3177, 3179},
     {"bu2701", "43", "74", THOST_FTDC_D_Buy, 4400, 4399},
 };
+
+// Record the SDK struct directly before handing it to the adapter.
+void md_callback_witness(const CThostFtdcDepthMarketDataField& q, int generation, int sequence) {
+    std::ostringstream row;
+    row.imbue(std::locale::classic());
+    row << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "Fixture MD callback {\"generation\":" << generation << ",\"sequence\":" << sequence
+        << ",\"wire\":{\"sdk_instrument_id\":" << std::quoted(q.InstrumentID)
+        << ",\"exchange_id\":" << std::quoted(q.ExchangeID)
+        << ",\"exchange_instrument_id\":" << std::quoted(q.ExchangeInstID)
+        << ",\"trading_day\":" << std::quoted(q.TradingDay)
+        << ",\"action_day\":" << std::quoted(q.ActionDay)
+        << ",\"update_time\":" << std::quoted(q.UpdateTime)
+        << ",\"update_millis\":" << q.UpdateMillisec
+        << ",\"volume\":" << q.Volume;
+    const auto number = [&](double value) {
+        if (std::isfinite(value)) {
+            row << value;
+        } else {
+            row << std::quoted(std::isnan(value) ? "NaN" : value < 0 ? "-Infinity" : "Infinity");
+        }
+    };
+    const auto field = [&](const char* name, double value) {
+        row << ',' << std::quoted(name) << ':';
+        number(value);
+    };
+    field("last_price", q.LastPrice);
+    field("prev_settlement_price", q.PreSettlementPrice);
+    field("prev_close_price", q.PreClosePrice);
+    field("prev_open_interest", q.PreOpenInterest);
+    field("open_price", q.OpenPrice);
+    field("highest_price", q.HighestPrice);
+    field("lowest_price", q.LowestPrice);
+    field("turnover", q.Turnover);
+    field("open_interest", q.OpenInterest);
+    field("close_price", q.ClosePrice);
+    field("settlement_price", q.SettlementPrice);
+    field("upper_limit_price", q.UpperLimitPrice);
+    field("lower_limit_price", q.LowerLimitPrice);
+    field("prev_delta", q.PreDelta);
+    field("curr_delta", q.CurrDelta);
+    field("average_price", q.AveragePrice);
+    field("banding_upper_price", q.BandingUpperPrice);
+    field("banding_lower_price", q.BandingLowerPrice);
+    const auto side = [&](const char* name, const double (&prices)[5], const int (&sizes)[5]) {
+        row << ',' << std::quoted(name) << ":[";
+        for (int level = 0; level < 5; ++level) {
+            if (level != 0) row << ',';
+            row << "{\"price\":";
+            number(prices[level]);
+            row << ",\"volume\":" << sizes[level] << '}';
+        }
+        row << ']';
+    };
+    side("bids", {q.BidPrice1, q.BidPrice2, q.BidPrice3, q.BidPrice4, q.BidPrice5},
+         {q.BidVolume1, q.BidVolume2, q.BidVolume3, q.BidVolume4, q.BidVolume5});
+    side("asks", {q.AskPrice1, q.AskPrice2, q.AskPrice3, q.AskPrice4, q.AskPrice5},
+         {q.AskVolume1, q.AskVolume2, q.AskVolume3, q.AskVolume4, q.AskVolume5});
+    const auto before = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    row << "},\"before_callback_ns\":" << before << '}';
+    std::puts(row.str().c_str());
+    std::fflush(stdout);
+}
 
 class FixtureMd final : public CThostFtdcMdApi {
 public:
@@ -124,6 +193,37 @@ public:
                         quote.AskPrice1 = 3101;
                         quote.BidVolume1 = live_base_ != 0 ? quote.Volume + 1 : recovery_file_.empty() ? 2 : quote.Volume;
                         quote.AskVolume1 = 3;
+                        if (!recovery_file_.empty()) {
+                            const int generation = live_base_ != 0 ? recovery_stage_ : recovery_primary_ ? 0 : 1;
+                            if (generation == 1) quote.ExchangeID[0] = '\0';
+                            if (quote.Volume == 108) quote.UpdateMillisec = 125;
+                            std::strcpy(quote.ExchangeInstID, "rb2701 ");
+                            quote.PreSettlementPrice = 3080;
+                            quote.PreClosePrice = 3081;
+                            quote.PreOpenInterest = 2082;
+                            quote.OpenPrice = 3083;
+                            quote.HighestPrice = 3114;
+                            quote.LowestPrice = 3075;
+                            quote.OpenInterest = quote.Volume + 2086;
+                            quote.ClosePrice = std::numeric_limits<double>::max();
+                            quote.SettlementPrice = std::numeric_limits<double>::quiet_NaN();
+                            quote.UpperLimitPrice = 3307;
+                            quote.LowerLimitPrice = 2908;
+                            quote.PreDelta = std::numeric_limits<double>::infinity();
+                            quote.CurrDelta = -std::numeric_limits<double>::infinity();
+                            quote.AveragePrice = 3091.125;
+                            quote.BandingUpperPrice = 3152;
+                            quote.BandingLowerPrice = 3053;
+                            quote.BidPrice2 = 3099; quote.BidVolume2 = 12;
+                            quote.BidPrice3 = 3098; quote.BidVolume3 = 13;
+                            quote.BidPrice4 = 3097; quote.BidVolume4 = 14;
+                            quote.BidPrice5 = 3096; quote.BidVolume5 = 15;
+                            quote.AskPrice2 = 3102; quote.AskVolume2 = 22;
+                            quote.AskPrice3 = 3103; quote.AskVolume3 = 23;
+                            quote.AskPrice4 = 3104; quote.AskVolume4 = 24;
+                            quote.AskPrice5 = 3105; quote.AskVolume5 = 25;
+                            md_callback_witness(quote, generation, step);
+                        }
                         spi_->OnRtnDepthMarketData(&quote);
                     }
                 }

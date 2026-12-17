@@ -1,5 +1,6 @@
 """Offline acceptance-verifier tests; no CTP SDK or accounts."""
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -84,7 +85,8 @@ class TestFailoverEvidence(unittest.TestCase):
         lines += ["CTP MD native shutdown confirmed for CTP", "Event loop stopped",
                   "PROBE fixture_primary_cut", f"CTP delta cache matched {SYMBOL}"]
         for offset, volume in zip([0,1,2,1,3,4,5,5], [100,105,110,108,130,133,138,138]):
-            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({base+offset*10**9})")
+            at = base + offset * 10**9 + (125_000_000 if volume == 108 else 0)
+            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({at})")
         for offset, volume in enumerate([100, 105, 110, 130, 133, 138]):
             at = base + offset * 10**9
             lines += [f"{SYMBOL} bid=3100 ask=3101 event_ns={at}",
@@ -102,6 +104,32 @@ class TestFailoverEvidence(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 probe.verify_md_projection_fixture(bad, SYMBOL)
 
+    def test_raw_callback_witness_requires_one_ordered_actor_tick_per_input(self):
+        source_ns = int(probe.datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
+        native = {"sdk_instrument_id": "rb2701", "exchange_instrument_id": "rb2701 ",
+                  "exchange_id": "", "trading_day": "20261201", "action_day": "20261130",
+                  "update_time": "21:01:00", "update_millis": 125, "volume": 100,
+                  "close_price": 1.7976931348623157e308, "settlement_price": "NaN",
+                  "asks": [{"price": 3101, "volume": 3}]}
+        actor = dict(native, instrument_id=SYMBOL, exchange_instrument_id="rb2701",
+                     settlement_price=None, exchange_timestamp=source_ns + 125_000_000)
+        callbacks, ticks = [], []
+        for generation, sequence, volume in ((0, 1, 100), (0, 2, 100), (1, 1, 125)):
+            before = source_ns + generation * 10 + sequence
+            callbacks.append("Fixture MD callback " + json.dumps({
+                "generation": generation, "sequence": sequence, "before_callback_ns": before,
+                "wire": dict(native, volume=volume)}))
+            ticks.append(f"CTP probe raw callback actor_ns={before + 2} " +
+                         json.dumps(dict(actor, volume=volume, ts_init=before + 1)))
+        self.assertEqual(probe.verify_md_raw_callbacks(callbacks + ticks, SYMBOL, (2, 1)),
+                         {"callback_rows": 3, "actor_raw_rows": 3, "raw_rows_by_generation": [2, 1]})
+        for bad in (ticks[1:], ticks + ticks[-1:], ticks[::-1],
+                    [ticks[0].replace('"settlement_price": null', '"settlement_price": 0'), *ticks[1:]],
+                    [ticks[0].replace('"ts_init": ' + str(source_ns + 2),
+                                      '"ts_init": ' + str(source_ns)), *ticks[1:]]):
+            with self.assertRaises(AssertionError):
+                probe.verify_md_raw_callbacks(callbacks + bad, SYMBOL, (2, 1))
+
     def test_live_fixture_requires_wall_clock_bar_and_reset(self):
         base = 1800000000000000000
         lines = [
@@ -116,7 +144,8 @@ class TestFailoverEvidence(unittest.TestCase):
             "PROBE fixture_primary_cut", "PROBE fixture_backup_cut", f"CTP delta cache matched {SYMBOL}",
         ]
         for offset, volume in zip([-1,0,1,2,1,3,4,5,5,63,125], [0,100,105,110,108,130,133,138,138,140,150]):
-            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({base+offset*10**9})")
+            at = base + offset * 10**9 + (125_000_000 if volume == 108 else 0)
+            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({at})")
         for index, (offset, volume) in enumerate(zip([-1,0,1,2,3,4,5,63,125], [0,100,105,110,130,133,138,140,150])):
             at = base + offset * 10**9
             lines += [f"{SYMBOL} bid=3100 ask=3101 event_ns={at}",

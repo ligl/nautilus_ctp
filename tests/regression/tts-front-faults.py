@@ -964,6 +964,48 @@ def summarize_delivery(lines, expected_counts):
             for kind, values in samples.items()}
 
 
+def verify_md_raw_callbacks(lines, symbol, generation_counts):
+    def normalize(value):
+        if isinstance(value, dict):
+            return {key: normalize(field) for key, field in value.items()}
+        if isinstance(value, list):
+            return [normalize(level) for level in value]
+        if isinstance(value, str):
+            return None if value in ("NaN", "Infinity", "-Infinity") else value.rstrip()
+        return value
+
+    callback_prefix = "Fixture MD callback "
+    actor_prefix = "CTP probe raw callback actor_ns="
+    callbacks, delivered = [], []
+    for line in lines:
+        if line.startswith(callback_prefix):
+            callbacks.append(json.loads(line.removeprefix(callback_prefix)))
+        elif line.startswith(actor_prefix):
+            actor_ns, tick = line.removeprefix(actor_prefix).split(" ", 1)
+            delivered.append((int(actor_ns), json.loads(tick)))
+    expected = [(generation, sequence) for generation, count in enumerate(generation_counts)
+                for sequence in range(1, count + 1)]
+    assert [(row["generation"], row["sequence"]) for row in callbacks] == expected, callbacks
+    assert len(delivered) == len(callbacks), (len(delivered), len(callbacks))
+    shanghai = timezone(timedelta(hours=8))
+    previous_init_ns = 0
+    for row, (actor_ns, tick) in zip(callbacks, delivered, strict=True):
+        scope = row["generation"], row["sequence"]
+        wire = normalize(row["wire"])
+        source = datetime.strptime(wire["action_day"] + " " + wire["update_time"], "%Y%m%d %H:%M:%S")
+        expected_event_ns = int(source.replace(tzinfo=shanghai).timestamp()) * 10**9 + wire["update_millis"] * 10**6
+        init_ns = int(tick.pop("ts_init"))
+        assert previous_init_ns <= init_ns and row["before_callback_ns"] <= init_ns <= actor_ns, (
+            scope, previous_init_ns, row["before_callback_ns"], init_ns, actor_ns)
+        previous_init_ns = init_ns
+        assert int(tick.pop("exchange_timestamp")) == expected_event_ns, scope
+        assert tick.pop("instrument_id") == symbol, scope
+        assert tick == wire, (scope, {key: (wire.get(key), tick.get(key)) for key in wire.keys() | tick.keys()
+                                       if key not in wire or key not in tick or wire[key] != tick[key]})
+    return {"callback_rows": len(callbacks), "actor_raw_rows": len(delivered),
+            "raw_rows_by_generation": list(generation_counts)}
+
+
 def verify_md_projection_fixture(lines, symbol, live_base=None):
     lines = [ANSI_CSI.sub("", line) for line in lines]
     unreleased = [line for line in lines if "Unsubscribe CTP unreleased" in line]
@@ -1003,7 +1045,10 @@ def verify_md_projection_fixture(lines, symbol, live_base=None):
     if live:
         expected_raw = [0] + expected_raw + [140, 150]
         raw_offsets = [-1] + raw_offsets + [63, 125]
-    assert raw_rows == list(zip(expected_raw, (base + second * 10**9 for second in raw_offsets))), raw_rows
+    assert raw_rows == [
+        (volume, base + second * 10**9 + (125_000_000 if volume == 108 else 0))
+        for volume, second in zip(expected_raw, raw_offsets, strict=True)
+    ], raw_rows
     raw = [volume for volume, _ in raw_rows]
     trades = [(m[1], float(m[2]), float(m[3]), int(m[4])) for line in lines if
               (m := re.match(rf"^CTP trade {re.escape(symbol)} trade_id=(\S+) price=(\S+) size=(\S+) event_ns=(\d+)", line))]
@@ -1111,6 +1156,7 @@ def run_md_login_fixture(args):
             env.pop("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT")
             env.update(CTP_FIXTURE_MD_CUT_FILE=str(cut), CTP_TEST_TRADE="1",
                        CTP_TEST_BOOK_DELTAS="1", CTP_TEST_STOP_SIGNAL="1",
+                       CTP_TEST_RAW_CALLBACK_WITNESS="1",
                        CTP_TEST_OBSERVE_SECS="20")
         if live:
             env.update(CTP_FIXTURE_MD_LIVE_BASE=str(base), CTP_TEST_MARKET_DATA_MODE="live",
@@ -1133,6 +1179,9 @@ def run_md_login_fixture(args):
         lines = args.log.read_text().splitlines()
         verify = verify_md_projection_fixture if projection else verify_md_login_fixture
         result = verify(lines, "rb2701-XSGE.CTP", base * 10**9 if live else None) if projection else verify(lines, "rb2701-XSGE.CTP")
+        if projection:
+            result.update(verify_md_raw_callbacks(lines, "rb2701-XSGE.CTP",
+                                                  (4, 6, 1) if live else (3, 5)))
         if live:
             result["delivery_timing"] = summarize_delivery(
                 [ANSI_CSI.sub("", line) for line in lines],
