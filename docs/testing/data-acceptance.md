@@ -498,3 +498,13 @@ Owner minute-audit-20261216-211225：8/8 DIAGNOSTIC_ONLY，1571 确定
 标签不明就隔离，GM 1m 合成对照 GM 1d 仅内部诊断。96/96 Python
 离线测试 PASS（新增6项）。真实 SDK 与 WH6 对照待验，未接入
 Nautilus、未修改 Adapter。
+
+### 2026-12-17 B4/B6 原生盘后与 H3 夜盘采集复核
+
+用原厂 6.7.13 仿真环境既有 MD-only 记录做离线复核，采集和分析均使用原始标签及接收时间。未重新连接前置。
+
+- **日盘 `run-1797397310034017870-71628`**。原始 `events.jsonl` SHA256 为 `ccc98d528a4e9f758cd22b5cab75cffcc988df473065ed98b5ec273ee809fd75`。20261216 九个合约合计 59,551 帧，采集元数据为 `RECORDED_STREAM_CONSISTENT`，窗口内无断线。以北京时间 15:00 的接收时间为界，九个合约均有界后帧。DCE 的 m2701、y2709 已出现有效收盘价和结算价，随后仍更新量额和持仓量。RB2701 末帧与同日 GM 日线 OHLC、成交量、持仓量相同，CTP 成交额高 4 元。对应字段、源时间与接收时间见 [B4 原生盘后复核](../design/ctp-bar-aggregation.md#b4-原生盘后复核2026-12-17)。原生尾部未排空、同日交易所独立终值待对账，B4 最终性与 B6 覆盖均待验。
+- **夜盘 `run-1797426003159202431-88640`**。原始 `events.jsonl` SHA256 为 `58c087895a72f54e1be5623b9ae0578b250ed21737e5fcee1f188e531dd03649`。六个合约 61,889 帧，原始 TradingDay 为 20261217，ActionDay 为 20261216。按当前 Rust 日历查询所给阶段，连续 61,877、竞价撮合 6、到达或越过 23:00 计划收盘 6。采集因断连终结为 `FAIL`。SC2701 最后源标签为 23:33:37，未覆盖跨午夜。详见 [H3 原生夜盘边界复核](../design/ctp-historical-market-data.md#h3-原生夜盘边界复核2026-12-17)。
+- **H4 日线和分钟对照**。既有 GM `bar-history-20261216-211556` 返回 RB2701 2026-12-16 日线及 344/345 根计划分钟 Bar，缺 12 月 15 日夜盘 21:55–21:56。本地 WH6 导出无有效对照行。已观测分钟合成 OHLCV 与 GM 日线相同，完整覆盖仍待验。
+
+本机 `python3 -B tools/ctp-capture/test-inspect-daily-statistics.py -v` 11/11 通过。复用现有 `ctp-calendar sessions` 按品种核查夜盘阶段。
