@@ -32,6 +32,7 @@ rustc-ice-*.txt
 /config/wh6.local.password
 /config/.goldminer-token-*
 /config/wh6.local.toml
+/config/tqsdk.local.toml
 /config/wh6.local.credentials
 /config/.wh6-local-*
 

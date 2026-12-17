@@ -1,0 +1,3 @@
+# Copy to config/tqsdk.local.toml and set chmod 600 before entering credentials.
+username = ""
+password = ""
