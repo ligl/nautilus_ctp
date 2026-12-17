@@ -520,3 +520,9 @@ Nautilus、未修改 Adapter。
 按 `105ca9d` 的审计契约校正两个历史断言。成功查询无记录和收到无法归属的日线标签均保留 `coverage_unproven`。前者确认无无效行，后者仍须保留精确的标签诊断及分钟重复行记录；查询失败仍单列。新增反例的对应正向用例确认目标交易日的 `bob=eob=00:00` 日线标签可以参与独立参考对照，日线最终性仍为 `NOT_ESTABLISHED`。审计实现仅更新注释。
 
 Goldminer 全量离线测试 97/97 通过。用既有 `bar-history-20261216-211556` 原始下载、合约定义和 WH6 导出复跑，RB2701 仍为 `DIAGNOSTIC_ONLY`，观察到 344/345 根分钟 Bar，覆盖分类和分时汇总与先前审计一致。
+
+### 2026-12-17 RB 夜盘负半秒复核
+
+同一份 20261217 业务日原生采集与已下载 GM 数据，按原生源标签 [21:00:01, 23:00:00) 离线比较。RB2701 10858 组相等、2 组仅 GM；RB2709 10114 组相等、50 组字段不同、1 组仅 GM，其中 50 组差异限零成交量时开、高、低的哨兵与零。两个严格匹配均为 `HYPOTHESIS_NOT_MATCHED`，退出 1。既有双源比较、状态研究、候选配对及时间审计专项 63/63 通过。未新连数据源。详见 [H3 RB 夜盘负半秒假设复核](../design/ctp-historical-market-data.md#h3-rb-夜盘负半秒假设复核2026-12-17)。
+
+本机批次 `validation/goldminer/native-night-20261216-2100` 两个 RB 目录的 `offset--500ms-common/alignment-report.json` 分别为 SHA256 `a5bdd8d94f4d1b7c4273efc1b8f67bcb286575696b12b69b22cead5814552db2` 和 `d3f459af64e8a0e68a73c1dd8c9d0154f90f6acf04c10129f5d8da3c6235571b`，逐时间组原始字段保留在相邻的 `alignment-groups.jsonl`。
