@@ -76,6 +76,64 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different sessions"):
             schedule_text("DCE", observed, 2026)
 
+    def test_night_product_listed_mid_year_starts_day_only(self):
+        from generate import coverage, schedule_text, signature
+        night = dict(
+            time_trading=[dict(start="21:00", end="23:00"),
+                          dict(start="9:00", end="10:15"),
+                          dict(start="10:30", end="11:30"),
+                          dict(start="13:30", end="15:00")],
+            time_auction=[dict(start="20:55", end="20:59"),
+                          dict(start="8:55", end="8:59")])
+        day = dict(
+            time_trading=[dict(start="9:00", end="10:15"),
+                          dict(start="10:30", end="11:30"),
+                          dict(start="13:30", end="15:00")],
+            time_auction=[dict(start="8:55", end="8:59")])
+        records = [
+            dict(symbol="CZCE.so2701", listed_date="2026-11-12", delisted_date="2027-05-15"),
+            dict(symbol="CZCE.ap601", listed_date="2025-01-01", delisted_date="2027-06-01"),
+        ]
+        bounds = coverage(records, "CZCE", 2026)
+        observed = {"SO": signature(night), "AP": signature(day)}
+        days = [date(2026, 11, 11), date(2026, 11, 12), date(2026, 11, 13)]
+        result = tomllib.loads(schedule_text("CZCE", observed, 2026, bounds, days))
+
+        def active(product, day):
+            return [r["schedule"] for r in result["assignments"]
+                    if product in r["products"] and r["valid_from"] <= day < r["valid_until"]]
+
+        self.assertEqual(active("SO", date(2026, 11, 12)), ["DAY_ONLY"])
+        self.assertEqual(active("SO", date(2026, 11, 13)), ["NIGHT_2300"])
+        self.assertEqual(active("AP", date(2026, 11, 12)), ["DAY_ONLY"])
+        self.assertNotIn("night", result["schedules"]["DAY_ONLY"])
+
+    def test_night_product_listed_at_year_start_keeps_night(self):
+        from generate import coverage, schedule_text, signature
+        night = dict(
+            time_trading=[dict(start="21:00", end="23:00"),
+                          dict(start="9:00", end="10:15")],
+            time_auction=[dict(start="20:55", end="20:59"),
+                          dict(start="8:55", end="8:59")])
+        records = [dict(symbol="CZCE.ma601", listed_date="2025-01-01", delisted_date="2027-01-01")]
+        bounds = coverage(records, "CZCE", 2026)
+        result = tomllib.loads(schedule_text("CZCE", {"MA": signature(night)}, 2026, bounds,
+                                             [date(2026, 1, 4), date(2026, 1, 5)]))
+        active = [r["schedule"] for r in result["assignments"]
+                  if "MA" in r["products"] and r["valid_from"] <= date(2026, 1, 5) < r["valid_until"]]
+        self.assertEqual(active, ["NIGHT_2300"])
+
+    def test_mid_year_night_needs_trading_days(self):
+        from generate import schedule_text, signature
+        night = dict(
+            time_trading=[dict(start="21:00", end="23:00"),
+                          dict(start="9:00", end="10:15")],
+            time_auction=[dict(start="20:55", end="20:59"),
+                          dict(start="8:55", end="8:59")])
+        with self.assertRaisesRegex(ValueError, "needs trading days"):
+            schedule_text("CZCE", {"SO": signature(night)}, 2026,
+                          {"SO": [(date(2026, 11, 12), date(2027, 1, 1))]}, None)
+
     def test_annual_coverage(self):
         from generate import coverage, schedule_text, signature
         rows = [

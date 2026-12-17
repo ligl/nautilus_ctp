@@ -144,6 +144,14 @@ def classify(exchange, value):
     return "DAY_ONLY"
 
 
+def next_trading_day(day, days):
+    """Return the first strictly later trading day, or raise when none exists."""
+    for candidate in days:
+        if candidate > day:
+            return candidate
+    raise ValueError(f"no trading day after {day}")
+
+
 def coverage(records, exchange, year):
     """Union real contract lifetimes, clipped to the half-open civil year."""
     begin, end = date(year, 1, 1), date(year + 1, 1, 1)
@@ -169,7 +177,7 @@ def coverage(records, exchange, year):
     return groups
 
 
-def schedule_text(exchange, observed, year, lifetimes=None):
+def schedule_text(exchange, observed, year, lifetimes=None, trading_days=None):
     lines = ["schema_version = 1", f'exchange = "{exchange}"', 'timezone = "Asia/Shanghai"', ""]
     assignments = []
     products_found = set(observed)
@@ -185,22 +193,57 @@ def schedule_text(exchange, observed, year, lifetimes=None):
             raise ValueError(f"{exchange}.{name}: different sessions share a name")
         templates[name] = value, products
 
+    begin, end = date(year, 1, 1), date(year + 1, 1, 1)
+
+    def ranges(product):
+        return [(begin, end)] if lifetimes is None else lifetimes[product]
+
+    # A night-session product cannot trade a night session before its listing day.
+    # Where its coverage starts inside the year, the first trading day is day-only
+    # and its night template begins on the next trading day.
+    launches = {}
+    for name, (value, products) in sorted(templates.items()):
+        if not name.startswith("NIGHT_"):
+            continue
+        for product in products:
+            first = min((left for left, _ in ranges(product) if begin < left < end), default=None)
+            if first is None:
+                continue
+            if trading_days is None:
+                raise ValueError(f"{exchange}.{product}: day-session launch needs trading days")
+            day_value = (value[0][1:], value[1][1:])
+            day_name = next((n for n, (v, _) in templates.items() if v == day_value), None)
+            if day_name is None:
+                day_name = "LAUNCH_" + product
+                templates[day_name] = (day_value, [])
+            after = next_trading_day(first, trading_days)
+            launches[product] = (name, day_name, first, after)
+
     def assign(name, products, start, end):
         if products and start < end:
             assignments.extend(["[[assignments]]", f'schedule = "{name}"',
                                 f"products = {json.dumps(sorted(products))}",
                                 f"valid_from = {start}", f"valid_until = {end}", ""])
 
-    begin, end = date(year, 1, 1), date(year + 1, 1, 1)
+    launch_products = set(launches)
     for name, (value, products) in sorted(templates.items()):
         lines.extend(render_template(name, value))
         intervals = {}
         for product in sorted(products):
-            ranges = [(begin, end)] if lifetimes is None else lifetimes[product]
-            for bounds in ranges:
+            if product in launch_products:
+                continue
+            for bounds in ranges(product):
                 intervals.setdefault(bounds, []).append(product)
         for (left, right), members in sorted(intervals.items()):
             assign(name, members, left, right)
+
+    for product, (night_name, day_name, first, after) in sorted(launches.items()):
+        assign(day_name, [product], first, after)
+        for left, right in ranges(product):
+            if left <= first < right:
+                assign(night_name, [product], max(left, after), right)
+            else:
+                assign(night_name, [product], left, right)
     return "\n".join(lines + assignments)
 
 
@@ -215,8 +258,10 @@ def generate(data, year, out):
     with TemporaryDirectory(dir=out.parent) as tmp:
         root = Path(tmp) / "candidate"
         for ex in EXCHANGES:
+            trading_days = [date.fromisoformat(r["date"]) for r in data[f"{ex}-{year}"]
+                            if r["trade_date"]]
             raw = schedule_text(ex, observations(data, ex, as_of, pending), year,
-                                coverage(data[ex + "-symbols"], ex, year))
+                                coverage(data[ex + "-symbols"], ex, year), trading_days)
             schedule = tomllib.loads(raw)
             night = any(t.get("night") for t in schedule["schedules"].values())
             text = annual(ex, year, data[f"{ex}-{year}"], night)

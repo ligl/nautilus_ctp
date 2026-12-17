@@ -1257,3 +1257,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 含 af3c2fe 的最新源码不再读取年度 policy 文件：常规夜盘由相邻交易日间隔推导（间隔中存在工作日则该交易日无夜盘，节假日首日输出无 night），年度 schedule 由 GM 合约存续区间与实际查询时段直接分组生成，未挂牌品种以 archived collection date 分类为 pending。无引用的 `policies/2026.toml` 已删除；输出仍为 planned calendar，不代表历史市场事实。
 
 本机实际执行：`uv run --locked --offline python -m unittest discover -s tests -v` 25/25 通过；使用 19:30 采集的 `/tmp/gm-2026-20261216-193054.tar.gz`（metadata as_of 2026-12-16）离线生成六所候选，generation-report.json 仅记录 pending SHFE.CM listed_date 2026-12-18；`PATH="$PWD/target/debug:$PATH" sh tools/ctp-calendar-generator/verify.sh /tmp/calendar-mainline-check 2026` 返回 `calendar files are valid`、退出 0。生成日历六所各 242 个交易日的 night 字段与既有 config/calendar/2026.toml 逐项一致（0 差异）。schedule 差异来自 GM 证据发现的品种与存续区间（如 DCE BB/FB/RR、CZCE LR/ZC/JR/PM/RI/RS/WH、GFEX LI、SHFE WR），仍需独立核验；特别 CZCE SO 首个交易日被套用 NIGHT_2300，须按上市日盘先开始的事实人工修正为 11-12 DAY_ONLY、11-13 起夜盘。未修改或发布 config/calendar，未访问 GM 在线服务。
+
+### Calendar generator day-session listing rule（2026-12-17）
+
+上一轮“人工修正 SO”改为**通用规则**，不写死品种或日期：夜盘品种无法在上市日之前交易夜盘，因此当其覆盖区间起点落在生成年度内时，该首交易日用日盘模板（按值复用既有 `DAY_ONLY`，否则合成 `LAUNCH_<product>`），夜盘模板自 `next_trading_day(起点)` 起生效。核实依据：六所 2026 归档中所有 `listed_date` 落在 2026 内的合约 100% 是该所交易日，且年内挂牌的夜盘品种仅 CZCE.SO（11-12，与 CITIC/CZCE 公告一致），故该规则安全且当前只影响 SO。
+
+本机实际执行：`uv run --locked --offline python -m unittest discover -s tests` 28/28 通过（新增 3 项：年内挂牌夜盘首日日盘、年初挂牌保持夜盘、缺交易日列表报错）；用同一归档重新生成候选，`verify.sh` 返回 `calendar files are valid`、退出 0；与上一候选逐项对比仅 CZCE/schedule.toml 的 SO 发生变化（11-12 `DAY_ONLY` 至 11-13、11-13 起 `NIGHT_2300`），其余五所 schedule 与六所年度 2026.toml 完全一致。未修改或发布 config/calendar，未访问 GM 在线服务。
