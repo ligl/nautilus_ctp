@@ -108,7 +108,7 @@ class GeneratorTests(unittest.TestCase):
 
 
 class EvidenceBoundaryTests(unittest.TestCase):
-    def test_collection_needs_no_policy(self):
+    def test_collection_uses_evidence_only(self):
         import json
         from goldminer import collect
         from generate import EXCHANGES
@@ -133,7 +133,7 @@ class EvidenceBoundaryTests(unittest.TestCase):
         for exchange in EXCHANGES:
             self.assertEqual(data[f"{exchange}-2026"], rows.rows)
 
-    def test_archive_only_without_policy(self):
+    def test_archive_only_uses_evidence(self):
         import sys
         from pathlib import Path
         from tempfile import TemporaryDirectory

@@ -67,7 +67,7 @@ def query_batch(api, batch):
 
 
 def collect(api, year):
-    """Collect GM facts without applying a calendar policy."""
+    """Collect annual exchange facts from the GM SDK."""
     result = {"metadata": {"as_of": str(datetime.now(ZoneInfo("Asia/Shanghai")).date()),
                            "year": year, "session_scope": "undated"}}
     for ex in EXCHANGES:

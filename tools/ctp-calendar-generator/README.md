@@ -2,7 +2,7 @@
 
 Linux 独立部署，使用 uv sync --locked --python 3.13 管理依赖，直接运行 main.py，不构建或发布 Python 包。Rust ctp-calendar 是独立的消费端验证工具。
 
-## Goldminer 年度事实采集（不依赖 policy）
+## Goldminer 年度事实采集
 
 ```sh
 mkdir -p config
@@ -31,7 +31,7 @@ uv run --locked --offline python main.py --year 2026 --from-archive /tmp/gm-2026
 uv run --locked python main.py --year 2026 --output /tmp/calendar-2026
 ```
 
-常规夜盘日期由相邻交易日推导，不再依赖年度 policy。特殊上市安排、临时休市及品种时段调整须独立核验并修正输出文件。已挂牌或历史品种缺失时段仍失败；尚未挂牌品种列入 generation-report.json 的 pending。旧归档须提供 --archive-as-of。输出目录必须不存在。
+常规夜盘日期由相邻交易日推导，不再依赖人工年度规则文件。特殊上市安排、临时休市及品种时段调整须独立核验并修正输出文件。已挂牌或历史品种缺失时段仍失败；尚未挂牌品种列入 generation-report.json 的 pending。旧归档须提供 --archive-as-of。输出目录必须不存在。
 
 使用 PATH 中的 Rust ctp-calendar 执行 sh verify.sh /tmp/candidate 2026，验证文件契约而非历史市场事实。无自动发布。
 
