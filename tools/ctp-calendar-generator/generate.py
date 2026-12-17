@@ -144,14 +144,6 @@ def classify(exchange, value):
     return "DAY_ONLY"
 
 
-def next_trading_day(day, days):
-    """Return the first strictly later trading day, or raise when none exists."""
-    for candidate in days:
-        if candidate > day:
-            return candidate
-    raise ValueError(f"no trading day after {day}")
-
-
 def coverage(records, exchange, year):
     """Union real contract lifetimes, clipped to the half-open civil year."""
     begin, end = date(year, 1, 1), date(year + 1, 1, 1)
@@ -199,15 +191,15 @@ def schedule_text(exchange, observed, year, lifetimes=None, trading_days=None):
         return [(begin, end)] if lifetimes is None else lifetimes[product]
 
     # A night-session product cannot trade a night session before its listing day.
-    # Where its coverage starts inside the year, the first trading day is day-only
-    # and its night template begins on the next trading day.
+    # Apply day-only to the start of the first coverage interval in the year.
+    # Later gaps in contract evidence do not establish a new listing.
     launches = {}
     for name, (value, products) in sorted(templates.items()):
         if not name.startswith("NIGHT_"):
             continue
         for product in products:
-            first = min((left for left, _ in ranges(product) if begin < left < end), default=None)
-            if first is None:
+            first, until = ranges(product)[0]
+            if first == begin:
                 continue
             if trading_days is None:
                 raise ValueError(f"{exchange}.{product}: day-session launch needs trading days")
@@ -216,8 +208,8 @@ def schedule_text(exchange, observed, year, lifetimes=None, trading_days=None):
             if day_name is None:
                 day_name = "LAUNCH_" + product
                 templates[day_name] = (day_value, [])
-            after = next_trading_day(first, trading_days)
-            launches[product] = (name, day_name, first, after)
+            next_day = min((day for day in trading_days if day > first), default=until)
+            launches[product] = (name, day_name, min(next_day, until))
 
     def assign(name, products, start, end):
         if products and start < end:
@@ -237,13 +229,13 @@ def schedule_text(exchange, observed, year, lifetimes=None, trading_days=None):
         for (left, right), members in sorted(intervals.items()):
             assign(name, members, left, right)
 
-    for product, (night_name, day_name, first, after) in sorted(launches.items()):
-        assign(day_name, [product], first, after)
-        for left, right in ranges(product):
-            if left <= first < right:
-                assign(night_name, [product], max(left, after), right)
-            else:
-                assign(night_name, [product], left, right)
+    for product, (night_name, day_name, day_only_until) in sorted(launches.items()):
+        first_interval, *later_intervals = ranges(product)
+        first, until = first_interval
+        assign(day_name, [product], first, day_only_until)
+        assign(night_name, [product], day_only_until, until)
+        for left, right in later_intervals:
+            assign(night_name, [product], left, right)
     return "\n".join(lines + assignments)
 
 

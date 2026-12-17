@@ -1263,3 +1263,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 上一轮“人工修正 SO”改为**通用规则**，不写死品种或日期：夜盘品种无法在上市日之前交易夜盘，因此当其覆盖区间起点落在生成年度内时，该首交易日用日盘模板（按值复用既有 `DAY_ONLY`，否则合成 `LAUNCH_<product>`），夜盘模板自 `next_trading_day(起点)` 起生效。核实依据：六所 2026 归档中所有 `listed_date` 落在 2026 内的合约 100% 是该所交易日，且年内挂牌的夜盘品种仅 CZCE.SO（11-12，与 CITIC/CZCE 公告一致），故该规则安全且当前只影响 SO。
 
 本机实际执行：`uv run --locked --offline python -m unittest discover -s tests` 28/28 通过（新增 3 项：年内挂牌夜盘首日日盘、年初挂牌保持夜盘、缺交易日列表报错）；用同一归档重新生成候选，`verify.sh` 返回 `calendar files are valid`、退出 0；与上一候选逐项对比仅 CZCE/schedule.toml 的 SO 发生变化（11-12 `DAY_ONLY` 至 11-13、11-13 起 `NIGHT_2300`），其余五所 schedule 与六所年度 2026.toml 完全一致。未修改或发布 config/calendar，未访问 GM 在线服务。
+
+### Calendar generator 上市首日覆盖边界（2026-12-17）
+
+首日日盘规则仅适用于首段合约覆盖始于年内的品种。已有品种后续的合约证据缺口保留为未知。首日日盘分配截止于下一交易日或首段覆盖终点，以较早者为准。年内无后续交易日时使用首段覆盖终点。
+
+`uv run --locked --offline python -m unittest discover -s tests -v` 29/29 通过。新增测试的三个子用例在 `6a9bb36` 均复现缺陷，修复后覆盖年末上市、已有品种覆盖缺口和下一交易日前到期。复用 2026-12-16 19:30 的 GM 归档，由 `6a9bb36` 与本次源码各生成一份候选。六所 12 份 TOML 和 `generation-report.json` 字节一致，待上市项仍为 SHFE.CM。Rust `verify.sh` 退出 0，`sessions CZCE SO` 确认 11-12 仅有日盘，11-13 交易日包含 11-12 自然日晚间夜盘。未访问 GM 在线服务，未发布候选。六所品种存续区间与特殊交易安排的独立核验仍待完成。
+
+`cargo test --locked --offline --no-default-features --features <ctp|openctp> --test calendar` 分别执行，原厂 CTP 12/12、OpenCTP 12/12。未运行 `bash test.sh --full`。

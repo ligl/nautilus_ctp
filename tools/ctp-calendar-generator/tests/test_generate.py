@@ -134,6 +134,34 @@ class GeneratorTests(unittest.TestCase):
             schedule_text("CZCE", {"SO": signature(night)}, 2026,
                           {"SO": [(date(2026, 11, 12), date(2027, 1, 1))]}, None)
 
+    def test_night_launch_coverage_boundaries(self):
+        from generate import coverage, schedule_text, signature
+        night = signature(dict(
+            time_trading=[dict(start="21:00", end="23:00"),
+                          dict(start="9:00", end="10:15")],
+            time_auction=[dict(start="20:55", end="20:59"),
+                          dict(start="8:55", end="8:59")]))
+        for label, lifetimes, days, expected in [
+            ("last trading day", [("2026-12-31", "2027-04-15")], ["2026-12-31"],
+             [("LAUNCH_SO", "2026-12-31", "2027-01-01")]),
+            ("coverage gap", [("2025-12-01", "2026-01-05"), ("2026-01-12", "2027-04-15")],
+             ["2026-01-05", "2026-01-12", "2026-01-13"],
+             [("NIGHT_2300", "2026-01-01", "2026-01-06"),
+              ("NIGHT_2300", "2026-01-12", "2027-01-01")]),
+            ("expires before next trading day", [("2026-11-13", "2026-11-13")],
+             ["2026-11-13", "2026-11-16"],
+             [("LAUNCH_SO", "2026-11-13", "2026-11-14")]),
+        ]:
+            with self.subTest(label=label):
+                records = [dict(symbol=f"CZCE.so270{i}", listed_date=first, delisted_date=last)
+                           for i, (first, last) in enumerate(lifetimes, 1)]
+                bounds = coverage(records, "CZCE", 2026)
+                result = tomllib.loads(schedule_text("CZCE", {"SO": night}, 2026, bounds,
+                                                     [date.fromisoformat(day) for day in days]))
+                self.assertEqual(
+                    [(row["schedule"], str(row["valid_from"]), str(row["valid_until"]))
+                     for row in result["assignments"]], expected)
+
     def test_annual_coverage(self):
         from generate import coverage, schedule_text, signature
         rows = [
