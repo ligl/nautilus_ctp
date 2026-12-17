@@ -33,6 +33,14 @@ uv run --locked python main.py --year 2026 --output /tmp/calendar-2026
 
 常规夜盘日期由相邻交易日推导。夜盘品种最早的合约覆盖区间若始于年内，首个交易日使用日盘模板，区间内从下一个交易日起使用夜盘模板。日盘分配以首段合约覆盖的终点为上限，年度最后一个交易日上市也可生成。已有品种后续的合约覆盖缺口保留为未知，恢复覆盖时沿用常规模板。临时休市、品种时段调整及其它特殊安排仍须独立核验并修正输出文件。已挂牌或历史品种缺失时段仍失败；尚未挂牌品种列入 generation-report.json 的 pending。旧归档须提供 --archive-as-of。输出目录必须不存在。
 
-使用 PATH 中的 Rust ctp-calendar 执行 sh verify.sh /tmp/candidate 2026，验证文件契约而非历史市场事实。无自动发布。
+## 离线验收
 
-测试：uv run --locked --offline python -m unittest discover -s tests。
+在生成器目录使用已保存的年度归档执行以下命令。候选输出目录须尚未创建，`PATH` 中须有 Rust `ctp-calendar`。
+
+```sh
+uv run --locked --offline python -m unittest discover -s tests -v
+uv run --locked --offline python main.py --year 2026 --from-archive /tmp/gm-2026.tar.gz --output /tmp/acceptance-2026
+sh verify.sh /tmp/acceptance-2026 2026
+```
+
+检查六所各一份年度日历和一份 `schedule.toml`，并查看 `generation-report.json` 中的待上市品种。复验时使用同一归档和待验收提交生成新目录，比对 12 份 TOML 及生成报告。`verify.sh` 缺件时报告具体路径并退出 1，完整候选交给 Rust 消费端加载。正式发布前还须核验品种存续区间和交易所特殊安排。

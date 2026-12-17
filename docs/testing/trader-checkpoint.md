@@ -1271,3 +1271,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 `uv run --locked --offline python -m unittest discover -s tests -v` 29/29 通过。新增测试的三个子用例在 `6a9bb36` 均复现缺陷，修复后覆盖年末上市、已有品种覆盖缺口和下一交易日前到期。复用 2026-12-16 19:30 的 GM 归档，由 `6a9bb36` 与本次源码各生成一份候选。六所 12 份 TOML 和 `generation-report.json` 字节一致，待上市项仍为 SHFE.CM。Rust `verify.sh` 退出 0，`sessions CZCE SO` 确认 11-12 仅有日盘，11-13 交易日包含 11-12 自然日晚间夜盘。未访问 GM 在线服务，未发布候选。六所品种存续区间与特殊交易安排的独立核验仍待完成。
 
 `cargo test --locked --offline --no-default-features --features <ctp|openctp> --test calendar` 分别执行，原厂 CTP 12/12、OpenCTP 12/12。未运行 `bash test.sh --full`。
+
+### Calendar generator 验收前清理（2026-12-17）
+
+移除无现行调用方的 `shfe.py` 及其 4 项专用测试。旧入口从上期所公告生成和发布单所年度文件，相关实现可在 `8ec9a88` 查阅。现行入口由 `main.py` 从 Goldminer 采集或回放六所候选。`verify.sh` 在缺少年度文件或 `schedule.toml` 时报告具体路径并退出 1。
+
+以 `8ec9a88` 为基线，用同一份 2026-12-16 19:30 GM 归档在清理前后分别生成候选。12 份 TOML 和生成报告逐字节一致，完整候选通过 Rust 校验。分别在测试副本移除 `GFEX/2026.toml`、`GFEX/schedule.toml`，两次均退出 1 并报告缺件路径。`uv run --locked --offline python -m unittest discover -s tests -v` 25/25 通过，`cargo test --locked --offline --no-default-features --features <ctp|openctp> --test calendar` 分别通过 12/12。未运行全量回归或在线采集，未发布候选。正式发布仍须独立核验品种存续区间和特殊交易安排。
