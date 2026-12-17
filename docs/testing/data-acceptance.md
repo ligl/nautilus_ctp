@@ -526,3 +526,11 @@ Goldminer 全量离线测试 97/97 通过。用既有 `bar-history-20261216-2115
 同一份 20261217 业务日原生采集与已下载 GM 数据，按原生源标签 [21:00:01, 23:00:00) 离线比较。RB2701 10858 组相等、2 组仅 GM；RB2709 10114 组相等、50 组字段不同、1 组仅 GM，其中 50 组差异限零成交量时开、高、低的哨兵与零。两个严格匹配均为 `HYPOTHESIS_NOT_MATCHED`，退出 1。既有双源比较、状态研究、候选配对及时间审计专项 63/63 通过。未新连数据源。详见 [H3 RB 夜盘负半秒假设复核](../design/ctp-historical-market-data.md#h3-rb-夜盘负半秒假设复核2026-12-17)。
 
 本机批次 `validation/goldminer/native-night-20261216-2100` 两个 RB 目录的 `offset--500ms-common/alignment-report.json` 分别为 SHA256 `a5bdd8d94f4d1b7c4273efc1b8f67bcb286575696b12b69b22cead5814552db2` 和 `d3f459af64e8a0e68a73c1dd8c9d0154f90f6acf04c10129f5d8da3c6235571b`，逐时间组原始字段保留在相邻的 `alignment-groups.jsonl`。
+
+### 2026-12-17 原生 MD 回调至 DataActor 逐帧验收
+
+在现有受控 CTP SDK fixture 中，于 `OnRtnDepthMarketData` 调用前记录 SDK 字段、连接代次及回调顺序。Nautilus `LiveNode` 通过标准订阅交付 `CtpTick`，由 DataActor 记录观测值。验收逐帧核对原始标识、交易日、自然日、毫秒时间、累计量额和五档双边盘口，并检查 `ts_init` 位于回调前记录与 Actor 观测之间。样本覆盖空交易所字段、原生字段尾部空格、有限哨兵保留、非有限浮点按原契约输出空值、过时源时间与重复快照。标准 Quote、Book、TradeTick、Bar 继续按各自原有断言检验。
+
+基线 `05ce152`。用锁定 CTP 6.7.13、OpenCTP 6.7.11 运行 `tests/regression/run-md-recovery-validation.sh`，共 11/11 项 `EXIT_0`，验证器 18/18，各 SDK 库单元测试 496 通过、0 失败、15 忽略。两代投影恢复每 ABI 均为 8 次回调、8 条 Actor 原始行情（3＋5）。三代实时恢复每 ABI 均为 11 次回调、11 条 Actor 原始行情（4＋6＋1）。证据在本机 `validation/md-recovery.ZoR0oN`，19 个文件的 `SHA256SUMS` 全部校验通过。
+
+本轮证据始于隔离 SDK fixture 的回调边界，覆盖所测合约及脚本输入。真实前置到 SDK 之前的覆盖、真实部署延迟和实盘多品种验收仍待独立证据。未连接柜台，生产适配器、Nautilus Core 和依赖锁定未改动。
