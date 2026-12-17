@@ -514,3 +514,9 @@ Nautilus、未修改 Adapter。
 - **B4 日统计对照**。独立下载上期所 20261216 第 231 期日交易快讯，RB2701、RB2709 首条同时给出有效收盘价和结算价的帧与官方八项数值分别 8/8 相同，末帧复核一致。原文件和规范化数值对照保存在本机 `validation/shfe-daily` 的 `kx20261216.dat`、`kx20261216-rb-reference.csv` 和 `kx20261216-rb-compare.json`。原始 MD `ExchangeID` 为空，严格身份检查结果为 `IDENTITY_UNVERIFIED`，日线最终性和原生流覆盖仍待验。见 [B4 上期所同日独立终值对照](../design/ctp-bar-aggregation.md#b4-上期所同日独立终值对照2026-12-17)。
 - **H3 夜盘双源对照**。六合约 GM 下载均成功。原生采集复用 `run-1797426003159202431-88640`，未新连 CTP。夜盘 0 毫秒和 +500 毫秒比较六合约均有差异，批次退出 1。离线状态和边界复核完成，退出 0。本机 `validation/goldminer/native-night-20261216-2100` 存有原始下载及报告，`summary.json` SHA256 `9c720d196955cd28c6b235ed8be7a9e44e173930bfbf4f52ea0175d2abf0fe55`，`study/study.json` SHA256 `bbe5351d05755a11686a9d2b91ae26431a078ae6a8620ad09eafed654b8a3416`。见 [H3 六合约夜盘双源对照](../design/ctp-historical-market-data.md#h3-六合约夜盘双源对照2026-12-17)。
 - **测试**。日统计检查器 11/11，Goldminer 双源比较、状态研究、候选配对与时间审计专项 63/63。额外执行 Goldminer 全量为 94/96，`test_absent_minutes_and_daily_not_pass` 与 `test_duplicate_retained_and_unresolved_daily_label` 在本轮改动前的 `3409e3b` 即失败。两项期望 `missing_gm`，现行实现输出 `coverage_unproven`，保留实际结果待独立处理。
+
+### 2026-12-17 H4 历史 Bar 覆盖回归
+
+按 `105ca9d` 的审计契约校正两个历史断言。成功查询无记录和收到无法归属的日线标签均保留 `coverage_unproven`。前者确认无无效行，后者仍须保留精确的标签诊断及分钟重复行记录；查询失败仍单列。新增反例的对应正向用例确认目标交易日的 `bob=eob=00:00` 日线标签可以参与独立参考对照，日线最终性仍为 `NOT_ESTABLISHED`。审计实现仅更新注释。
+
+Goldminer 全量离线测试 97/97 通过。用既有 `bar-history-20261216-211556` 原始下载、合约定义和 WH6 导出复跑，RB2701 仍为 `DIAGNOSTIC_ONLY`，观察到 344/345 根分钟 Bar，覆盖分类和分时汇总与先前审计一致。

@@ -202,8 +202,8 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                     if key not in expected:
                         raise ValueError("bar not exact planned minute")
                 else:
-                    # Only a known close label and coverage of the first
-                    # continuous minute qualifies for this comparison.
+                    # Compare the observed GM business-day label or a window
+                    # spanning the first continuous minute through the close.
                     labels.append({"source":"gm","row":i,"bob":bob,"eob":eob})
                     if not (bob == eob == datetime.combine(day, time.min, gm.TZ)
                             or (eob == close and bob <= windows[0][0])):

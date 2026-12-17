@@ -43,7 +43,28 @@ class BarHistoryTests(unittest.TestCase):
         d,w=self.prepare(lambda *a: [])
         r=hb.audit(self.symbol,DAY,self.instrument,d,w,self.root/"audit")
         self.assertEqual(r["status"],"DIAGNOSTIC_ONLY")
-        self.assertEqual(r["counts"]["1d"],{"missing_gm":1})
+        _, windows, _ = hb.scope(self.symbol, DAY, self.instrument)
+        self.assertEqual(r["counts"]["60s"], {"coverage_unproven": len(windows)})
+        self.assertEqual(r["counts"]["1d"], {"coverage_unproven": 1})
+        self.assertEqual(r["invalid_rows"], 0)
+
+    def test_midnight_business_day_label_matches_observed_reference(self):
+        midnight = gm.stamp("2026-12-14 00:00:00")
+
+        def query(symbol, frequency, start, end):
+            rows = self.query(symbol, frequency, start, end)
+            if frequency == "1d":
+                rows[0].update(bob=midnight, eob=midnight)
+            return rows
+
+        d, w = self.prepare(query)
+        r = hb.audit(self.symbol, DAY, self.instrument, d, w, self.root / "audit")
+        self.assertEqual(r["status"], "OBSERVED_MATCH")
+        self.assertEqual(r["counts"]["1d"], {"match": 1})
+        self.assertEqual(r["daily_labels"][0], {
+            "source": "gm", "row": 1, "bob": midnight, "eob": midnight,
+        })
+        self.assertEqual(r["daily_finality"], "NOT_ESTABLISHED")
 
     def test_independent_frequency_failure(self):
         def query(s,f,a,b):
@@ -65,10 +86,16 @@ class BarHistoryTests(unittest.TestCase):
                 rows[0]["eob"]=gm.stamp("2026-12-14 00:00:00")
             return rows
         d,w=self.prepare(query)
-        r=hb.audit(self.symbol,DAY,self.instrument,d,w,self.root/"audit")
+        audit = self.root / "audit"
+        r=hb.audit(self.symbol,DAY,self.instrument,d,w,audit)
         self.assertEqual(r["counts"]["60s"]["gm_duplicate"],1)
-        self.assertEqual(r["counts"]["1d"],{"missing_gm":1})
-        self.assertGreater(r["invalid_rows"],0)
+        self.assertEqual(r["status"], "DIAGNOSTIC_ONLY")
+        self.assertEqual(r["counts"]["1d"], {"coverage_unproven": 1})
+        self.assertEqual(r["invalid_rows"], 1)
+        self.assertEqual(json.loads((audit / "invalid.json").read_text()), [{
+            "source": "gm", "frequency": "1d", "row": 1,
+            "reason": "daily label/coverage unresolved",
+        }])
 
     def test_page_sha_rejected(self):
         d,w=self.prepare()
