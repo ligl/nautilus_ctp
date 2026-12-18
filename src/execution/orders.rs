@@ -545,6 +545,11 @@ impl TraderWorker {
                 {
                     ensure!(!coverage.is_some_and(TradeCoverage::is_local),
                         "CTP recovered trade conflicts with tracked trade identity");
+                    // resolve_native_trade already checked the replay against
+                    // the retained native trade. Its report has been queued.
+                    if coverage == Some(TradeCoverage::ReportEnqueued) {
+                        return Ok(());
+                    }
                     let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                     let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
                         observation, receipt.context, native.order(),
@@ -1264,13 +1269,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
+    #[rstest::rstest]
+    #[case::pending_identity(false)]
+    #[case::delivered_replay(true)]
+    fn recovered_trade_cannot_bypass_a_pending_trade_identity(
+        #[case] delivered_replay: bool,
+    ) -> Result<()> {
         use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use crate::execution::{commands::tests::contract, routing::ExecutionRoutes};
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
-            use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::mpsc::unbounded_channel;
 
         let instrument = contract();
         let id = instrument.id();
@@ -1334,6 +1343,49 @@ mod tests {
         for remaining in [-1, 2] {
             replay.remaining = remaining;
             assert!(receipt.verify_order(&replay, at).is_err());
+        }
+        if delivered_replay {
+            use crate::close::{CloseBucket, CloseInventory, ClosePosition};
+            use nautilus_model::enums::PositionSide;
+
+            worker.physical.as_mut().unwrap().rebase(&[])?;
+            let closing = |worker: &TraderWorker| {
+                worker.native_close_available(id, day, CtpOrderSide::Sell, Offset::CloseToday)
+            };
+            assert_eq!(closing(&worker)?, Quantity::from(0));
+            let original = fill("42", "101");
+            worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&original)))?;
+            let ExecutionEvent::Report(ExecutionReport::Fill(report)) = events.try_recv()? else {
+                anyhow::bail!("Expected the first late fill to become a standard report");
+            };
+            assert_eq!(report.trade_id, trade);
+            assert_eq!(report.client_order_id, Some(owner));
+            assert_eq!(report.commission, Money::from("2 CNY"));
+            assert!(closing(&worker).is_err());
+
+            // Install a fresh physical projection at the availability layer.
+            // This exercises replay handling independently of rebase admission.
+            let zero = CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) };
+            worker.physical.as_mut().unwrap().rebase(&[CloseInventory {
+                instrument_id: id,
+                side: PositionSide::Long,
+                position: ClosePosition::Dated {
+                    today: CloseBucket { quantity: Quantity::from(1), ..zero },
+                    yesterday: zero,
+                },
+            }])?;
+            worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&original)))?;
+            assert_eq!(closing(&worker)?, Quantity::from(1));
+            assert!(events.try_recv().is_err());
+
+            let mut conflict = original.trade().clone();
+            conflict.price = Some(Decimal::from(3099));
+            let conflict = Arc::new(InvestorRow::trade_for_test(conflict, "test", "investor"));
+            let error = worker.observe_private(1, day, TraderPrivateEvent::Trade(at, conflict)).unwrap_err();
+            assert!(error.to_string().contains("conflicting native trade identity"));
+            assert!(closing(&worker).is_err());
+            assert!(events.try_recv().is_err());
+            return Ok(());
         }
         // The same TradeID is already awaiting an order with a different OrderSysID.
         let held_venue = order_id(id, day, "43")?;

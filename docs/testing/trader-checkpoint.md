@@ -1298,3 +1298,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 离线执行 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --startup-scope`，双 SDK 各 3/3 PASS。同一份模拟账户事实中，选择有费率的 rb2701 时，范围外 hc2701 的缺费成交不阻断启动，Core 仅对账 rb2701，后续私有平仓及重复回报通过；选择缺费 hc2701 或使用空范围时，启动均因缺少适用费率拒绝，Core 没有应用残缺报告。每案原生 SDK 执行 Release，报单和撤单原生入口均未进入。现有 `held_report_preserves_original_fee_and_never_infers_mixed_close_allocation` 专项增加范围内/外见证断言，双 SDK 各 1/1 PASS。证据目录 `test_data/local/evidence/validation/startup-scope.2b05n_mg`。
 
 本次仅执行离线专项。升级后的全量回归按用户决定暂缓。
+
+### 终态订单迟到成交重放（2026-12-18）
+
+基线 `d4e325a`。终态本地订单首次收到可表达的迟到成交时，仍提交标准 FillReport 并使物理可平投影失效。原生身份、成交内容及会话一致且交付见证记录为 `ReportEnqueued` 时，重复回报直接结束，不重复发送报告或改变物理投影。同一 TradeID 携带冲突事实时仍拒绝，并使原可平投影失效。
+
+以锁定依赖运行 `cargo test --locked --offline --no-default-features --features <ctp|openctp> --lib recovered_trade_cannot_bypass_a_pending_trade_identity`。修复前 CTP 1 通过、1 失败，重复回报使夹具建立的有效投影失效。修复后 CTP 和 OpenCTP 各 2/2 PASS，原 pending identity 负例继续通过。专项在可平投影层安装受控的新截面，用于隔离验证重复回报后的行为；实际原生刷新准入仍由原有订单与会话证据约束，首次迟到成交后的柜台刷新与状态回收继续待证。本轮未执行全量回归。证据目录 `test_data/local/evidence/validation/terminal-replay.v7d9qv0n`。
