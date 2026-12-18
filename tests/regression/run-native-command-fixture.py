@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile our loopback-only SDK fixture and run the ignored native command test."""
+"""Compile the loopback-only CTP SDK fixture and run focused native tests."""
 import argparse
 import importlib.util
 import os
@@ -191,6 +191,8 @@ def main():
                        help="hold a collected report receipt across a real private fill")
     modes.add_argument("--startup-scope", action="store_true",
                        help="verify LiveNode startup with a limited instrument scope")
+    modes.add_argument("--md-history-overlap", action="store_true",
+                       help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -206,6 +208,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.md_history_overlap:
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--offline", "--no-default-features",
+                 "--features", args.family, "--lib",
+                 "data::tests::ctp_bar_core::live_history_overlap::native_two_contracts_during_history_requests",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=dict(env, CTP_FIXTURE_MD_HISTORY_DIR=directory),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout
+            assert result.stdout.count("Fixture MD delivered four callbacks during pending history requests") == 1
+            assert result.stdout.count("CTP history overlap PASS") == 1
+            return
         if args.startup_scope:
             for scope in ("funded", "unpriced", "account"):
                 marker = Path(directory) / f"scope-{scope}"

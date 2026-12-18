@@ -785,3 +785,18 @@ CTP_BAR_RECORDED_OUT="$proof/release-recorded" \
 | 项目布局、allocator verifier 及原有 Data Python 对照工具 | 0 | `current-layout.log`、`allocator-verifier.log`、`fixture-status.tsv`。 |
 
 复测构建保留 `Cargo.lock` 原有 355 个包的版本、来源和校验摘要，并新增 113 个可选依赖相关包条目。回放工具的 341 个原有包保持原版本、来源和校验摘要。工作树以 `bb82f4a` 交付，`main` 与 `origin/main` 跟踪引用领先 0、落后 0。主要实测日志完整性清单为 `/tmp/ctpbar-evidence/DELIVERY.sha256`。
+
+### CtpBar 双合约行情与历史请求并发（2026-12-18）
+
+基线 `4aca136`，Nautilus `930aa1a2`。使用本地 SDK、公开 `CtpDataClientFactory` 和实际 `LiveNode`。夹具先发送 rb2701、hc2701 各一条零成交竞价基准帧，再由 DataActor 发出五个历史请求。保留五个未完成请求时，通过受控屏障让 SDK 完成两个合约共四次实时回调，再恢复 Core 调度。
+
+双 SDK 各通过 1 个专项。每套完成四个成功请求（两个标准、两个扩展，各两根）及一个越界失败。按各自请求 ID 核对类型、窗口、价格和 OI，关闭时 pending 清空。两个合约各收到三个有序 SDK 快照，各自产出唯一一根实时标准 Bar 和同源 CtpBar，成交量分别为 2、4 手，OI 分别为 1002、2002，Cache 保留对应各自末根。历史覆盖结束于夹具竞价开始，实时 Bar 收在受控连续阶段末尾。
+
+| SDK | 原生 receipt 到 Actor（6 样本，ms） | 请求提交到终止（5 样本，ms） | 夹具同步（ms） |
+| --- | ---: | ---: | ---: |
+| ctp | 1.86–104.90 | 1201.45–1202.74 | 1195.83 |
+| openctp | 0.69–100.27 | 1203.91–1205.10 | 1198.16 |
+
+以上为双合约短场景的 Debug 观测，包含夹具等待和 Core 排队。CB14 的并发正确性已有证据，完整原生负载、长跑和生产环境性能仍待测。本批改动集中在验证入口。
+
+运行 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --md-history-overlap`，入口使用 `cargo test --locked --offline`。日志及校验摘要位于 `test_data/local/evidence/validation/ctp-history-overlap.977qimt9`。全量回归继续暂停。

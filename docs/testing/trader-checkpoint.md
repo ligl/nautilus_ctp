@@ -1304,3 +1304,7 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `d4e325a`。终态本地订单首次收到可表达的迟到成交时，仍提交标准 FillReport 并使物理可平投影失效。原生身份、成交内容及会话一致且交付见证记录为 `ReportEnqueued` 时，重复回报直接结束，不重复发送报告或改变物理投影。同一 TradeID 携带冲突事实时仍拒绝，并使原可平投影失效。
 
 以锁定依赖运行 `cargo test --locked --offline --no-default-features --features <ctp|openctp> --lib recovered_trade_cannot_bypass_a_pending_trade_identity`。修复前 CTP 1 通过、1 失败，重复回报使夹具建立的有效投影失效。修复后 CTP 和 OpenCTP 各 2/2 PASS，原 pending identity 负例继续通过。专项在可平投影层安装受控的新截面，用于隔离验证重复回报后的行为；实际原生刷新准入仍由原有订单与会话证据约束，首次迟到成交后的柜台刷新与状态回收继续待证。本轮未执行全量回归。证据目录 `test_data/local/evidence/validation/terminal-replay.v7d9qv0n`。
+
+### CtpBar 双合约并发专项（2026-12-18）
+
+基线 `4aca136`。CTP 与 OpenCTP 的本地 SDK 分别通过 `--md-history-overlap`，两套共 2/2 PASS。实际 LiveNode 中覆盖两个合约的标准/扩展历史请求、独立失败及重叠的原生行情回调，验证实时同源双发、Cache 和收线 OI。测量范围、日志和剩余生产负载证据见 [Data 双合约验收](data-acceptance.md#ctpbar-双合约行情与历史请求并发2026-12-18)。全量回归继续暂停。

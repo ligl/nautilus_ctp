@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -19,6 +20,9 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace {
 enum class RecoveryFault { None, NewOrder, PrivateTrade, PendingDetail };
@@ -110,6 +114,11 @@ class FixtureMd final : public CThostFtdcMdApi {
 public:
     void RegisterSpi(CThostFtdcMdSpi* spi) override { spi_ = spi; }
     void RegisterFront(char* address) override {
+        if (const char* directory = std::getenv("CTP_FIXTURE_MD_HISTORY_DIR")) {
+            history_dir_ = directory;
+            std::ifstream frames(history_dir_ / "schedule");
+            frames >> trading_day_ >> history_open_;
+        }
         const char* silent = std::getenv("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT");
         suppress_login_ = silent != nullptr && std::strcmp(address, silent) == 0;
         const char* cut = std::getenv("CTP_FIXTURE_MD_CUT_FILE");
@@ -136,6 +145,10 @@ public:
     void Init() override {
         spi_->OnFrontConnected();
         worker_ = std::jthread([this](std::stop_token stop) {
+            if (!history_dir_.empty()) {
+                run_history_overlap(stop);
+                return;
+            }
             int updates = 0;
             int step = 0;
             while (!stop.stop_requested()) {
@@ -277,11 +290,67 @@ public:
     int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField*, int) override { return -1; }
 
 private:
+    void run_history_overlap(std::stop_token stop) {
+        for (int step = 0; step < 3 && !stop.stop_requested();) {
+            const auto second = step == 0 ? history_open_ - 1 : history_open_;
+            const auto source = std::chrono::seconds(second) + std::chrono::milliseconds(100 * step);
+            if (std::chrono::system_clock::now().time_since_epoch() < source ||
+                (step != 0 && !std::filesystem::exists(history_dir_ / "requests"))) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            {
+                std::lock_guard lock(subscription_);
+                if (instruments_.contains("rb2701") && instruments_.contains("hc2701")) {
+                    for (const auto* symbol : {"rb2701", "hc2701"}) {
+                        CThostFtdcDepthMarketDataField row{};
+                        std::strcpy(row.InstrumentID, symbol);
+                        std::strcpy(row.ExchangeID, "SHFE");
+                        std::strcpy(row.TradingDay, trading_day_.c_str());
+                        std::strcpy(row.ActionDay, trading_day_.c_str());
+                        const std::time_t civil = second + 8 * 3600;
+                        std::tm clock{};
+                        gmtime_r(&civil, &clock);
+                        std::strftime(row.UpdateTime, sizeof(row.UpdateTime), "%H:%M:%S", &clock);
+                        const bool hot_coil = std::strcmp(symbol, "hc2701") == 0;
+                        row.UpdateMillisec = step * 100;
+                        row.LastPrice = hot_coil ? 3200 : 3100;
+                        row.Volume = (hot_coil ? 2 : 1) * step;
+                        row.OpenInterest = (hot_coil ? 2000 : 1000) + step;
+                        row.Turnover = row.Volume * row.LastPrice * 10;
+                        spi_->OnRtnDepthMarketData(&row);
+                    }
+                    ++step;
+                    continue;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (stop.stop_requested()) return;
+        // Acknowledge only after both instruments' second burst has passed
+        // through OnRtnDepthMarketData while the actor's requests are pending.
+        const auto path = (history_dir_ / "callbacks.sock").string();
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        if (path.size() >= sizeof(address.sun_path)) return;
+        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+        const int socket_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (socket_fd < 0) return;
+        const auto sent = sendto(socket_fd, "4", 1, 0, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+        close(socket_fd);
+        if (sent == 1) {
+            std::puts("Fixture MD delivered four callbacks during pending history requests");
+            std::fflush(stdout);
+        }
+    }
+
     bool suppress_login_ = false;
     bool recovery_primary_ = false;
     std::string recovery_file_;
     std::string trading_day_ = "20261201";
     long long live_base_ = 0;
+    std::filesystem::path history_dir_;
+    long long history_open_ = 0;
     int recovery_stage_ = 0;
     CThostFtdcMdSpi* spi_ = nullptr;
     std::mutex subscription_;

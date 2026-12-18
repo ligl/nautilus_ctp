@@ -547,3 +547,470 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     standard().unsubscribe_bars(kind, Some(client_id), None);
     assert!(feed.next_deadline().is_none());
 }
+
+mod live_history_overlap {
+    use std::{
+        collections::HashMap,
+        os::unix::net::UnixDatagram,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+
+    use nautilus_common::messages::data::DataResponse;
+    use nautilus_live::node::{LiveNode, LiveNodeHandle};
+
+    use super::*;
+    use crate::{
+        config::{CtpCredentials, CtpDataClientConfig, CtpFrontConfig, CtpMarketDataMode},
+        factories::CtpDataClientFactory,
+        market_data::CtpTick,
+    };
+
+    const SECOND: u64 = 1_000_000_000;
+    const CLIENT: &str = "CTP";
+
+    #[derive(Debug)]
+    enum HistoryKind {
+        Standard(usize),
+        Extended(usize),
+        Uncovered,
+    }
+
+    #[derive(Debug, Default)]
+    struct Delivery {
+        raw_ns: [Vec<u64>; 2],
+        bars: [Option<Bar>; 2],
+        extensions: [Option<CtpBar>; 2],
+        replies: Vec<u128>,
+        barrier_ns: u128,
+    }
+
+    #[derive(Debug)]
+    struct OverlapActor {
+        core: DataActorCore,
+        handle: LiveNodeHandle,
+        directory: PathBuf,
+        callbacks: UnixDatagram,
+        expected: [[CtpBar; 2]; 2],
+        close: UnixNanos,
+        requested: HashMap<UUID4, (HistoryKind, Instant)>,
+        delivery: Rc<RefCell<Delivery>>,
+    }
+
+    nautilus_actor!(OverlapActor);
+
+    fn fixture_index(ids: [InstrumentId; 2], id: InstrumentId) -> Result<usize> {
+        ids.into_iter()
+            .position(|known| known == id)
+            .with_context(|| format!("Unexpected fixture instrument {id}"))
+    }
+
+    impl OverlapActor {
+        fn ids(&self) -> [InstrumentId; 2] {
+            self.expected
+                .each_ref()
+                .map(|rows| rows[0].bar_type.instrument_id())
+        }
+
+        fn request_history(&mut self) -> Result<()> {
+            let client = ClientId::from(CLIENT);
+            let timestamp =
+                |ns: UnixNanos| jiff::Timestamp::from_nanosecond(i128::from(ns.as_u64()));
+            let start = timestamp(self.expected[0][0].ts_event)?;
+            let end = timestamp(self.expected[0][1].ts_event)?;
+            let issued = Instant::now();
+            let rejected = self.request_data(
+                CtpBar::data_type(self.expected[0][0].bar_type),
+                client,
+                Some(start.checked_sub(jiff::Span::new().minutes(1))?),
+                Some(end),
+                None,
+                None,
+            )?;
+            self.requested
+                .insert(rejected, (HistoryKind::Uncovered, issued));
+            for (index, kind) in self
+                .expected
+                .each_ref()
+                .map(|bars| bars[0].bar_type)
+                .into_iter()
+                .enumerate()
+            {
+                let root =
+                    self.request_bars(kind, Some(start), Some(end), None, Some(client), None)?;
+                self.requested
+                    .insert(root, (HistoryKind::Standard(index), issued));
+                let root = self.request_data(
+                    CtpBar::data_type(kind),
+                    client,
+                    Some(start),
+                    Some(end),
+                    None,
+                    None,
+                )?;
+                self.requested
+                    .insert(root, (HistoryKind::Extended(index), issued));
+            }
+            ensure!(
+                self.requested.len() == 5 && self.core.pending_requests().len() == 5,
+                "All five history requests must be pending before the native burst"
+            );
+
+            let barrier = Instant::now();
+            std::fs::write(self.directory.join("requests"), [])?;
+            let mut ack = [0; 1];
+            ensure!(
+                self.callbacks.recv(&mut ack)? == 1 && ack == *b"4",
+                "Missing the four native callbacks during pending requests"
+            );
+            self.delivery.borrow_mut().barrier_ns = barrier.elapsed().as_nanos();
+            Ok(())
+        }
+
+        fn finish_if_complete(&self) {
+            let delivery = self.delivery.borrow();
+            if delivery.replies.len() == 5
+                && delivery.raw_ns.iter().all(|rows| rows.len() == 3)
+                && delivery.bars.iter().all(Option::is_some)
+                && delivery.extensions.iter().all(Option::is_some)
+            {
+                self.handle.stop();
+            }
+        }
+    }
+
+    impl DataActor for OverlapActor {
+        fn on_start(&mut self) -> Result<()> {
+            let client = Some(ClientId::from(CLIENT));
+            for kind in self.expected.each_ref().map(|bars| bars[0].bar_type) {
+                self.subscribe_bars(kind, client, None);
+                self.subscribe_data(CtpBar::data_type(kind), client, None);
+                self.subscribe_data(CtpTick::data_type(kind.instrument_id()), client, None);
+            }
+            Ok(())
+        }
+
+        fn on_stop(&mut self) -> Result<()> {
+            ensure!(
+                self.requested.is_empty() && self.core.pending_requests().is_empty(),
+                "History request was still pending at shutdown"
+            );
+            Ok(())
+        }
+
+        fn on_bar(&mut self, bar: &Bar) -> Result<()> {
+            let index = fixture_index(self.ids(), bar.bar_type.instrument_id())?;
+            ensure!(
+                bar.bar_type == self.expected[index][0].bar_type && bar.ts_event == self.close,
+                "Unexpected or duplicate standard Bar at the history/live seam"
+            );
+            ensure!(
+                self.delivery.borrow_mut().bars[index]
+                    .replace(*bar)
+                    .is_none(),
+                "Duplicate real-time standard Bar"
+            );
+            self.finish_if_complete();
+            Ok(())
+        }
+
+        fn on_data(&mut self, event: &CustomData) -> Result<()> {
+            if let Some(tick) = event.data.as_any().downcast_ref::<CtpTick>() {
+                let index = fixture_index(self.ids(), tick.instrument_id)?;
+                let initial_pair = {
+                    let mut delivery = self.delivery.borrow_mut();
+                    let rows = &mut delivery.raw_ns[index];
+                    ensure!(
+                        tick.volume == ((index + 1) * rows.len()) as i32,
+                        "Missing, repeated or cross-instrument native volume"
+                    );
+                    let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+                    rows.push(
+                        now.checked_sub(tick.ts_init.as_u64())
+                            .context("Invalid receipt clock")?,
+                    );
+                    delivery.raw_ns.iter().all(|rows| rows.len() == 1)
+                };
+                if initial_pair {
+                    self.request_history()?;
+                }
+            } else {
+                let bar = event
+                    .data
+                    .as_any()
+                    .downcast_ref::<CtpBar>()
+                    .context("Expected CtpBar")?;
+                let index = fixture_index(self.ids(), bar.bar_type.instrument_id())?;
+                ensure!(
+                    bar.ts_event == self.close
+                        && event.data_type == CtpBar::data_type(bar.bar_type),
+                    "Unexpected CtpBar identity or window"
+                );
+                ensure!(
+                    self.delivery.borrow_mut().extensions[index]
+                        .replace(bar.clone())
+                        .is_none(),
+                    "Duplicate real-time CtpBar"
+                );
+            }
+            self.finish_if_complete();
+            Ok(())
+        }
+
+        fn on_data_response(&mut self, response: &DataResponseEnvelope) -> Result<()> {
+            let (kind, issued) = self
+                .requested
+                .remove(response.correlation_id())
+                .context("Unexpected or duplicate historical request completion")?;
+            ensure!(response.completed(), "Unexpected partial history response");
+            match (kind, response.response()) {
+                (HistoryKind::Uncovered, None) => {
+                    ensure!(
+                        response
+                            .failure_reason()
+                            .is_some_and(|reason| reason.contains("outside approved coverage")),
+                        "Uncovered request must fail"
+                    );
+                }
+                (HistoryKind::Standard(index), Some(DataResponse::Bars(payload))) => {
+                    ensure!(
+                        response.failure_reason().is_none(),
+                        "Standard history failed"
+                    );
+                    ensure!(
+                        payload
+                            .data
+                            .iter()
+                            .copied()
+                            .eq(self.expected[index].iter().map(CtpBar::bar)),
+                        "Wrong standard history rows or instrument"
+                    );
+                }
+                (HistoryKind::Extended(index), Some(DataResponse::Data(payload))) => {
+                    ensure!(
+                        response.failure_reason().is_none(),
+                        "Extended history failed"
+                    );
+                    let rows = payload
+                        .data
+                        .downcast_ref::<Vec<CustomData>>()
+                        .context("Expected typed custom history rows")?;
+                    ensure!(
+                        rows.iter()
+                            .map(|row| row.data.as_any().downcast_ref::<CtpBar>())
+                            .eq(self.expected[index].iter().map(Some)),
+                        "Wrong CtpBar history rows, instrument or OI"
+                    );
+                }
+                _ => anyhow::bail!("Unexpected history payload for its request ID"),
+            }
+            self.delivery
+                .borrow_mut()
+                .replies
+                .push(issued.elapsed().as_nanos());
+            self.finish_if_complete();
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires the compiled local MD SDK fixture, no broker access"]
+    async fn native_two_contracts_during_history_requests() -> Result<()> {
+        let directory = PathBuf::from(std::env::var("CTP_FIXTURE_MD_HISTORY_DIR")?);
+        let library = directory.join("fixture-trader.so");
+        ensure!(
+            library.is_absolute() && library.is_file(),
+            "Local MD fixture required"
+        );
+        let callbacks = UnixDatagram::bind(directory.join("callbacks.sock"))?;
+        callbacks.set_read_timeout(Some(Duration::from_secs(5)))?;
+
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let open = now / SECOND + 6;
+        let close = open + 7;
+        let zone = get_timezone("Asia/Shanghai")?;
+        let at = |seconds: u64| -> Result<_> {
+            Ok(jiff::Timestamp::from_second(seconds.try_into()?)?.to_zoned(zone.clone()))
+        };
+        let opening = at(open)?;
+        let closing = at(close)?;
+        let date = opening.date();
+        let next_date = date.tomorrow()?;
+        let previous_date = date.yesterday()?;
+        let auction = at(open - 2)?;
+        ensure!(
+            at(now / SECOND)?.date() == date && auction.date() == date && closing.date() == date,
+            "The short fixture session must stay on a single civil date"
+        );
+        let calendar = directory.join("calendar");
+        let exchange = calendar.join("SHFE");
+        std::fs::create_dir_all(&exchange)?;
+        let dates = [previous_date, date, next_date];
+        for year in dates
+            .map(|date| date.year())
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let dates = dates
+                .into_iter()
+                .filter(|date| date.year() == year)
+                .collect::<Vec<_>>();
+            let days = dates
+                .iter()
+                .map(|date| format!("{{ date = {date} }}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            std::fs::write(
+                exchange.join(format!("{year}.toml")),
+                format!(
+                    "schema_version = 1\nexchange = \"SHFE\"\ncoverage_start = {}\ncoverage_end = {}\ndays = [{days}]\n",
+                    dates[0],
+                    dates.last().unwrap(),
+                ),
+            )?;
+        }
+        std::fs::write(
+            exchange.join("schedule.toml"),
+            format!(
+                "schema_version = 1\nexchange = \"SHFE\"\ntimezone = \"Asia/Shanghai\"\n[schedules.FIXTURE]\nday = [{{ start = {}, end = {}, phase = \"auction_matching\" }}, {{ start = {}, end = {}, phase = \"continuous\" }}]\n[[assignments]]\nschedule = \"FIXTURE\"\nproducts = [\"RB\", \"HC\"]\nvalid_from = {date}\nvalid_until = {next_date}\n",
+                auction.time(),
+                opening.time(),
+                opening.time(),
+                closing.time(),
+            ),
+        )?;
+        std::fs::write(
+            directory.join("schedule"),
+            format!("{} {open}\n", opening.strftime("%Y%m%d")),
+        )?;
+
+        let instruments = ["rb2701", "hc2701"].map(shfe_test_instrument);
+        let kinds = instruments
+            .each_ref()
+            .map(|instrument| test_bar_type(instrument.id, "1-MINUTE"));
+        let expected = [
+            (kinds[0], Price::from("3000"), 10_u64),
+            (kinds[1], Price::from("3050"), 20_u64),
+        ]
+        .map(|(kind, price, oi)| {
+            [open - 62, open - 2].map(|end| {
+                let ts = UnixNanos::from(end * SECOND);
+                let window = Bar::new(kind, price, price, price, price, Quantity::from(1), ts, ts);
+                CtpBar::new(window, Quantity::from(oi + u64::from(end == open - 2))).unwrap()
+            })
+        });
+        let history = CtpBarHistory::from_approved(
+            expected
+                .iter()
+                .map(|rows| CtpHistorySeries {
+                    bar_type: rows[0].bar_type,
+                    source: "controlled two-contract fixture".into(),
+                    start: rows[0].ts_event,
+                    end: rows[1].ts_event,
+                    rows: rows.iter().cloned().map(CtpHistoryRow::Extended).collect(),
+                })
+                .collect(),
+            NonZeroUsize::new(2).unwrap(),
+        )?;
+        let calendar = TradingCalendar::load(&calendar)?;
+        for product in ["RB", "HC"] {
+            calendar
+                .exchange(CtpExchange::Shfe)
+                .context("Fixture calendar is missing SHFE")?
+                .validate_coverage(product, date, date)?;
+        }
+        let config = CtpDataClientConfig {
+            front: CtpFrontConfig {
+                library,
+                addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false,
+            },
+            credentials: CtpCredentials {
+                broker_id: "0000".into(),
+                user_id: "fixture".into(),
+                password: "fixture".into(),
+            },
+            instrument_query: None,
+            instrument_ids: instruments.iter().map(|instrument| instrument.id).collect(),
+            bar_history: Some(Arc::new(history)),
+            connect_timeout: Duration::from_secs(5),
+            market_data_mode: CtpMarketDataMode::Live,
+            calendar: Arc::new(calendar),
+        };
+        let routing = config.routing();
+        let mut node = LiveNode::builder(
+            TraderId::from("TESTER-001"),
+            nautilus_common::enums::Environment::Sandbox,
+        )?
+        .with_delay_post_stop_secs(0)
+        .with_cache_config(CacheConfig {
+            bar_capacity: 1,
+            data_capacity: 1,
+            ..Default::default()
+        })
+        .add_data_client_with_routing(
+            Some(CLIENT.into()),
+            Box::new(CtpDataClientFactory),
+            Box::new(config),
+            routing,
+        )?
+        .build()?;
+        for instrument in instruments {
+            node.kernel()
+                .cache()
+                .borrow_mut()
+                .add_instrument(instrument.into())?;
+        }
+        let handle = node.handle();
+        let delivery = Rc::new(RefCell::new(Delivery::default()));
+        node.add_actor(OverlapActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from("OVERLAP-001")),
+                ..Default::default()
+            }),
+            handle,
+            directory,
+            callbacks,
+            expected,
+            close: UnixNanos::from(close * SECOND),
+            requested: HashMap::new(),
+            delivery: delivery.clone(),
+        })?;
+        tokio::time::timeout(
+            Duration::from_secs(22),
+            node.run_with_mode(nautilus_live::node::NodeRunMode::Hosted),
+        )
+        .await
+        .with_context(|| format!("Fixture did not finish: {:?}", delivery.borrow()))??;
+
+        let delivery = delivery.borrow();
+        assert_eq!(delivery.replies.len(), 5);
+        for (index, kind) in kinds.into_iter().enumerate() {
+            assert_eq!(delivery.raw_ns[index].len(), 3);
+            let bar = delivery.bars[index].context("Missing standard live window")?;
+            let extension = delivery.extensions[index]
+                .as_ref()
+                .context("Missing extended live window")?;
+            assert_eq!(extension.bar(), bar);
+            assert_eq!(
+                bar.close,
+                Price::from(if index == 0 { "3100" } else { "3200" })
+            );
+            assert_eq!(bar.volume, Quantity::from(2 * (index + 1) as u64));
+            assert_eq!(
+                extension.open_interest,
+                Quantity::from(1000 * (index + 1) as u64 + 2)
+            );
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            assert_eq!(cache.bar(&kind), Some(&bar));
+            assert_eq!(cache.custom_data_history(&CtpBar::data_type(kind)).len(), 1);
+        }
+        println!(
+            "CTP history overlap PASS raw_delivery_ns={:?} history_terminal_ns={:?} fixture_barrier_ns={}",
+            delivery.raw_ns, delivery.replies, delivery.barrier_ns
+        );
+        node.dispose();
+        Ok(())
+    }
+}
