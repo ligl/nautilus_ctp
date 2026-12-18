@@ -347,3 +347,12 @@ GM 1m 合成与 GM 1d OHLCV 的差别，供应商内部一致性不替代 WH6
 RB2709 的 50 组差异集中在 21:00:01–21:00:30，双方累计量均为零，差异字段只涉及开、高、低，CTP 为无效哨兵，GM 为零。GM 独有组按原标签分别为 RB2701 的 22:30:02、22:58:25，以及 RB2709 的 22:30:02。报告中的顺序下标配对会受单侧行影响，未用其错位行数替代时间组结果。
 
 开收盘边界单独以原始字段复核。RB2701 首两组 11 字段均对齐；RB2709 首两组呈现上述开、高、低编码差异。两个合约的原生 23:00:01 帧分别与 GM 23:00:00.500 帧 11 字段相同，均保留为连续窗口之外的证据。负半秒有助于解释该夜盘重叠区间，完整序列、跨阶段与跨日映射仍待验。保留源时间及哨兵，未生成补齐或生产映射。证据定位见 [Data 验收记录](../testing/data-acceptance.md#2026-12-17-rb-夜盘负半秒复核)。
+
+
+## CtpBar 本地历史
+
+`CtpBarHistory::read_approved` 在启动前读取由运营者独立确认覆盖的 JSON，输入为 `CtpHistorySeries` 数组。每个 series 含 `bar_type`、非空 `source`、按窗口结束时间记录的闭区间 `start` / `end`、`rows`。行格式为 `{"kind":"extended","data":{…}}` 或 `{"kind":"standard","data":{…}}`。完整扩展行可直接投影标准 Bar。读取上限和单次响应行数由调用者显式设置。启用 `arrow` 后，可用 `CtpBar::query_catalog` 按明确分区和原生 Catalog 的 `ts_init` 区间加载已校验的扩展行，再随同批准的覆盖范围交给 `CtpBarHistory::from_approved`。批准区间应覆盖其中的稀疏空窗。
+
+Live 通过 `CtpDataClientConfig::bar_history` 配置，Replay 使用 `CtpReplayDataClient::with_bar_history`。两条路径均响应配置合约的 1m/1d `request_bars` 与 canonical `request_data`。显式起点返回范围内最早的至多 limit 行，只有截止和 limit 时返回最近 N 行。默认截止是客户端时钟，记录必须已收盘且初始化时间已可见。启动前完成 I/O，单次请求使用有界的内存切片。覆盖缺失、请求超限、扩展缺口和错误身份走原生失败终止。历史扩展 payload 直接交给策略预热，标准历史沿 Nautilus 标准缓存和指标路径消费。
+
+`CtpBarHistory::backtest_data` 将同一窗口的标准与扩展校验合并为一条标准 Bar 后随一条同源自定义事件。标准独有窗口保留。调用者应一次将已排序的一批数据交给 BacktestEngine，以保证同一初始化时刻内两事件的顺序。ReplayDriver 的派生数据仍走 DataEngine 消费路径。Daily 数据的历史覆盖须另行批准，日终最终性保持现有证据门禁。详见 [CtpBar 验收](../testing/data-acceptance.md#ctpbar-离线实施与验收)。

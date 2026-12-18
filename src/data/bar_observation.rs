@@ -25,6 +25,7 @@ pub(super) struct BarObservation {
     // For a later auction, continuity_evidence can carry the prior close.
     pub opening_prefix_verified: bool,
     pub opening_auction: Option<AuctionTrade>,
+    pub open_interest: Option<u64>,
     pub day_extrema: Option<(Price, Price)>,
 }
 
@@ -524,6 +525,7 @@ impl BarObservationState {
         Some(BarObservation {
             session, timestamp, received: row.received, activity, continuity_evidence, day_extrema,
             opening_prefix_verified: auction_prefix, opening_auction,
+            open_interest: row.open_interest,
         })
     }
 }

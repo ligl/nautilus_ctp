@@ -1,5 +1,9 @@
-//! Public CTP market-data snapshot for Nautilus custom-data subscriptions.
+//! Public CTP market-data records for Nautilus custom-data subscriptions.
 
+mod bar;
+pub use bar::CtpBar;
+mod history;
+pub use history::{CtpBarHistory, CtpHistoryRow, CtpHistorySeries};
 use std::{any::Any, sync::Arc};
 
 use nautilus_core::{Params, UnixNanos};

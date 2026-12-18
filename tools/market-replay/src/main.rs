@@ -5,25 +5,26 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 mod recorded;
+mod ctp_bar_backtest;
 mod all_projections;
 mod multi_load;
 
 use anyhow::{Result, ensure};
 use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
 use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore},
-    logging::logger::LoggerConfig, nautilus_actor};
+    logging::logger::LoggerConfig, msgbus::{self, TypedHandler, switchboard::get_bars_topic}, nautilus_actor};
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
     exchange::{CtpExchange, split_future_id},
     instruments::{CtpInstrument, parse_future},
-    market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
+    market_data::{CtpBar, CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::{CtpBarClosePolicy, CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
 };
 use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
-    data::{Bar, BarType, Data},
+    data::{Bar, BarType, CustomData, Data},
     enums::{AccountType, BookType, OmsType},
     identifiers::{ActorId, ClientId, InstrumentId},
     instruments::FuturesContract,
@@ -31,25 +32,54 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarOutputs {
+    Standard,
+    Extended,
+    Both,
+}
+
 #[derive(Debug)]
 struct Recorder {
     core: DataActorCore,
     client: ClientId,
     kinds: Vec<BarType>,
+    outputs: BarOutputs,
     bars: Rc<RefCell<Vec<Bar>>>,
+    extensions: Option<Rc<RefCell<Vec<CtpBar>>>>,
 }
 nautilus_actor!(Recorder);
 
 impl DataActor for Recorder {
     fn on_start(&mut self) -> Result<()> {
         for kind in self.kinds.clone() {
-            self.subscribe_bars(kind, Some(self.client), None);
+            if self.outputs != BarOutputs::Extended {
+                self.subscribe_bars(kind, Some(self.client), None);
+            }
+            if self.outputs != BarOutputs::Standard {
+                self.subscribe_data(CtpBar::data_type(kind), Some(self.client), None);
+            }
         }
         Ok(())
     }
 
     fn on_bar(&mut self, bar: &Bar) -> Result<()> {
         self.bars.borrow_mut().push(*bar);
+        Ok(())
+    }
+
+    fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if let Some(extensions) = &self.extensions {
+            let bar = data.data.as_any().downcast_ref::<CtpBar>()
+                .ok_or_else(|| anyhow::anyhow!("Expected CtpBar"))?;
+            ensure!(CtpBar::parse_data_type(&data.data_type)? == bar.bar_type, "Wrong CtpBar identity");
+            ensure!(
+                self.cache().bar(&bar.bar_type) == Some(bar.bar()),
+                "CtpBar must follow its standard projection for {}",
+                bar.bar_type,
+            );
+            extensions.borrow_mut().push(bar.clone());
+        }
         Ok(())
     }
 
@@ -129,7 +159,7 @@ fn synthetic() -> Result<()> {
     ];
     let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
         .collect::<Result<Vec<_>>>()?;
-    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?, CtpBarClosePolicy::default())?;
+    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?, (CtpBarClosePolicy::default(), BarOutputs::Standard))?.0;
     {
         let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
         ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
@@ -158,8 +188,8 @@ fn run(
     data: Vec<Data>,
     start: UnixNanos,
     end: UnixNanos,
-    policy: CtpBarClosePolicy,
-) -> Result<Vec<Bar>> {
+    (policy, outputs): (CtpBarClosePolicy, BarOutputs),
+) -> Result<(Vec<Bar>, Vec<CtpBar>)> {
     let id = instrument.id;
     let expected = u64::try_from(data.len())?;
     let client_id = ClientId::from("CTP-REPLAY");
@@ -189,18 +219,39 @@ fn run(
         ..Default::default()
     }, feed.clone())?;
     let bars = Rc::new(RefCell::new(Vec::new()));
+    let extensions = (outputs != BarOutputs::Standard).then(|| Rc::new(RefCell::new(Vec::new())));
     engine.add_actor(Recorder {
         core: DataActorCore::new(DataActorConfig {
             actor_id: Some(ActorId::from("BarRecorder-001")),
             ..Default::default()
         }),
-        client: client_id, kinds: kinds.clone(), bars: bars.clone(),
+        client: client_id, kinds: kinds.clone(), outputs, bars: bars.clone(), extensions: extensions.clone(),
     })?;
     engine.add_actor(driver)?;
     engine.add_data(data, Some(client_id), true, true)?;
-    engine.run(Some(start), Some(end), None, false)?;
+    // Observe the standard projection in the extension-only probe without
+    // introducing a standard DataClient subscription or another series.
+    let passive_bars = (outputs == BarOutputs::Extended).then(|| {
+        let storage = bars.clone();
+        let handler = TypedHandler::from(move |bar: &Bar| storage.borrow_mut().push(*bar));
+        for kind in &kinds {
+            msgbus::subscribe_bars(get_bars_topic(*kind).into(), handler.clone(), None);
+        }
+        handler
+    });
+    let began = std::time::Instant::now();
+    let result = engine.run(Some(start), Some(end), None, false);
+    let wall_ns = began.elapsed().as_nanos();
+    if let Some(handler) = passive_bars {
+        for kind in &kinds {
+            msgbus::unsubscribe_bars(get_bars_topic(*kind).into(), &handler);
+        }
+    }
+    result?;
     status.ensure_complete(expected)?;
+    println!("REPLAY_RUN inputs={expected} wall_ns={wall_ns}");
     let observed = std::mem::take(&mut *bars.borrow_mut());
+    let extensions = extensions.map_or_else(Vec::new, |items| std::mem::take(&mut *items.borrow_mut()));
     {
         let cache = engine.kernel().cache.borrow();
         for kind in &kinds {
@@ -219,16 +270,24 @@ fn run(
             .map(|bar| bar.volume.as_decimal()).sum::<Decimal>();
         ensure!(delivered == totals.published_quantity.to_string().parse::<Decimal>()?,
             "Published quantity differs from DataEngine actor output for {kind}");
+        let delivered_extensions = extensions.iter().filter(|bar| bar.bar_type == *kind).count();
+        ensure!(u64::try_from(delivered_extensions)? == totals.published_extensions,
+            "Published CtpBar count differs from DataEngine actor output for {kind}");
         println!("BAR_DIAGNOSTICS {kind} {totals:?}");
     }
     engine.dispose();
-    Ok(observed)
+    Ok((observed, extensions))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => synthetic(),
+        [mode] if mode == "ctp-bar-driver" => ctp_bar_backtest::run(false, true),
+        [mode] if mode == "ctp-bar-paired" => ctp_bar_backtest::run(true, false),
+        [mode] if mode == "ctp-bar-custom-only" => ctp_bar_backtest::run(false, false),
+        [mode, path] if mode == "ctp-bar-json-write" || mode == "ctp-bar-json-read" =>
+            ctp_bar_backtest::storage(std::path::Path::new(path), mode == "ctp-bar-json-write"),
         [mode] if mode == "all-projections" => all_projections::run(),
         [mode, path] if mode == "storage-write" || mode == "storage-read" =>
             all_projections::storage(std::path::Path::new(path), mode == "storage-read"),

@@ -2,6 +2,7 @@
 
 mod bar_observation;
 mod bars;
+mod history;
 mod book;
 mod publication;
 mod observation;
@@ -33,7 +34,7 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
+            RequestBars, RequestCustomData, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
             SubscribeQuotes, SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas,
             UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
         },
@@ -52,7 +53,7 @@ use nautilus_model::{
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{FuturesContract, InstrumentAny},
-    types::Price,
+    types::{Price, Quantity, quantity::QUANTITY_MAX},
 };
 use rust_decimal::Decimal;
 use tokio::sync::watch;
@@ -66,7 +67,7 @@ use crate::{
     ctp_api::{
         MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot,
     },
-    market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData, WireText},
+    market_data::{CTP_BOOK_LEVELS, CtpBar, CtpMarketDataLevel, CtpTick, RawMarketData, WireText},
     provider::CtpInstrumentProvider,
 };
 
@@ -156,14 +157,32 @@ impl Subscriptions {
         Ok(())
     }
 
-    fn set_bar(&mut self, bar_type: BarType, period: BarPeriod, subscribe: bool) -> Result<()> {
-        if subscribe {
-            if !self.bars.contains_key(&bar_type) {
-                let instance = self.allocate_instance()?;
-                self.bars.insert(bar_type, BarSubscription { period, instance });
+    fn set_bar(
+        &mut self,
+        bar_type: BarType,
+        period: BarPeriod,
+        subscribe: bool,
+        custom: bool,
+    ) -> Result<()> {
+        if subscribe && !self.bars.contains_key(&bar_type) {
+            let instance = self.allocate_instance()?;
+            self.bars.insert(bar_type, BarSubscription {
+                period, instance, standard: false, custom: None,
+            });
+        }
+        if let Some(subscription) = self.bars.get_mut(&bar_type) {
+            if custom {
+                if subscribe && subscription.custom.is_none() {
+                    subscription.custom = Some(Arc::new(CtpBar::data_type(bar_type)));
+                } else if !subscribe {
+                    subscription.custom = None;
+                }
+            } else {
+                subscription.standard = subscribe;
             }
-        } else {
-            self.bars.remove(&bar_type);
+            if !subscription.standard && subscription.custom.is_none() {
+                self.bars.remove(&bar_type);
+            }
         }
         self.update_native_intent()
     }
@@ -220,10 +239,12 @@ struct BookSubscription {
     instance: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct BarSubscription {
     period: BarPeriod,
     instance: u64,
+    standard: bool,
+    custom: Option<Arc<DataType>>,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +298,7 @@ impl CtpDataClient {
             .map(|query| CtpInstrumentProvider::new(query, config.connect_timeout, Rc::clone(&clock)))
             .transpose()?;
         ensure_custom_data_json_registered::<CtpTick>()?;
+        CtpBar::register_json()?;
         Ok(Self {
             client_id,
             config,
@@ -474,7 +496,14 @@ impl CtpDataClient {
         require_bar_calendar(instrument, calendar, period, self.clock.borrow().timestamp_ns())
     }
 
-    fn set_bar_subscription(&self, types: &[BarType], subscribe: bool) -> Result<()> {
+    fn validate_history_series(&self, kind: BarType) -> Result<()> {
+        let id = kind.instrument_id();
+        ensure!(self.config.instrument_ids.binary_search(&id).is_ok(),
+            "CTP instrument {id} is not configured");
+        Ok(())
+    }
+
+    fn set_bar_subscription(&self, types: &[BarType], subscribe: bool, custom: bool) -> Result<()> {
         ensure!(!types.is_empty(), "CTP bar subscription has no bar types");
         self.update_intent(subscribe, |requests| {
             for &bar_type in types {
@@ -488,7 +517,7 @@ impl CtpDataClient {
                 if subscribe {
                     self.require_exchange_calendar(id, period)?;
                 }
-                requests.set_bar(bar_type, period, subscribe)?;
+                requests.set_bar(bar_type, period, subscribe, custom)?;
             }
             Ok(())
         })
@@ -739,11 +768,21 @@ impl DataClient for CtpDataClient {
     }
 
     fn subscribe(&mut self, cmd: SubscribeCustomData) -> Result<()> {
-        self.set_raw_subscription(&cmd.data_type, true)
+        if cmd.data_type.type_name() == "CtpBar" {
+            let kind = CtpBar::parse_data_type(&cmd.data_type)?;
+            self.set_bar_subscription(&[kind], true, true)
+        } else {
+            self.set_raw_subscription(&cmd.data_type, true)
+        }
     }
 
     fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> Result<()> {
-        self.set_raw_subscription(&cmd.data_type, false)
+        if cmd.data_type.type_name() == "CtpBar" {
+            let kind = CtpBar::parse_data_type(&cmd.data_type)?;
+            self.set_bar_subscription(&[kind], false, true)
+        } else {
+            self.set_raw_subscription(&cmd.data_type, false)
+        }
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> Result<()> {
@@ -777,12 +816,22 @@ impl DataClient for CtpDataClient {
         self.set_trade_subscription(&cmd.instrument_ids, false)
     }
 
+    fn request_bars(&self, request: RequestBars) -> Result<()> {
+        history::request_bars(self.config.bar_history.as_deref(), self.client_id,
+            self.clock.borrow().timestamp_ns(), request, None, |kind| self.validate_history_series(kind))
+    }
+
+    fn request_data(&self, request: RequestCustomData) -> Result<()> {
+        history::request_data(self.config.bar_history.as_deref(), self.client_id,
+            self.clock.borrow().timestamp_ns(), request, None, |kind| self.validate_history_series(kind))
+    }
+
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> {
-        self.set_bar_subscription(&cmd.bar_types, true)
+        self.set_bar_subscription(&cmd.bar_types, true, false)
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> Result<()> {
-        self.set_bar_subscription(&cmd.bar_types, false)
+        self.set_bar_subscription(&cmd.bar_types, false, false)
     }
 }
 
@@ -816,7 +865,7 @@ struct InstrumentData<'a, Admission = std::time::Instant> {
     admitted_after: BTreeMap<u64, Admission>,
     last_quote: Option<QuoteTick>,
     observation: MarketObservationState,
-    bars: BTreeMap<BarType, (BarSubscription, BarSeries)>,
+    bars: BTreeMap<BarType, (u64, BarSeries)>,
     bar_observations: BarObservationState,
     trade_ticks: TradeTicks,
     books: BookSnapshots,
@@ -869,11 +918,11 @@ impl<'a, Admission: Copy + Ord> InstrumentData<'a, Admission> {
             self.book_deltas.request_snapshot();
         }
         self.bars
-            .retain(|bar_type, (subscription, _)| desired.bars.get(bar_type) == Some(subscription));
-        for (&bar_type, &subscription) in &desired.bars {
+            .retain(|bar_type, (instance, _)| desired.bars.get(bar_type).is_some_and(|sub| sub.instance == *instance));
+        for (&bar_type, subscription) in &desired.bars {
             self.bars
                 .entry(bar_type)
-                .or_insert_with(|| (subscription, BarSeries::new(bar_type, subscription.period)
+                .or_insert_with(|| (subscription.instance, BarSeries::new(bar_type, subscription.period)
                     .with_close_policy(self.bar_close_policy)));
         }
         if self.bars.is_empty() {
@@ -918,15 +967,28 @@ impl<'a, Admission: Copy + Ord> InstrumentData<'a, Admission> {
         now: UnixNanos,
         mut publish: impl FnMut(Data) -> Result<bool>,
     ) -> Result<bool> {
-        for (_, bars) in self.bars.values_mut() {
+        for (kind, (_, bars)) in &mut self.bars {
             // Drain every window eligible under this same frozen cutoff.
             // An invalid/empty retired window must not block its successor,
             // and processing time must not expand the admitted FIFO horizon.
             while bars.deadline().is_some_and(|at| at <= cutoff.as_u64()) {
                 match bars.close_at(cutoff, now, &self.instrument) {
-                    Ok(Some(bar)) => {
+                    Ok(Some((bar, open_interest))) => {
                         if !publish(bar.into())? {
                             return Ok(false);
+                        }
+                        bars.record_bar();
+                        let Some(data_type) = &self.desired.bars[kind].custom else { continue };
+                        if let Some(contracts) = open_interest {
+                            let quantity = Quantity::from_mantissa_exponent_checked(contracts, 0, 0)?;
+                            let extension = CtpBar::new(bar, quantity)?;
+                            if !publish(Data::Custom(CustomData::new(Arc::new(extension), data_type.as_ref().clone())))? {
+                                return Ok(false);
+                            }
+                            bars.record_extension(true);
+                        } else {
+                            bars.record_extension(false);
+                            log::debug!("CTP bar {kind} at {} has missing or invalid final open interest", bar.ts_event);
                         }
                     }
                     Ok(None) => {}
@@ -1294,7 +1356,7 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
         let needs_bar = !self.bars.is_empty();
         let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
         let needs_day_extrema = self.desired.needs_day_extrema(|instance| admitted(Some(instance)));
-        let raw = match MarketSnapshot::from_raw(
+        let mut raw = match MarketSnapshot::from_raw(
             &mut input, instrument, publish_raw, needs_book, needs_trade, needs_day_extrema,
         ) {
             Ok(raw) => raw,
@@ -1304,6 +1366,9 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
                 return Ok(true);
             }
         };
+        if needs_bar {
+            raw.open_interest = input.open_interest.and_then(whole_contracts);
+        }
         let timed = TimedSnapshot::new(&raw, instrument);
         if publish_raw {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
@@ -1448,7 +1513,7 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
                     let mut covered = observation.is_some();
                     let mut planning_error = None;
                     for (subscription, series) in bars.values_mut() {
-                        if !admitted(Some(subscription.instance)) {
+                        if !admitted(Some(*subscription)) {
                             covered = false;
                             continue;
                         }
@@ -1537,6 +1602,7 @@ struct MarketSnapshot {
     pub bids: [BookLevel; CTP_BOOK_LEVELS],
     pub asks: [BookLevel; CTP_BOOK_LEVELS],
     pub last_price: Option<Decimal>,
+    pub open_interest: Option<u64>,
     pub day_high: Option<Decimal>,
     pub day_low: Option<Decimal>,
     pub volume: i32,
@@ -1580,12 +1646,23 @@ impl MarketSnapshot {
             bids: if needs_book { raw.bids.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
             asks: if needs_book { raw.asks.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
             last_price: if needs_trade { raw.last_price.and_then(sdk_decimal) } else { None },
+            open_interest: None,
             day_high: if needs_day_extrema { raw.highest_price.and_then(sdk_decimal) } else { None },
             day_low: if needs_day_extrema { raw.lowest_price.and_then(sdk_decimal) } else { None },
             volume: raw.volume,
             turnover: raw.turnover.and_then(sdk_decimal),
             received: raw.ts_init,
         })
+    }
+}
+
+// Both locked fixed-point quantity limits are exact integers below 2^53.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole_contracts(value: f64) -> Option<u64> {
+    if (0.0..=QUANTITY_MAX).contains(&value) && value.fract() == 0.0 {
+        Some(value as u64)
+    } else {
+        None
     }
 }
 

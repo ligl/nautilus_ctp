@@ -588,6 +588,7 @@ mod native {
         ensure!(market_data_mode == CtpMarketDataMode::Live || test_bar.is_empty(),
             "Historical test fronts do not support live Bar deadlines");
         let ctp = CtpDataClientConfig {
+            bar_history: None,
             front: CtpFrontConfig {
                 library: setting("CTP_MD_LIBRARY")?.into(),
                 addresses: setting("CTP_MD_FRONT")?.split(',').map(|s| s.trim().to_owned()).collect(),

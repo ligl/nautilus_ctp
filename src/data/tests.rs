@@ -124,6 +124,7 @@ async fn existing_host_instrument_needs_no_trader_and_is_not_republished() {
     let id = future.id;
     host.borrow_mut().add_instrument(future.into()).unwrap();
     let mut config = CtpDataClientConfig {
+        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -196,6 +197,7 @@ fn mixed_instrument_bootstrap_rechecks_cache_before_publication() {
     let hc_id = hc.id;
     host.borrow_mut().add_instrument(rb.clone().into()).unwrap();
     let config = CtpDataClientConfig {
+        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -267,6 +269,7 @@ async fn live_client_rejects_unknown_product_and_uncovered_date_before_native_co
         let mut clock = VirtualClock::new();
         clock.advance_time(trade_snapshot(day, day, "09:00:00", 0, 3100).received, true);
         let config = CtpDataClientConfig {
+            bar_history: None,
             front: crate::config::CtpFrontConfig {
                 library: "unused".into(),
                 addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -448,12 +451,10 @@ fn only_admitted_calendar_bars_need_daily_extrema(
     let mut desired = Subscriptions::default();
     let intraday = test_bar_type(id, "5-MINUTE");
     desired.bars.insert(intraday, BarSubscription {
-        period: bars::period(intraday, id).unwrap(), instance: 1,
-    });
+        period: bars::period(intraday, id).unwrap(), instance: 1, standard: true, custom: None });
     let kind = test_bar_type(id, period);
     desired.bars.insert(kind, BarSubscription {
-        period: bars::period(kind, id).unwrap(), instance: 2,
-    });
+        period: bars::period(kind, id).unwrap(), instance: 2, standard: true, custom: None });
     let needs_day_extrema = desired.needs_day_extrema(|instance| instance == 1 || admit);
     assert_eq!(needs_day_extrema, expected);
     let mut raw = raw_input();
@@ -539,6 +540,7 @@ fn captured_quote() -> MarketSnapshot {
         volume: int("AskVolume1"),
     };
     MarketSnapshot {
+        open_interest: None,
         instrument_id: format!("{}-{}.CTP", text("InstrumentID"), data["ExchangeID"]
             .as_str()
             .filter(|code| !code.is_empty())
@@ -1836,6 +1838,7 @@ fn invalid_window_inputs_and_quantity_overflow_cannot_produce_a_bar() {
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bar = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |offset: u64, quantity| BarObservation {
+        open_interest: None,
         session, timestamp: session.start + offset,
         received: (session.start + offset).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity },
@@ -1868,6 +1871,7 @@ fn incomplete_progress_is_sticky_until_a_new_window(
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |second: u64, activity| BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start + second * bar_schedule::SECOND,
         received: (session.start + second * bar_schedule::SECOND).into(),
@@ -1998,6 +2002,7 @@ fn ordinary_planned_bar_does_not_require_tail_evidence(
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let first = BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start,
         received: (session.start).into(),
@@ -2008,6 +2013,7 @@ fn ordinary_planned_bar_does_not_require_tail_evidence(
     };
     bars.ingest_on_day(first, &plan);
     let tail = BarObservation {
+        open_interest: None,
         timestamp: session.start + last_second * bar_schedule::SECOND,
         activity: BarActivity::NoTrade,
         ..first
@@ -2050,6 +2056,7 @@ fn bar_spanning_a_recess_requires_independent_phase_edges(
     let kind = test_bar_type(instrument.id, "30-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |session, timestamp, activity| BarObservation {
+        open_interest: None,
         session, timestamp, received: timestamp.into(), activity, continuity_evidence: None, opening_prefix_verified: false, opening_auction: None, day_extrema: None,
     };
     let trade = BarActivity::Trade { price: Price::from("100"), quantity: 1 };
@@ -2356,6 +2363,7 @@ fn direct_bar_ohlc_excludes_carried_prices_when_the_window_has_trades(
     });
     let second = bar_schedule::SECOND;
     let observe = |offset: u64, activity| BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start + offset * second,
         received: (session.start + offset * second).into(),
@@ -2436,6 +2444,7 @@ fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let second = bar_schedule::SECOND;
     let observe = |offset: u64, activity| BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start + offset * second,
         received: (session.start + offset * second).into(),
@@ -2462,14 +2471,14 @@ fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
 
     let now = UnixNanos::new(session.start + 300 * second + bars::CLOSE_DELAY);
     let first_cutoff = UnixNanos::new(session.start + 60 * second + bars::CLOSE_DELAY);
-    let first = bars.close_at(first_cutoff, now, &instrument).unwrap().unwrap();
+    let first = bars.close_bar_at(first_cutoff, now, &instrument).unwrap().unwrap();
     assert_eq!(first.ts_event.as_u64(), session.start + 60 * second);
     assert_eq!(first.volume, Quantity::from(2));
-    assert!(bars.close_at(first_cutoff, now, &instrument).unwrap().is_none());
-    let next = bars.close_at(now, now, &instrument).unwrap().unwrap();
+    assert!(bars.close_bar_at(first_cutoff, now, &instrument).unwrap().is_none());
+    let next = bars.close_bar_at(now, now, &instrument).unwrap().unwrap();
     assert_eq!(next.ts_event.as_u64(), session.start + 120 * second);
     assert_eq!(next.volume, Quantity::from(2));
-    let recovered = bars.close_at(now, now, &instrument).unwrap().unwrap();
+    let recovered = bars.close_bar_at(now, now, &instrument).unwrap().unwrap();
     assert_eq!(recovered.ts_event.as_u64(), session.start + 300 * second);
     assert_eq!(recovered.volume, Quantity::from(2));
     assert_eq!(recovered.close, Price::from("105"));
@@ -2490,6 +2499,7 @@ fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     for second in [0, 59, 60, 119] {
         bars.ingest_on_day(BarObservation {
+            open_interest: None,
             session,
             timestamp: session.start + second * bar_schedule::SECOND,
             received: (session.start + second * bar_schedule::SECOND).into(),
@@ -2503,12 +2513,12 @@ fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
     let second_end = first_end + bar_schedule::MINUTE;
     let cutoff = UnixNanos::new(first_end + bars::CLOSE_DELAY);
     let now = UnixNanos::new(second_end + bars::CLOSE_DELAY);
-    let first = bars.close_at(cutoff, now, &instrument).unwrap().unwrap();
+    let first = bars.close_bar_at(cutoff, now, &instrument).unwrap().unwrap();
     assert_eq!(first.ts_event.as_u64(), first_end);
     assert_eq!(first.ts_init, now);
-    assert!(bars.close_at(cutoff, now, &instrument).unwrap().is_none());
+    assert!(bars.close_bar_at(cutoff, now, &instrument).unwrap().is_none());
     assert_eq!(bars.deadline(), Some(now.as_u64()));
-    let second = bars.close_at(now, now, &instrument).unwrap().unwrap();
+    let second = bars.close_bar_at(now, now, &instrument).unwrap().unwrap();
     assert_eq!(second.ts_event.as_u64(), second_end);
     assert!(bars.deadline().is_none());
 }
@@ -2526,6 +2536,7 @@ fn ordinary_later_window_does_not_require_near_start_snapshot() {
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |second: u64, activity| BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start + second * bar_schedule::SECOND,
         received: (session.start + second * bar_schedule::SECOND).into(),
@@ -2810,6 +2821,7 @@ fn ingest_calendar_days(
                 let auction = plan.is_first(session) && timestamp == session.start;
                 bars.ingest_planned(
                     BarObservation {
+                        open_interest: Some(200),
                         session,
                         timestamp,
                         received: (timestamp).into(),
@@ -2832,6 +2844,7 @@ fn ingest_calendar_days(
             }
             bars.ingest_planned(
                 BarObservation {
+                    open_interest: Some(555),
                     session,
                     timestamp: session.end,
                     received: (session.end).into(),
@@ -2872,7 +2885,8 @@ fn calendar_bars_close_at_the_last_trading_session(
     );
     assert!(bars.close(close, &instrument).unwrap().is_none());
     let at = UnixNanos::new(bars.deadline().unwrap());
-    let bar = bars.close(at, &instrument).unwrap().unwrap();
+    let (bar, open_interest) = bars.close_at(at, at, &instrument).unwrap().unwrap();
+    assert_eq!(open_interest, Some(555));
     assert_eq!(bar.ts_event, close);
     assert_eq!(bar.volume.as_decimal(), Decimal::from(expected_volume));
     let last_price = Decimal::from(99 + days.len() as u64);
@@ -2946,6 +2960,7 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
     let captured_minute = captured.timestamp / bar_schedule::MINUTE * bar_schedule::MINUTE;
     series[1].ingest_on_day(
         BarObservation {
+            open_interest: None,
             timestamp: captured_minute,
             activity: BarActivity::Trade {
                 price: trade_price,
@@ -2966,6 +2981,7 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
             series[0]
                 .ingest_planned(
                     BarObservation {
+                        open_interest: None,
                         session,
                         timestamp,
                         received: (timestamp).into(),
@@ -2994,6 +3010,7 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
                 series[0]
                     .ingest_planned(
                         BarObservation {
+                            open_interest: None,
                             day_extrema: Some((price(high + 1), price(high + 5))),
                             ..captured
                         },
@@ -3004,6 +3021,7 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
         }
         series[0].ingest_planned(
             BarObservation {
+                open_interest: None,
                 session,
                 timestamp: session.end,
                 received: (session.end).into(),
@@ -3108,6 +3126,7 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let start = session.start;
     let trade = |timestamp| BarObservation {
+        open_interest: None,
         session,
         timestamp,
         received: (timestamp).into(),
@@ -3355,7 +3374,7 @@ fn soak_data_subscription_lifecycle() {
     let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
     let mut desired = Subscriptions::default();
     desired.set_quotes(true).unwrap();
-    desired.set_bar(one, p1, true).unwrap();
+    desired.set_bar(one, p1, true, false).unwrap();
     market.configure(desired.clone(), 0);
 
     let mut sequence = 0_u64;
@@ -3428,7 +3447,7 @@ fn soak_data_subscription_lifecycle() {
 
         desired.set_trades(true).unwrap();
         desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
-        desired.set_bar(five, p5, true).unwrap();
+        desired.set_bar(five, p5, true, false).unwrap();
         market.configure(desired.clone(), sequence);
         let trade = desired.trade_ticks.unwrap();
         let delta = desired.book_deltas.unwrap().instance;
@@ -3461,7 +3480,7 @@ fn soak_data_subscription_lifecycle() {
 
         desired.set_trades(false).unwrap();
         desired.set_book(BookChannel::Deltas, None).unwrap();
-        desired.set_bar(five, p5, false).unwrap();
+        desired.set_bar(five, p5, false, false).unwrap();
         market.configure(desired.clone(), sequence);
         assert_eq!(market.admitted_after.len(), 2);
         assert_eq!(market.bars.len(), 1);
@@ -3476,14 +3495,14 @@ fn soak_data_subscription_lifecycle() {
 
         if (cycle + 1) % 24 == 0 {
             desired.set_quotes(false).unwrap();
-            desired.set_bar(one, p1, false).unwrap();
+            desired.set_bar(one, p1, false, false).unwrap();
             market.configure(desired.clone(), sequence);
             assert!(market.admitted_after.is_empty());
             assert!(market.bars.is_empty());
             assert!(market.next_deadline().is_none());
             assert!(desired.native_instance.is_none());
             desired.set_quotes(true).unwrap();
-            desired.set_bar(one, p1, true).unwrap();
+            desired.set_bar(one, p1, true, false).unwrap();
             market.configure(desired.clone(), sequence);
             assert_ne!(desired.native_instance, native);
             assert_eq!(market.admitted_after.len(), 2);
@@ -3499,7 +3518,19 @@ fn soak_data_subscription_lifecycle() {
 #[test]
 #[ignore = "release-mode streaming data soak"]
 fn soak_data_projection_state() {
+    run_projection_soak::<false>();
+}
+
+#[test]
+#[ignore = "release-mode streaming CtpBar soak"]
+fn soak_ctp_bar_projection_state() {
+    run_projection_soak::<true>();
+}
+
+fn run_projection_soak<const EXTENDED: bool>() {
     use jiff::{Span, civil::{Date, Weekday}};
+    use nautilus_common::{cache::{Cache, CacheConfig}, clock::VirtualClock};
+    use nautilus_data::engine::DataEngine;
     use std::{fmt::Write, time::Instant};
     const CONTRACTS: usize = 12;
     const DAYS: usize = 20;
@@ -3543,8 +3574,26 @@ valid_until = 2027-01-01
         exchange.validate_coverage("RB", date, date)
             .unwrap_or_else(|error| panic!("soak calendar coverage for {date}: {error}"));
     }
+    let mut core = EXTENDED.then(|| {
+        nautilus_common::msgbus::MessageBus::new(
+            nautilus_model::identifiers::TraderId::from("TRADER-001"),
+            nautilus_core::UUID4::new(),
+            None,
+            None,
+        )
+        .register_message_bus();
+        let cache = Rc::new(RefCell::new(Cache::new(
+            Some(CacheConfig { bar_capacity: 32, data_capacity: 32, ..Default::default() }),
+            None,
+        )));
+        let engine = DataEngine::new(Rc::new(RefCell::new(VirtualClock::new())), cache.clone(), None);
+        (engine, cache)
+    });
     let mut markets: Vec<_> = (0..CONTRACTS).map(|i| {
         let instrument = shfe_test_instrument(&format!("rb27{:02}", i + 1));
+        if let Some((engine, _)) = &mut core {
+            engine.process_data(InstrumentAny::from(instrument.clone()).into());
+        }
         let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
         let mut desired = Subscriptions::default();
         desired.set_raw(true).unwrap();
@@ -3555,7 +3604,11 @@ valid_until = 2027-01-01
         let kinds = ["1-MINUTE", "5-MINUTE", "15-MINUTE", "30-MINUTE", "1-HOUR"]
             .map(|period| test_bar_type(market.instrument.id, period));
         for kind in kinds {
-            desired.set_bar(kind, bars::period(kind, market.instrument.id).unwrap(), true).unwrap();
+            let period = bars::period(kind, market.instrument.id).unwrap();
+            desired.set_bar(kind, period, true, false).unwrap();
+            if EXTENDED {
+                desired.set_bar(kind, period, true, true).unwrap();
+            }
         }
         market.configure(desired, 0);
         (market, kinds)
@@ -3580,9 +3633,24 @@ valid_until = 2027-01-01
         let mut counts = [[0_usize; 5]; CONTRACTS];
         let mut trade_volume = [0_u64; CONTRACTS];
         let mut published = [[[0_u64; 2]; 5]; CONTRACTS];
+        let mut extensions = [[0_u64; 5]; CONTRACTS];
+        let mut last_bar = [None; CONTRACTS];
         let mut max_pending = 0;
         let mut sink = |i: usize, kinds: &[BarType; 5], data: Data| -> Result<bool> {
             let price = 3100 + 10 * i as i32;
+            if EXTENDED && let Data::Custom(custom) = &data
+                && let Some(bar) = custom.data.as_any().downcast_ref::<CtpBar>()
+            {
+                let p = kinds.iter().position(|kind| *kind == bar.bar_type).unwrap();
+                let width = [60, 300, 900, 1800, 3600][p];
+                let final_frame = published[i][p][0] * width;
+                assert_eq!(last_bar[i], Some(bar.bar()));
+                assert_ne!(final_frame % 600, 0);
+                assert_eq!(bar.open_interest, Quantity::from(100_000 + final_frame));
+                extensions[i][p] += 1;
+                core.as_mut().unwrap().0.process_data(data);
+                return Ok(true);
+            }
             match data {
                 Data::Custom(_) => counts[i][0] += 1,
                 Data::Quote(_) => counts[i][1] += 1,
@@ -3603,6 +3671,10 @@ valid_until = 2027-01-01
                     assert_eq!(bar.volume, Quantity::from(volume));
                     published[i][p][0] += 1;
                     published[i][p][1] += volume;
+                    if let Some((engine, _)) = &mut core {
+                        last_bar[i] = Some(bar);
+                        engine.process_data(bar.into());
+                    }
                 }
                 _ => panic!("unexpected projection"),
             }
@@ -3621,6 +3693,9 @@ valid_until = 2027-01-01
                 raw.sdk_instrument_id = market.instrument.raw_symbol.as_str().into();
                 raw.last_price = Some(f64::from(price));
                 raw.turnover = Some(f64::from(volume) * f64::from(price) * 10.0);
+                if EXTENDED {
+                    raw.open_interest = (index % 600 != 0).then_some(100_000.0 + index as f64);
+                }
                 for level in 0..CTP_BOOK_LEVELS {
                     raw.bids[level] = CtpMarketDataLevel {
                         price: Some(f64::from(price) - level as f64),
@@ -3665,6 +3740,16 @@ valid_until = 2027-01-01
                 assert_eq!(pending, 0);
                 capacity += reserved;
                 let d = series.diagnostics();
+                let gaps = [6, 6, 2, 2, 1][p];
+                if let Some((_, cache)) = &core {
+                    let expected = published[i][p][0] - gaps;
+                    assert_eq!(extensions[i][p], expected);
+                    assert_eq!(d.published_extensions, expected * (day_index + 1) as u64);
+                    assert_eq!(d.missing_extensions, gaps * (day_index + 1) as u64);
+                    let cache = cache.borrow();
+                    assert_eq!(cache.bars(kind).unwrap().len(), (published[i][p][0] as usize * (day_index + 1)).min(32));
+                    assert_eq!(cache.custom_data_count(&CtpBar::data_type(*kind)), (expected as usize * (day_index + 1)).min(32));
+                }
                 assert_eq!(d.published_quantity, u128::from(total) * (day_index + 1) as u128);
                 assert_eq!(d.pending_quantity + d.late_quantity + d.unallocated_quantity + d.invalidated_quantity, 0);
             }
@@ -3674,8 +3759,8 @@ valid_until = 2027-01-01
         } else {
             first_capacity = Some(capacity);
         }
-        println!("DATA_SOAK day={} frames_total={sequence} max_pending_per_series={max_pending} pending_capacity={capacity} elapsed_ns={} memory_kib={:?}",
-            day_index + 1, started.elapsed().as_nanos(), memory());
+        println!("DATA_SOAK day={} extended={EXTENDED} frames_total={sequence} extensions_today={} max_pending_per_series={max_pending} pending_capacity={capacity} elapsed_ns={} memory_kib={:?}",
+            day_index + 1, extensions.iter().flatten().sum::<u64>(), started.elapsed().as_nanos(), memory());
     }
     assert_eq!(sequence, (CONTRACTS * DAYS * (SECONDS + 1)) as u64);
     println!("PASS data-soak contracts={CONTRACTS} days={DAYS} frames={sequence}");
@@ -3717,7 +3802,7 @@ fn benchmark_data_projection_profiles() {
             }
             if bars_on {
                 for kind in kinds {
-                    desired.set_bar(kind, bars::period(kind, instrument.id).unwrap(), true).unwrap();
+                    desired.set_bar(kind, bars::period(kind, instrument.id).unwrap(), true, false).unwrap();
                 }
             }
             market.configure(desired, 0);
@@ -3864,7 +3949,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
     let mut publisher = DataPublisher::new(sender.into()).unwrap();
     let now = std::time::Instant::now();
     let mut desired = Subscriptions::default();
-    desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 1, standard: true, custom: None });
     market.configure(desired, now - Duration::from_millis(1));
     let mut source = TestBarObservations::default();
     let mut replay = [("1", BarSeries::new(kind, period))];
@@ -3892,7 +3977,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
         }
     }
     let cutoff = trade_snapshot("20261008", "20261008", "09:04:02", 107, 3100).received;
-    let worker = market.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap().unwrap();
+    let worker = market.bars.get_mut(&kind).unwrap().1.close_bar_at(cutoff, cutoff, &instrument).unwrap().unwrap();
     let recorded = replay[0].1.close(cutoff, &instrument).unwrap().unwrap();
     assert_eq!(worker.ts_event, recorded.ts_event);
     assert_eq!(worker.ts_event, trade_snapshot("20261008", "20261008", "09:04:00", 0, 3100).received);
@@ -3934,6 +4019,7 @@ fn planned_window_deadlines_use_actual_calendar_end_class(
             .with_close_policy(policy);
         let at = session.start + start * bar_schedule::MINUTE;
         bars.ingest_on_day(BarObservation {
+            open_interest: None,
             session, timestamp: at, received: at.into(),
             activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
             continuity_evidence: None, opening_prefix_verified: false, opening_auction: None, day_extrema: None,
@@ -3966,6 +4052,7 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let first = BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start,
         received: session.start.into(),
@@ -3979,6 +4066,7 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
     assert_eq!(bars.deadline(), Some(end + bars::CLOSE_DELAY));
     let receipt = session.start + (source_ms + receipt_delay_ms) * 1_000_000;
     bars.ingest_on_day(BarObservation {
+        open_interest: None,
         timestamp: session.start + source_ms * 1_000_000,
         received: receipt.into(),
         activity: if positive {
@@ -3988,8 +4076,8 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
     }, &plan);
     let expected = session.start + expected_ms * 1_000_000;
     assert_eq!(bars.deadline(), Some(expected));
-    assert!(bars.close_at((expected - 1).into(), receipt.max(expected).into(), &instrument).unwrap().is_none());
-    let bar = bars.close_at(expected.into(), receipt.max(expected).into(), &instrument).unwrap().unwrap();
+    assert!(bars.close_bar_at((expected - 1).into(), receipt.max(expected).into(), &instrument).unwrap().is_none());
+    let bar = bars.close_bar_at(expected.into(), receipt.max(expected).into(), &instrument).unwrap().unwrap();
     assert_eq!(bar.ts_event.as_u64(), end);
     assert_eq!(bar.ts_init.as_u64(), receipt.max(expected));
     assert_eq!(bar.volume, Quantity::from(2));
@@ -4062,7 +4150,7 @@ fn pending_bar_admits_reserved_prefix_until_retired() {
         instrument, MarketCalendar::Borrowed(exchange),
     );
     let mut desired = Subscriptions::default();
-    desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 1, standard: true, custom: None });
     market.configure(desired, 0);
     for (i, (clock, volume)) in [
         ("08:59:00", 0), ("09:00:00", 1),
@@ -4133,6 +4221,7 @@ fn empty_window_uses_receipt_deadline_even_without_timer(
     let end = session.start + bar_schedule::MINUTE;
     let cutoff = end + bars::CLOSE_DELAY;
     let first = BarObservation {
+        open_interest: None,
         session,
         timestamp: session.start,
         received: session.start.into(),
@@ -4144,6 +4233,7 @@ fn empty_window_uses_receipt_deadline_even_without_timer(
     series.ingest_on_day(first, &plan);
     assert!(series.deadline().is_none());
     series.ingest_on_day(BarObservation {
+        open_interest: None,
         timestamp: end - bar_schedule::SECOND,
         received: (cutoff + beyond_cutoff_ns).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
@@ -4167,7 +4257,7 @@ fn market_drains_all_due_windows_under_one_frozen_cutoff() {
         instrument, MarketCalendar::Borrowed(exchange),
     );
     let mut desired = Subscriptions::default();
-    desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 1, standard: true, custom: None });
     market.configure(desired, 0);
     for (i, (clock, volume)) in [
         ("08:59:00", 0), ("09:00:00", 1),
@@ -4328,7 +4418,7 @@ fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
     let mut publisher = DataPublisher::new(sender.into()).unwrap();
     let now = std::time::Instant::now();
     let mut desired = Subscriptions::default();
-    desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 1, standard: true, custom: None });
     live.configure(desired.clone(), now - Duration::from_millis(1));
     replay.configure(desired, 0);
     let mut output = Vec::new();
@@ -4391,7 +4481,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
     // altering its captured wall-clock receipt or source time.
     let now = std::time::Instant::now() - Duration::from_secs(queue_age_secs);
     let mut desired = Subscriptions::default();
-    desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 1, standard: true, custom: None });
     market.configure(desired, now - Duration::from_millis(1));
 
     for (clock, volume) in [("08:59:00", 0), ("09:00:00", 1)] {
@@ -4411,7 +4501,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
         assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut publisher).unwrap());
     }
     let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
-    let bar = market.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap();
+    let bar = market.bars.get_mut(&kind).unwrap().1.close_bar_at(cutoff, cutoff, &instrument).unwrap();
     assert_eq!(bar.map(|bar| (bar.ts_event.as_u64(), bar.volume, bar.open, bar.close)),
         (!interrupt).then_some((deadline - bars::CLOSE_DELAY, Quantity::from(2),
                                 Price::from("3100"), Price::from("3100"))));
@@ -4563,7 +4653,7 @@ fn worker_recovery_isolates_gap_quantity_and_retires_interrupted_bars(
     desired.set_trades(true).unwrap();
     desired.set_book(BookChannel::Depth, Some(1)).unwrap();
     desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
-    desired.set_bar(kind, period, true).unwrap();
+    desired.set_bar(kind, period, true, false).unwrap();
     market.configure(desired.clone(), 0);
     let frame = |market: &mut InstrumentData<'_, u64>, clock, volume, sequence| {
         let mut raw = worker_test_frame("20261008", clock, volume, sequence);
@@ -4645,7 +4735,7 @@ fn worker_recovery_keeps_period_retirement_independent() {
     desired.set_trades(true).unwrap();
     for kind in kinds {
         let period = bars::period(kind, market.instrument.id).unwrap();
-        desired.set_bar(kind, period, true).unwrap();
+        desired.set_bar(kind, period, true, false).unwrap();
     }
     market.configure(desired.clone(), 0);
     let frame = |market: &mut InstrumentData<'_, u64>, clock, volume, sequence| {
@@ -4760,7 +4850,7 @@ fn worker_rejects_untrusted_time_before_watermark_and_rebases_projections(
     desired.set_quotes(true).unwrap();
     desired.set_trades(true).unwrap();
     desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
-    desired.bars.insert(kind, BarSubscription { period, instance: 100 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 100, standard: true, custom: None });
     market.configure(desired, 0);
 
     let frame = |time, volume, sequence| {
@@ -4834,7 +4924,7 @@ fn ordered_native_snapshots_preserve_all_projections_across_clock_offsets(
     desired.set_quotes(true).unwrap();
     desired.set_trades(true).unwrap();
     desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
-    desired.bars.insert(kind, BarSubscription { period, instance: 100 });
+    desired.bars.insert(kind, BarSubscription { period, instance: 100, standard: true, custom: None });
     market.configure(desired, 0);
 
     let mut output = Vec::new();
@@ -4909,7 +4999,7 @@ fn ordered_native_snapshots_preserve_all_projections_across_clock_offsets(
     assert!(output.is_empty());
     let cutoff = trade_snapshot("20261008", "20261008", "09:01:02", 3, 3100).received;
     let bar = market.bars.get_mut(&kind).unwrap().1
-        .close_at(cutoff, cutoff, &instrument).unwrap().unwrap();
+        .close_bar_at(cutoff, cutoff, &instrument).unwrap().unwrap();
     assert_eq!(bar.ts_event, trade_snapshot("20261008", "20261008", "09:01:00", 3, 3100).received);
     assert_eq!(bar.volume, Quantity::from(3));
     assert!(market.next_deadline().is_none());
@@ -5093,6 +5183,7 @@ fn failed_calendar_plan_remains_a_failure_on_the_same_day() {
     let bar_type = test_bar_type(instrument.id, "1-DAY");
     let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
     let observation = BarObservation {
+        open_interest: None,
         session, timestamp: session.start, received: session.start.into(), activity: BarActivity::NoTrade,
         continuity_evidence: None,
         opening_prefix_verified: false, opening_auction: None, day_extrema: None,
@@ -5110,6 +5201,7 @@ fn client_rejects_missing_exchange_calendar_before_native_connect() {
     let id = instrument().id;
     let other: InstrumentId = "m2701-XDCE.CTP".parse().unwrap();
     let config = CtpDataClientConfig {
+        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5138,6 +5230,7 @@ async fn live_shutdown_with_retained_intent_requires_host_reset() {
     let id = instrument().id;
     let client_id = ClientId::from("CTP");
     let config = CtpDataClientConfig {
+        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5186,7 +5279,7 @@ async fn live_shutdown_with_retained_intent_requires_host_reset() {
     client.set_subscription(&[id], false).unwrap();
     client.set_raw_subscription(&CtpTick::data_type(id), false).unwrap();
     client.set_book_subscription(&[id], BookChannel::Deltas, None).unwrap();
-    client.set_bar_subscription(&[test_bar_type(id, "1-MINUTE")], false).unwrap();
+    client.set_bar_subscription(&[test_bar_type(id, "1-MINUTE")], false, false).unwrap();
     assert!(client.set_trade_subscription(&[id], true).is_err());
     assert!(client.set_subscription(&["rb2705-XSGE.CTP".parse().unwrap()], false).is_err());
     assert!(client.restart_requires_reset);
@@ -5207,6 +5300,7 @@ fn standard_bar_commands_track_each_subscription_independently() {
 
     let id = instrument().id;
     let config = CtpDataClientConfig {
+        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5979,6 +6073,7 @@ fn clock_close_distinguishes_final_phase_silence_from_unobserved_phase(
     let kind = test_bar_type(instrument.id, period);
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     bars.ingest_on_day(BarObservation {
+        open_interest: None,
         session,
         timestamp: at(start).as_u64(),
         received: at(start),
@@ -6887,4 +6982,217 @@ fn later_auction_prefix_preserves_only_proven_parent_coverage(
     let parent = series[1].1.close(row("20261009", "10:00:02", 0, 0, 100, 0).received, &instrument).unwrap();
     assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.close)),
         parent_publish.then_some((Quantity::from(6), Price::from("100"), Price::from("106"))));
+}
+
+#[test]
+fn ctp_open_interest_accepts_only_exact_contract_counts() {
+    for value in [0.0, 1.0, 100.0, QUANTITY_MAX] {
+        let contracts = whole_contracts(value).unwrap();
+        assert_eq!(Quantity::from_mantissa_exponent_checked(contracts, 0, 0).unwrap().as_f64(), value);
+    }
+    for value in [-1.0, -f64::MIN_POSITIVE, 1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        f64::MAX, QUANTITY_MAX + 1.0, u64::MAX as f64] {
+        assert_eq!(whole_contracts(value), None);
+    }
+}
+
+#[rstest]
+#[case(true, false, false)]
+#[case(false, true, false)]
+#[case(true, true, false)]
+#[case(true, false, true)]
+#[case(false, true, true)]
+#[case(true, true, true)]
+fn ctp_bar_outputs_share_windows_and_keep_last_admitted_oi(
+    #[case] standard: bool, #[case] custom: bool, #[case] missing: bool,
+) {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let instrument = instrument();
+    let kind = test_bar_type(instrument.id, "1-MINUTE");
+    let period = bars::period(kind, instrument.id).unwrap();
+    let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+    let mut desired = Subscriptions::default();
+    desired.set_bar(kind, period, true, !standard).unwrap();
+    let instance = desired.bars[&kind].instance;
+    let native = desired.native_instance;
+    market.configure(desired.clone(), 0);
+    for (sequence, (time, volume, oi)) in [
+        ("08:59:00", 0, Some(100.0)),
+        ("09:00:00", 1, Some(90.0)),
+        ("09:00:15", 2, None),
+        ("09:00:30", 2, if missing { Some(f64::MAX) } else { Some(0.0) }),
+        ("09:01:00", 2, Some(999.0)),
+    ].into_iter().enumerate() {
+        if custom && standard && sequence == 3 {
+            desired.set_bar(kind, period, true, true).unwrap();
+            market.configure(desired.clone(), sequence as u64);
+            assert_eq!(market.bars[&kind].0, instance);
+            assert_eq!(desired.native_instance, native);
+        }
+        let mut raw = worker_test_frame("20261008", time, volume, sequence as u64 + 1);
+        raw.open_interest = oi;
+        assert!(market.process_frame(raw, |_| panic!("unexpected raw tick")).unwrap());
+    }
+    let cutoff = trade_snapshot("20261008", "20261008", "09:02:02", 0, 3100).received;
+    let mut published = Vec::new();
+    market.close_due(cutoff, cutoff, |data| { published.push(data); Ok(true) }).unwrap();
+    let Data::Bar(bar) = &published[0] else { panic!("standard bar must come first"); };
+    assert_eq!(bar.volume, Quantity::from(2));
+    if custom && !missing {
+        let [_, Data::Custom(extension)] = published.as_slice() else { panic!("expected one extension"); };
+        let extension = extension.data.as_any().downcast_ref::<CtpBar>().unwrap();
+        assert_eq!(extension.bar(), *bar);
+        assert_eq!(extension.open_interest, Quantity::from(0));
+    } else {
+        assert_eq!(published.len(), 1);
+    }
+    let diagnostics = market.bars[&kind].1.diagnostics();
+    assert_eq!(diagnostics.published_quantity, 2);
+    assert_eq!(diagnostics.published_extensions, u64::from(custom && !missing));
+    assert_eq!(diagnostics.missing_extensions, u64::from(custom && missing));
+    if custom && standard {
+        desired.set_bar(kind, period, false, false).unwrap();
+        market.configure(desired.clone(), 20);
+        assert_eq!(market.bars[&kind].0, instance);
+    }
+    desired.set_bar(kind, period, false, custom).unwrap();
+    market.configure(desired, 21);
+    assert!(market.bars.is_empty());
+    assert!(market.desired.native_instance.is_none());
+}
+
+#[path = "history_tests.rs"]
+mod ctp_bar_core;
+
+#[path = "bar_benchmark.rs"]
+mod ctp_bar_bench;
+
+#[test]
+fn ctp_bar_worker_and_replay_share_last_oi_and_output_order() {
+    use nautilus_common::clock::VirtualClock;
+
+    let instrument = instrument();
+    let id = instrument.id;
+    let kind = test_bar_type(id, "1-MINUTE");
+    let data_type = CtpBar::data_type(kind);
+    let calendar = Arc::new(test_calendar());
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let mut market = InstrumentData::<u64>::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
+    let mut desired = Subscriptions::default();
+    desired.set_bar(kind, bars::period(kind, id).unwrap(), true, true).unwrap();
+    market.configure(desired, 0);
+    let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+    let start = at("08:59:00");
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().advance_time(start, true);
+    let client_id = ClientId::from("CTP-REPLAY");
+    let (mut client, feed) = replay::CtpReplayDataClient::new(
+        client_id, vec![instrument], calendar.clone(), clock.clone(),
+    ).unwrap();
+    client.start().unwrap();
+    client.subscribe(SubscribeCustomData::new(
+        Some(client_id), None, data_type, Default::default(), start, None, None,
+    )).unwrap();
+    let mut live = Vec::new();
+    let mut replayed = Vec::new();
+    for (index, (time, volume, oi)) in [
+        ("08:59:00", 0, Some(500.0)),
+        ("09:00:00", 1, Some(300.0)),
+        ("09:00:59", 1, Some(0.0)),
+        ("09:01:00", 2, Some(300.0)),
+        ("09:01:59", 2, None),
+        ("09:02:00", 2, Some(700.0)),
+    ].into_iter().enumerate() {
+        let mut raw = worker_test_frame("20261008", time, volume, index as u64 + 1);
+        raw.open_interest = oi;
+        let ts = raw.ts_init;
+        let mut input = worker_test_frame("20261008", time, volume, ());
+        input.open_interest = oi;
+        clock.borrow_mut().advance_time(ts, true);
+        replayed.extend(feed.ingest(input.into_tick(id, Some(ts))).unwrap());
+        replayed.extend(feed.close_due().unwrap());
+        let mut sink = |data| { live.push(data); Ok(true) };
+        market.process_frame(raw, &mut sink).unwrap();
+        market.close_due(ts, ts, &mut sink).unwrap();
+    }
+    assert_eq!(live, replayed);
+    assert!(matches!(replayed.as_slice(), [Data::Bar(_), Data::Custom(_), Data::Bar(_)]));
+    assert_eq!(market.bars[&kind].1.diagnostics(), feed.bar_diagnostics()[&kind]);
+}
+
+#[rstest]
+#[case(Some(80.0))]
+#[case(None)]
+fn direct_parent_oi_can_observe_sparse_child_windows(#[case] final_oi: Option<f64>) {
+    let instrument = instrument();
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let kinds = ["1-MINUTE", "5-MINUTE"].map(|period| test_bar_type(instrument.id, period));
+    let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+    let mut desired = Subscriptions::default();
+    for kind in kinds {
+        let period = bars::period(kind, kind.instrument_id()).unwrap();
+        desired.set_bar(kind, period, true, true).unwrap();
+    }
+    market.configure(desired, 0);
+    let mut results = Vec::new();
+    for (index, (time, volume, oi)) in [
+        ("08:59:00", 0, Some(100.0)),
+        ("09:00:00", 1, Some(55.0)),
+        ("09:00:30", 1, Some(50.0)),
+        ("09:01:00", 1, Some(60.0)),
+        ("09:04:59", 1, final_oi),
+        ("09:05:00", 1, Some(999.0)),
+    ].into_iter().enumerate() {
+        let mut raw = worker_test_frame("20261008", time, volume, index as u64 + 1);
+        raw.open_interest = oi;
+        let at = raw.ts_init;
+        market.process_frame(raw, |_| panic!("unexpected data")).unwrap();
+        market.close_due(at, at, |data| { results.push(data); Ok(true) }).unwrap();
+    }
+    let observed = results.iter().filter_map(|data| match data {
+        Data::Custom(item) => item.data.as_any().downcast_ref::<CtpBar>(),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(observed[0].bar_type, kinds[0]);
+    assert_eq!(observed[0].open_interest, Quantity::from(50));
+    if final_oi.is_some() {
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[1].bar_type, kinds[1]);
+        assert_eq!(observed[1].open_interest, Quantity::from(80));
+    } else {
+        assert_eq!(observed.len(), 1);
+    }
+    assert_eq!(results.iter().filter(|data| matches!(data, Data::Bar(_))).count(), 2);
+}
+
+#[test]
+fn closed_bar_receiver_prevents_following_extension_delivery() {
+    let instrument = instrument();
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let kind = test_bar_type(instrument.id, "1-MINUTE");
+    let mut desired = Subscriptions::default();
+    desired.set_bar(kind, bars::period(kind, instrument.id).unwrap(), true,
+        true).unwrap();
+    let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+    market.configure(desired, 0);
+    let mut sink = |_| panic!("expected no events before deadline");
+    let auction = worker_test_frame("20261008", "08:59:00", 0, 1);
+    let mut trade = worker_test_frame("20261008", "09:00:00", 1, 2);
+    trade.open_interest = Some(50.0);
+    market.process_frame(auction, &mut sink).unwrap();
+    market.process_frame(trade, &mut sink).unwrap();
+    let cutoff = trade_snapshot("20261008", "20261008", "09:01:02", 0, 3100).received;
+    let mut calls = 0;
+    let accepted = market.close_due(cutoff, cutoff, |event| {
+        calls += 1;
+        assert!(matches!(event, Data::Bar(_)));
+        Ok(false)
+    }).unwrap();
+    assert!(!accepted);
+    assert_eq!(calls, 1);
+    assert_eq!(market.bars[&kind].1.diagnostics().published_extensions, 0);
+    assert!(market.next_deadline().is_none());
 }

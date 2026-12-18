@@ -23,6 +23,8 @@ struct ReplayState {
 /// the host engine before starting. The client and feed have one shared state.
 pub struct CtpReplayDataClient {
     client_id: ClientId,
+    history: Option<Arc<crate::market_data::CtpBarHistory>>,
+    history_responses: history::ReplayResponses,
     state: Rc<RefCell<ReplayState>>,
     clock: Rc<RefCell<dyn Clock>>,
 }
@@ -55,6 +57,7 @@ impl CtpReplayDataClient {
     ) -> Result<(Self, CtpReplayFeed)> {
         ensure!(!instruments.is_empty(), "CTP replay instruments are empty");
         ensure_custom_data_json_registered::<CtpTick>()?;
+        CtpBar::register_json()?;
         let mut markets = BTreeMap::new();
         for instrument in instruments {
             let id = instrument.id;
@@ -69,9 +72,26 @@ impl CtpReplayDataClient {
         }
         let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false, retired_bars: BTreeMap::new() }));
         Ok((
-            Self { client_id, state: state.clone(), clock: clock.clone() },
+            Self {
+                client_id, history: None, state: state.clone(), clock: clock.clone(),
+                history_responses: history::ReplayResponses::new(client_id, clock.clone()),
+            },
             CtpReplayFeed { state, clock },
         ))
+    }
+
+    /// Attaches explicitly approved local history before registering the client.
+    #[must_use]
+    pub fn with_bar_history(mut self, history: Arc<crate::market_data::CtpBarHistory>) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    fn validate_history_series(&self, kind: BarType) -> Result<()> {
+        let id = kind.instrument_id();
+        ensure!(self.state.borrow().markets.contains_key(&id),
+            "Unconfigured replay instrument {id}");
+        Ok(())
     }
 
     // Stage all changes before adopting any, as in the native client.
@@ -95,7 +115,7 @@ impl CtpReplayDataClient {
         Ok(())
     }
 
-    fn set_bars(&self, types: &[BarType], subscribe: bool) -> Result<()> {
+    fn set_bars(&self, types: &[BarType], subscribe: bool, custom: bool) -> Result<()> {
         ensure!(!types.is_empty(), "CTP replay bar subscription has no bar types");
         let timestamp = self.clock.borrow().timestamp_ns();
         let mut state = self.state.borrow_mut();
@@ -109,7 +129,7 @@ impl CtpReplayDataClient {
                 require_bar_calendar(&market.instrument, calendar, period, timestamp)?;
             }
             let desired = changes.entry(id).or_insert_with(|| market.desired.clone());
-            desired.set_bar(kind, period, subscribe)?;
+            desired.set_bar(kind, period, subscribe, custom)?;
         }
         let sequence = state.sequence;
         for (id, desired) in changes {
@@ -119,7 +139,7 @@ impl CtpReplayDataClient {
             let state = &mut *state;
             let market = state.markets.get_mut(&id).expect("validated instrument");
             for (&kind, (subscription, series)) in &market.bars {
-                if desired.bars.get(&kind) != Some(subscription) {
+                if desired.bars.get(&kind).is_none_or(|sub| sub.instance != *subscription) {
                     let mut snapshot = series.diagnostics();
                     // Explicit cancellation discards pending windows.
                     snapshot.invalidated_quantity += snapshot.pending_quantity;
@@ -132,7 +152,11 @@ impl CtpReplayDataClient {
         Ok(())
     }
 
-    fn set_raw(&self, kind: &DataType, subscribe: bool) -> Result<()> {
+    fn set_custom(&self, kind: &DataType, subscribe: bool) -> Result<()> {
+        if kind.type_name() == "CtpBar" {
+            let bar_type = CtpBar::parse_data_type(kind)?;
+            return self.set_bars(&[bar_type], subscribe, true);
+        }
         let id = self.state.borrow().markets.keys().copied()
             .find(|&id| *kind == CtpTick::data_type(id)).context("Unknown CTP replay data type")?;
         self.change(&[id], |_, desired| desired.set_raw(subscribe))
@@ -158,6 +182,7 @@ impl DataClient for CtpReplayDataClient {
         Ok(())
     }
     fn stop(&mut self) -> Result<()> {
+        self.history_responses.interrupt();
         let mut state = self.state.borrow_mut();
         state.started = false;
         for market in state.markets.values_mut() {
@@ -166,6 +191,7 @@ impl DataClient for CtpReplayDataClient {
         Ok(())
     }
     fn reset(&mut self) -> Result<()> {
+        self.history_responses.interrupt();
         let mut state = self.state.borrow_mut();
         state.started = false;
         state.sequence = 0;
@@ -213,8 +239,20 @@ impl DataClient for CtpReplayDataClient {
         anyhow::bail!("CTP does not support SubscribeOptionGreeks")
     }
 
-    fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, true) }
-    fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, false) }
+    fn request_bars(&self, request: RequestBars) -> Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        history::request_bars(self.history.as_deref(), self.client_id,
+            now, request, Some(&self.history_responses), |kind| self.validate_history_series(kind))
+    }
+
+    fn request_data(&self, request: RequestCustomData) -> Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        history::request_data(self.history.as_deref(), self.client_id,
+            now, request, Some(&self.history_responses), |kind| self.validate_history_series(kind))
+    }
+
+    fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, true, false) }
+    fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, false, false) }
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> Result<()> {
         self.change(&cmd.instrument_ids, |_, desired| desired.set_quotes(true))
     }
@@ -227,8 +265,8 @@ impl DataClient for CtpReplayDataClient {
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> Result<()> {
         self.change(&cmd.instrument_ids, |_, desired| desired.set_trades(false))
     }
-    fn subscribe(&mut self, cmd: SubscribeCustomData) -> Result<()> { self.set_raw(&cmd.data_type, true) }
-    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> Result<()> { self.set_raw(&cmd.data_type, false) }
+    fn subscribe(&mut self, cmd: SubscribeCustomData) -> Result<()> { self.set_custom(&cmd.data_type, true) }
+    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> Result<()> { self.set_custom(&cmd.data_type, false) }
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> Result<()> {
         let depth = supported_book_depth(cmd.book_type, cmd.depth)?;
         self.change(&cmd.instrument_ids, |_, desired| desired.set_book(BookChannel::Depth, Some(depth)))
@@ -247,6 +285,11 @@ impl DataClient for CtpReplayDataClient {
 
 fn accumulate(total: &mut CtpBarDiagnostics, value: CtpBarDiagnostics) {
     total.published_quantity += value.published_quantity;
+    total.published_bars += value.published_bars;
+    total.published_extensions += value.published_extensions;
+    total.admitted_observations += value.admitted_observations;
+    total.invalid_oi_observations += value.invalid_oi_observations;
+    total.missing_extensions += value.missing_extensions;
     total.pending_quantity += value.pending_quantity;
     total.late_quantity += value.late_quantity;
     total.unallocated_quantity += value.unallocated_quantity;

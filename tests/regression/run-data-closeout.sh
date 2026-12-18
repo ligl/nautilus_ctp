@@ -74,7 +74,7 @@ if run native-build cargo build --locked --example node_data_tester --no-default
 else
     printf 'native-delivery-timing\tDEFERRED_BUILD_FAILED\t-\n' >> "$out/status.tsv"
 fi
-printf 'real-independent-fronts\tDEFERRED_NATIVE_MARKET\t-\nreal-multi-product-oracle\tDEFERRED_CAPTURE\t-\nreal-native-latency\tDEFERRED_NATIVE_MARKET\t-\nparquet-catalog-roundtrip\tDEFERRED_STORAGE_BACKEND\t-\n' >> "$out/status.tsv"
+printf 'real-independent-fronts\tDEFERRED_NATIVE_MARKET\t-\nreal-multi-product-oracle\tDEFERRED_CAPTURE\t-\nreal-native-latency\tDEFERRED_NATIVE_MARKET\t-\nall-projection-parquet-catalog-roundtrip\tDEFERRED_STORAGE_BACKEND\t-\n' >> "$out/status.tsv"
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"
     failed=1

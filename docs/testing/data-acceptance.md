@@ -4,6 +4,8 @@
 
 基线：b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m Default/Hybrid 50/50、Zero 40/50。详见 [§52](../design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)。同一 oracle 的重复运行不是独立市场证据。
 
+[CtpBar 验收](#ctpbar-离线实施与验收) 记录 CB00–CB16 的离线实测、覆盖缺口和本机复跑命令。
+
 ## 验收矩阵
 
 | ID | 范围 | 必须验证 | 证据/入口 | 状态 |
@@ -534,3 +536,250 @@ Goldminer 全量离线测试 97/97 通过。用既有 `bar-history-20261216-2115
 基线 `05ce152`。用锁定 CTP 6.7.13、OpenCTP 6.7.11 运行 `tests/regression/run-md-recovery-validation.sh`，共 11/11 项 `EXIT_0`，验证器 18/18，各 SDK 库单元测试 496 通过、0 失败、15 忽略。两代投影恢复每 ABI 均为 8 次回调、8 条 Actor 原始行情（3＋5）。三代实时恢复每 ABI 均为 11 次回调、11 条 Actor 原始行情（4＋6＋1）。证据在本机 `validation/md-recovery.ZoR0oN`，19 个文件的 `SHA256SUMS` 全部校验通过。
 
 本轮证据始于隔离 SDK fixture 的回调边界，覆盖所测合约及脚本输入。真实前置到 SDK 之前的覆盖、真实部署延迟和实盘多品种验收仍待独立证据。未连接柜台，生产适配器、Nautilus Core 和依赖锁定未改动。
+
+## CtpBar 离线实施与验收
+
+工作树基准为 `bb82f4af415a1f7c4fd36cb00400732f86754ee3`。NautilusTrader 锁定 `663695d39621a249858e2e05c64b1e2035d5b803`，ctp2rs 锁定 `f5d1e3244bb1e8831742e0efbe7a707780e39261`。两者 revision 均保持原值。任务书由用户提供，保留原文件。本次实现和验收均在本机离线进行。
+
+- CB0 复核两套锁定头文件，读取原始采集快照并按市场、合约、交易日和计划阶段统计。
+- CB1 实现 `CtpBar`、canonical `DataType` 和 JSON 注册/回读，公开入口位于 `market_data`。
+- CB2–CB3 扩展当前窗口和订阅生命周期。标准与扩展共享 series。实际接纳的最后观察决定 OI，合法零保留；末值无效保留合格标准 Bar。收线失败不触发重复发送。
+- CB4 实现只读批准历史、原生请求/终止、可选 Arrow/Catalog、策略预热的 Core 测试和 BacktestEngine 撮合探针。
+- CB5 增量扩展 GM/WH6 及真实 replay 审计。生产履约范围仍以已批准的来源覆盖为准。
+
+### 实际源证据
+
+锁定 SDK 6.7.13 / 6.7.11 均声明 `CThostFtdcDepthMarketDataField.OpenInterest` 为 `TThostFtdcLargeVolumeType`（`double`）。MD callback 用原有 finite 转换。较新的采集器以字符串保存 SDK 原值，可以区分有限哨兵、非有限值与缺字段。旧采集格式未包含 `OpenInterest` 时只能记字段缺失。采集中的空 `ExchangeID` 使用同一库存中唯一的原生合约定义校对，证据来源单列。
+
+本次 `native-open-interest` 审计 21 份带 MD 的本地文件、123,198 帧、79 个路径/合约/交易日/阶段分组。原始分组、来源 SHA256、时间范围及有效性在 `/tmp/ctpbar-evidence/source-audit/native.json`。已识别来源分布如下。
+
+| 来源 | SHFE | DCE | CZCE | INE | CFFEX | GFEX |
+|---|---:|---:|---:|---:|---:|---:|
+| SimNow simulation 6.7.13 合法正整数 | 33190 | 31645 | 21732 | 17535 | 11239 | 6298 |
+| 旧 SimNow 6.7.13 缺字段 | 96 | 108 | 45 | 57 | 94 | 38 |
+| TTS API 测试环境 6.7.11 缺字段 | 16 | — | — | — | — | — |
+| 未标注 SDK 的独立采集合法正整数 | 343 | 258 | 108 | 169 | 174 | 53 |
+
+原始记录中正整数 122,744 帧，缺字段 454 帧。竞价撮合 6 帧、连续 121,601 帧、阶段截止 13 帧、盘后 12 帧、其他非交易阶段 1,112 帧的 OI 为正整数。缺字段记录中 95 帧落在计划连续时段、359 帧落在其他非交易阶段。该样本没有观察到真实零、DBL_MAX、负数、小数、非有限值或超范围。来源记录不能证明其他行情连接、合约或阶段都有效。
+
+RB2701 交易日 2026-12-16，GM `position` 与 WH6 `open_interest` 的盘内实际重叠 225 根分钟及 1 根日线全部相等，OHLCV 在这些行也全部相等。全日计划的其他 120 分钟缺 WH6 对照或未获源覆盖。批准完整性和日终最终性仍须独立证据。逐行标签、原始值及 SHA256 在 `/tmp/ctpbar-evidence/vendor-comparable`。
+
+### Rust 消费及复跑
+
+可运行的策略消费路径在 `src/data/history_tests.rs`。测试内显式注册 `client_id`，先订阅，再请求本地历史，在终止前有界缓存实时事件。测试验证了手工指标入口和自动指标入口的序列一致性。添加 `native-indicator-probe` 时，同一测试使用 Nautilus EMA。仅 CtpBar topic 的策略应依靠独立覆盖证据判断稀疏窗口和扩展缺口。
+
+在仓库根目录设置以下环境。各 SDK 独立执行。
+
+```bash
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
+export RUSTFLAGS='-D warnings'
+export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+export NAUTILUS_LOG='stdout=Warn;is_colored=false'
+unset CTP_API_INCLUDE_DIR
+
+cargo test --locked --offline --no-default-features
+cargo test --locked --offline --no-default-features --features ctp
+cargo test --locked --offline --no-default-features --features openctp
+cargo test --locked --offline --no-default-features --features arrow --lib
+cargo test --locked --offline --no-default-features --features ctp,arrow --lib
+cargo test --locked --offline --no-default-features --features openctp,arrow --lib
+cargo test --locked --offline --no-default-features --features ctp,native-indicator-probe --lib ctp_bar_core
+```
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --offline --manifest-path tools/market-replay/Cargo.toml
+target/debug/nautilus-ctp-market-replay ctp-bar-custom-only
+target/debug/nautilus-ctp-market-replay ctp-bar-paired
+
+proof="$(mktemp -d /tmp/ctpbar-rerun.XXXXXX)"
+samples=test_data/local/evidence
+metadata="$samples/captures/simnow/run-1797305980276858727-5/events.jsonl"
+capture="$samples/captures/simnow/run-1797397310034017870-71628/events.jsonl"
+target/debug/nautilus-ctp-market-replay recorded "$capture" "$metadata" rb2701 \
+    "$proof/native.csv" --daily --open-interest
+target/debug/nautilus-ctp-market-replay recorded "$capture" "$metadata" rb2701 \
+    "$proof/custom-demand.csv" --daily --open-interest-only
+cmp "$proof/native.csv" "$proof/custom-demand.csv"
+python3 tools/goldminer/history_bars.py native-open-interest \
+    --root "$samples/captures" --out "$proof/source-audit"
+python3 tools/goldminer/history_bars.py audit --symbol SHFE.rb2701 --trading-day 2026-12-16 \
+    --instrument "$metadata" \
+    --download "$samples/validation/goldminer/bar-history-20261216-211556/download" \
+    --wh6 "$samples/validation/wh6-native-boundary-20261216.qo6ze4ta/csv/rb2701" \
+    --native-replay "$proof/native.csv" --out "$proof/vendor-comparable"
+python3 -m unittest discover -s tools/goldminer -p test_history_bars.py
+
+RUSTFLAGS='-D warnings' bash tests/regression/run-ctp-bar-benchmark.sh "$proof/benchmark"
+```
+
+完整项目脚本要求已提交的干净工作树。满足该门禁后，以同一离线环境执行 `bash test.sh --full` 和 `bash test.sh --full --release`。固定 RB 50 行 oracle 使用 `tests/regression/accept-native-rb2701.py`，需提供已完成的合约查询和任务脚本列出的三个旧时段原始采集，或通过 `--ordinary-capture`、`--opening-capture`、`--closing-capture` 传入这些文件的本机路径。
+
+```bash
+python3 tests/regression/accept-native-rb2701.py --release \
+    --instrument-capture "$metadata" --output "$proof/fixed-rb50"
+for family in ctp openctp; do
+    python3 -u tests/regression/run-native-command-fixture.py --family "$family"
+done
+```
+
+### 原生回放及模拟撮合
+
+2026-12-16 RB2701 已录制下午时段回放读入 7,902 帧，进入 1m 窗口规则的观察 7,899 次，OI 无缺口。发布 90 根标准分钟 Bar 和 90 根同源 CtpBar，成交量计量一次，共 24,332 手。标准-only 与双订阅的 118 行标准输出逐字段一致。扩展-only 与双订阅的 CSV 字节一致，均有 118 个标准及扩展配对，覆盖 1m、5m、15m、30m、1h。每个扩展回调按 BarType 核对 Core 已缓存的标准投影，回调总数与适配器诊断对账。90 根分钟与独立 WH6 的 OHLCV 逐项对照 90/90，末 OI 和 GM、WH6 各 90/90 一致。其余 255 个计划分钟和 1 根日线缺原生重叠。原生下午记录无完整日线覆盖，日线关闭量为 0，覆盖门禁归入 24,332 手不可发布量。扩展-only 及双订阅复验日志和逐根对照在 `/tmp/ctpbar-evidence/final-debug-modes.jnHcvm`。
+
+固定旧 RB oracle 命令实际退出 2，首先缺少 `test_data/local/evidence/validation/simnow-058-rb2701-20261203/events.jsonl`。本次新时段参考对照独立保存于 `/tmp/ctpbar-evidence/native-1216-ohlcv.csv` 与 `/tmp/ctpbar-evidence/vendor-native-final`。这批回放的虚拟发布延迟 P50 916.19 ms、P99 2000 ms，按回放收线时钟与窗口结束时间计算。
+
+同一原生采集的 2026-12-16 DCE 盘后记录显示，`m2701` 在 15:00:00 首次出现有效收盘价时 OI 714,850，15:31:11 为 701,172。`y2709` 在 15:02:54.500 首次出现有效收盘和结算价时 OI 84,266，15:31:11 为 84,251。实测支持保留日线最终性门禁。
+
+独立 BacktestEngine 测例中，只有 CustomData 时策略收到一次 CtpBar，模拟成交 0 笔。配对流收到一次标准 Bar 和一次 CtpBar，顺序为 Bar → CtpBar，模拟成交 1 笔。两种运行均以虚拟时间截止，后一窗口在截止后不可见。JSON 通过两个独立回放进程的写入和注册回读测例。
+
+```bash
+target/debug/nautilus-ctp-market-replay ctp-bar-json-write "$proof/ctp-bar.json"
+target/debug/nautilus-ctp-market-replay ctp-bar-json-read "$proof/ctp-bar.json"
+target/debug/nautilus-ctp-market-replay ctp-bar-driver
+python3 tests/regression/compare-rb2701-minute-bars.py "$proof/native.csv" \
+    "$samples/validation/wh6-native-boundary-20261216.qo6ze4ta/csv/rb2701/rb2701_min1.csv" \
+    "$proof/native-ohlcv.csv" --from-end '2026-12-16T13:31:00+08:00' \
+    --through-end '2026-12-16T15:00:00+08:00'
+```
+
+### CB0–CB5 阶段
+
+| 阶段 | 判定 | 交付 |
+|---|---|---|
+| CB0 | DEFERRED | 两套 SDK 与本机六所记录完成审计，完整日线和未采阶段缺证据。 |
+| CB1 | PASS | SDK-free 公共模型、精确 OI、身份和独立 JSON。 |
+| CB2 | PASS | 原生事实进入同一窗口，按最后一个被接纳的观察投影。 |
+| CB3 | BLOCKED | 共享订阅、Live/Replay 和真实 Core Cache 已验，原生 EMA 证据受离线依赖限制。 |
+| CB4 | DEFERRED | 本地历史请求、预热状态和失败路径、Arrow/Catalog 以及模拟撮合已实测，内置 EMA 与真实完整生产历史仍需证据。 |
+| CB5 | DEFERRED | 新原生样本、GM/WH6 对照及 Release 四组已测，固定旧 oracle 与完整原生/长跑性能矩阵仍未闭合。 |
+
+### CB00–CB16 判定
+
+以下判定适用于指定离线输入及锁定 Core。带生产覆盖或外部证据条件的项目按各自证据判定。
+
+| 项 | 判定 | 实测或剩余证据 |
+|---|---|---|
+| CB00 | DEFERRED | 两套 SDK 声明已核对。六所原始源审计、新旧序列化边界与两个 RB 回放窗口证据已取得。完整产品/阶段覆盖和直接日线 OI 仍缺记录。 |
+| CB01 | PASS | SDK-free 模型、必填整数精度 OI、精确投影、canonical identity、独立写入和注册回读均已验证。 |
+| CB02 | PASS | 正整数、合法零、范围边界、负数、小数、NaN、无穷及 DBL_MAX 均有确定用例。 |
+| CB03 | PASS | NoTrade 更新 LAST；中间缺失后恢复，末值缺失留下标准 Bar，扩展缺口单列。 |
+| CB04 | PASS | 空窗不发布，跨窗口和 pending FIFO 末值各自归属。原生 RB2709 低成交夜盘追加覆盖。 |
+| CB05 | PASS | 双 SDK 离线回归覆盖半秒、竞价、阶段收盘、夜盘、覆盖/断开、FIFO 和溢出。固定旧 RB oracle 仍受外部记录限制，见 CB13。 |
+| CB06 | PASS | 共享 series/native intent、单订阅与重复命令、附着/退订及 Core 多 actor 引用路径。标准与自定义的最后一个需求才释放。 |
+| CB07 | PASS | 三种非空组合、顺序、同源投影、单次计量、扩展缺口和关闭 receiver 的行为均有用例。 |
+| CB08 | PASS | 相同输入及 cutoff 下 worker/replay 产物和诊断一致，既有 stop/restart 测例通过。 |
+| CB09 | BLOCKED | 真实 Core 缓存、回调及自动/手工指标调用入口已验证。内置 EMA 探针遇离线 registry 缺少 `arraydeque 0.5.1`。 |
+| CB10 | PASS | 独立 JSON 进程、原生 Arrow、Parquet Catalog 实际回读，两个 BarType 分区严格往返。缺列、可空旧 schema、空值和非法 OI 测例。 |
+| CB11 | PASS | 实际模拟交易所 Custom-only 0 笔、配对 1 笔。ReplayDriver 在相同策略探针中有两种事件与缓存，模拟交易所拒绝并报告 `No market`。 |
+| CB12 | PASS | 现有合成 1m/日/父窗逐字段回归，直接父窗稀疏反例及按最终标准子窗的派生 LAST/缺口验证。生产日线最终性须另行验证。 |
+| CB13 | DEFERRED | 实际新原生 RB 90 根和 GM/WH6 匹配；固定旧 50 行 oracle 缺原始采集输入，独立原生日线缺全日覆盖。 |
+| CB14 | DEFERRED | Release A/B/C/D、标准路径长跑和扩展长跑见性能实测。完整多合约原生负载和历史查询与行情并发仍待测。 |
+| CB15 | PASS | 锁定 DataActor → DataEngine → 本地批准文件 → 1m/1d 两类回调与终止；最近 N、范围、合法空窗、缺 OI、未覆盖、未来过滤和清理已分层验证。生产来源批准是独立步骤。 |
+| CB16 | BLOCKED | 数量/覆盖终止、实时缓冲有界、顺序去重/接缝与失败未 Ready 已验证。独立内置 EMA 等价性依赖 CB09。 |
+
+### 命令结果和门禁
+
+Rust 验证锁定依赖并离线运行，直接执行的 Cargo 命令采用 `--locked --offline`，原有 fixture 子进程通过 `CARGO_NET_OFFLINE=true` 继承离线设置。Rust 编译使用 `RUSTFLAGS='-D warnings'`。新增可选依赖首次解析走 `cargo check --offline --no-default-features --features arrow`。Cargo 原有包版本均保留。NautilusTrader 与 ctp2rs revision 未改变。
+
+`bash test.sh --full` / `bash test.sh --full --release` 均执行并退出 2，脚本报告 `Tracked source must be clean`。当前改动留在工作树。独立 Rust 回归、fixture、真实回放、存储、撮合及 Release 对照继续执行。项目布局与 Goldminer Python 测试独立执行。日志目录为 `/tmp/ctpbar-evidence`。
+
+内置指标专用命令退出 101，Cargo 在离线环境报告 `failed to download arraydeque v0.5.1`。固定 50 行 oracle 退出 2，缺原始录制。
+
+RB2709 补充试验中，整份 2026-12-16 夜盘记录带断线，整份 replay 退出 1。截取首次主连接断开前的原样连续前缀重新运行，退出 0。输入 10,166 帧，1m 接纳观察 10,164 次，发布标准 Bar / CtpBar 各 21 根，合计 48 手，OI 缺口 0。该次 Debug 全进程测得 10.10 s、最大 RSS 50,596 KiB。完整输入 SHA256 为 `58c087895a72f54e1be5623b9ae0578b250ed21737e5fcee1f188e531dd03649`，连续前缀 SHA256 为 `bb59973dbb59739cc1d1cc2f666b1f54001c5b906e92cb73de073a95925dd892`。
+
+### 性能方法和首次结果
+
+Release CTP 6.7.13，锁定 Rust 1.100.1，测试 allocator 为 mimalloc，固定 CPU。A 从 `bb82f4a` 的独立归档编译，仅接入可比测量代码及实际已传递依赖的 DataEngine。B 为新标准-only，C 为新扩展-only，D 为新双订阅。每个固定输入包含 3,600 帧和 60 个窗口，末 OI 无效的窗口为 6 个。C 和 D 各产生 60 个标准、54 个自定义事件。定时和 allocator 编译分别执行。计时组每 profile 每层 12 个样本，A/候选执行顺序交替。分层以直接同步 DataEngine 应用与聚合 sink 为边界，涵盖 Core 内存 Cache 的真实写入。
+
+首次 A/B 测量中，聚合路径吞吐中位数从 809,674 降至 715,238 帧/秒；应用 Core 后从 796,261 降至 697,605 帧/秒。单帧中位数变化约 +3%，吞吐样本跨度较宽。A 到 B 的摄入分配保持每 3,600 帧一次，首次窗口存储申请从 672 到 736 B。B 的收线分配与 A 一致。首次 C/D 聚合收线各产生 540 次、37,152 B 分配，应用 Core 后各产生 1,525 次、102,936 B 分配。定位到 canonical `DataType` 的 owned metadata 被逐输出克隆后，改用锁定 Nautilus 提供的共享 `Params` 并在订阅入口缓存 canonical 对象。
+
+既有 Release 标准路径 soak A/B 各运行 12 合约 × 20 个业务日，864,240 帧，通过。两组每 series 最大 pending 均为 2，总保留容量均为 240。第 20 日末 RSS 分别为 21,868 / 29,924 KiB，进程 HWM 分别为 22,172 / 30,332 KiB，两组生命周期 soak 均退出 0。进程 RSS 包含可执行文件及运行时，当前记录不能归因到某个字段。
+
+最终标准路径 Release 复跑退出 0，耗时 7.79 s，第 20 日末 RSS 为 30,728 KiB，HWM 为 31,140 KiB。240 轮订阅生命周期及既有投影计时/分配探针均退出 0。扩展路径增加 12 合约 × 20 个合成业务日 × 5 周期的双订阅长跑，含 864,240 帧、14,880 个扩展及 4,080 个窗口末 OI 缺口。实际 Core Cache 对每条标准和自定义 series 检查最多保留 32 条，同时关闭的各周期逐条核对 LAST 和标准投影。Debug 和 Release 均退出 0，耗时分别为 128.82 s 和 9.06 s。每组最大 pending 为 2，保留容量 240。Release 末 RSS 37,924 KiB，HWM 38,360 KiB。日志为 `release-final-soak_data_projection_state.log`、`release-final-soak_data_subscription_lifecycle.log`、`debug-extension-soak.log` 和 `final-extension-soak.log`。
+
+本地批准历史索引以 30,000 条已载入的窗口，按数量限制分别测量 2,000 次请求。单次查询在只读 provider 边界计时，范围查找、可见性检查及返回数据构造均计入。具体复跑命令如下。
+
+```bash
+cargo test --locked --offline --release --no-default-features --features ctp --lib \
+    benchmark_approved_history_queries -- --ignored --nocapture --test-threads=1
+cargo test --locked --offline --release --no-default-features --features ctp --lib \
+    soak_data_projection_state -- --ignored --nocapture --test-threads=1
+cargo test --locked --offline --release --no-default-features --features ctp --lib \
+    soak_ctp_bar_projection_state -- --ignored --nocapture --test-threads=1
+cargo test --locked --offline --release --no-default-features --features ctp --lib \
+    soak_data_subscription_lifecycle -- --ignored --nocapture --test-threads=1
+```
+
+共享参数优化后复测如下。吞吐为每组 12 个样本的中位数。延迟为每个样本计算 P50/P99 后取中位数，单位 ns。
+
+| 层 | 组 | 帧/秒 | 帧处理 P50/P99 | 收线与发布 P50/P99 | 收线分配次数/字节 |
+|---|---|---:|---:|---:|---:|
+| 聚合 | A | 775,877 | 1049 / 2692 | 100 / 464 | 0 / 0 |
+| 聚合 | B | 807,153 | 1074 / 1557 | 156 / 453 | 0 / 0 |
+| 聚合 | C | 809,902 | 1081 / 1205 | 382 / 754 | 216 / 19,980 |
+| 聚合 | D | 787,846 | 1072 / 1217 | 385 / 785 | 216 / 19,980 |
+| Core | A | 838,240 | 1052 / 1361 | 372 / 1254 | 2 / 5556 |
+| Core | B | 810,172 | 1082 / 1604 | 400 / 1348 | 2 / 5556 |
+| Core | C | 788,809 | 1068 / 2136 | 1037 / 3432 | 547 / 51,102 |
+| Core | D | 799,083 | 1072 / 1367 | 1032 / 2797 | 547 / 51,102 |
+
+B 对 A 的复测吞吐变化为聚合 +4.0%、Core −3.3%，帧处理 P50 分别增加 2.4% 和 2.9%。初测与复测的吞吐差异方向和幅度存在波动，复测单组最低样本从 43,873 至 770,816 帧/秒不等。现有样本支持量化热路径和收线成本，生产环境吞吐结论仍待更长的隔离负载。C/D 聚合收线分配由 540 降至 216 次，每合格扩展平均 4 次，分别对应 Nautilus 拥有的身份字符串与一次 payload Arc。实际 Core 含 Cache 的收线分配降至 547 次。标准-only 的收线分配保持与 A 相同，摄入阶段仍为每 3,600 帧一次分配。
+
+四组的最大 pending 为 2。Core 模式标准缓存均为 32 条，C/D 的自定义缓存各 32 条，A/B 自定义缓存为 0。复测进程 RSS 中位数，A Core 32,052 KiB、B Core 40,696 KiB、C/D Core 41,160 / 41,176 KiB。样本日志和机器环境位于 `/tmp/ctpbar-evidence/benchmark-final` 与 `/tmp/ctpbar-evidence/benchmark-shared-params`，两次的分配、计时和 A/B long-soak 日志分开保存。
+
+单线程 provider 独立查询首轮 P50/P99（ns），limit 1 的标准/扩展为 166/227 和 232/292，limit 32 为 323/374 和 1,655/3,035，limit 500 为 5,290/5,894 和 23,063/41,076。指标覆盖从内存批准索引取得 records 的成本。读取文件、Core 调度、并发行情影响和 native 端到端对照仍有独立验收缺口。
+
+固定 CPU 的第二轮 provider 复测 P50/P99（ns），limit 1 的标准/扩展为 1,263/2,661 和 1,213/2,966，limit 32 为 1,298/1,644 和 5,750/10,885，limit 500 为 15,239/27,616 和 30,084/54,409。两轮均退出 0，测试总墙钟时间从 0.08 s 到 57.27 s，表明小样本易受进程调度影响。原始日志为 `history-benchmark.log` 和 `benchmark-shared-params/history.log`。
+
+第三轮直接执行 Release 测试构件并采样进程峰值，退出 0。30,000 窗测试进程峰值 RSS 59,632 KiB，统计涵盖输入构造、索引装载和查询。limit 500 的标准/扩展 P50/P99 为 6,104/8,448 和 26,404/36,630 ns。进程 RSS 包含整个测试构件及运行时。命令测量记录在 `history-provider-resource.time` 与 `history-provider-resource.log`。
+
+### 原生录制 Release A/B/C/D
+
+固定 CPU 7，使用同一份 RB2701 下午原生记录，7,902 帧，使用回放工具默认分配器。A 以 `bb82f4a` 原始归档构建，仅在工具入口加 `engine.run` 墙钟测量。B、C、D 共用一个候选构件。C 仅发出 CtpBar 订阅命令，通过标准 Bar topic 旁听 Core 标准发布。C、D 的回调均核对 Core Cache。每组交错执行 4 次，分别保存构件摘要、命令退出码、CSV、墙钟结果和全进程峰值 RSS。
+
+| 组 | `engine.run` 中位数 ms | 最小–最大 ms | 帧/秒 | 峰值 RSS 中位数 KiB |
+|---|---:|---:|---:|---:|
+| A | 48.856 | 44.942–54.054 | 161,741 | 31,024 |
+| B | 47.944 | 43.939–52.958 | 164,817 | 31,446 |
+| C | 48.932 | 47.807–53.284 | 161,489 | 31,922 |
+| D | 51.723 | 45.180–55.772 | 152,775 | 32,038 |
+
+构建、16 次运行及产物对账均退出 0。四组 118 根标准 Bar 逐字段一致，C/D 各 118 根 CtpBar，扩展包含 90 根分钟 Bar。B 对 A 的墙钟中位数下降 1.9%，C 增加 0.2%，D 增加 5.9%。样本区间重叠，单合约四次回放没有给出可复验的生产延迟阈值。计时包括 Core 回放调度、Cache、策略回调及其校验开销。全进程峰值包含原始文件读取与 CSV 导出。此项不测逐帧分配或延迟百分位，合成分层测量见上表。
+
+本机证据为 `/tmp/ctpbar-evidence/native-profiles`、`native-profiles-summary.log` 和 `native-profiles.exit`。可用新目录复跑同一采集及两份源码构件。
+
+```bash
+CTP_BAR_RECORDED_OUT="$proof/release-recorded" \
+    bash /tmp/ctpbar-evidence/run-native-profiles.sh
+```
+
+### 最终源码测试记录
+
+下表记录最终源码的库测试和独立探针结果。Cargo 命令均采用上述离线环境及 `--locked --offline`。
+
+| 执行 | 退出码 | 结果及日志 |
+|---|---:|---|
+| `cargo test --no-default-features` | 0 | 无 SDK 库 26、Calendar 12、撮合 fixture 5、integration 22，均通过，`current-full-none.log`。 |
+| `cargo test --no-default-features --features ctp` | 0 | 最终复跑 556 通过、19 ignored，`post-soak-ctp.log`。 |
+| `cargo test --no-default-features --features openctp` | 0 | 最终复跑 556 通过、19 ignored，`post-soak-openctp.log`。 |
+| `cargo test --no-default-features --features ctp --lib` | 0 | 512 通过，17 ignored，`current-ctp.log`。 |
+| `cargo test --no-default-features --features openctp --lib` | 0 | 512 通过，17 ignored，`current-openctp.log`。 |
+| `cargo test --no-default-features --features arrow --lib` | 0 | 27 通过，1 ignored，`current-arrow.log`。 |
+| `cargo test --no-default-features --features ctp,arrow --lib` | 0 | 最终复跑 513 通过、18 ignored，`post-soak-ctp,arrow.log`。 |
+| `cargo test --no-default-features --features openctp,arrow --lib` | 0 | 最终复跑 513 通过、18 ignored，`post-soak-openctp,arrow.log`。 |
+| `cargo run --manifest-path tests/core-consumers/Cargo.toml --bin market-consumers -- /tmp/ctpbar-evidence/market-consumers.json` | 0 | 锁定 Core consumer 探针通过，`core-consumers.log`。 |
+| `cargo build --manifest-path tools/market-replay/Cargo.toml` 和上述三种撮合、JSON 两进程、RB2701 原生回放 | 0 | 优化后的原生 CSV 与首轮文件字节一致，`current-replay-build.log`、`current-ctp-bar-*.log`、`current-json-*.log`、`current-native-1216.log`。 |
+| 双 SDK MD login timeout、projection recovery、LiveNode recovery 本地 SDK fixture | 0 | 六项通过，`fixture-status.tsv` 和对应 `*-fixture.native.log`。 |
+| 双 SDK Provider lifecycle、discovery 本地 SDK fixture | 0 | 每套二项均通过最终隔离跑；首轮 CTP discovery 受不同 feature 共用 example 执行路径影响退出 1，使用 Cargo 实际构件路径复跑通过，`provider-isolated-status.tsv`。 |
+| 双 SDK `cargo test --example node_data_tester instrument_capture::tests::` | 0 | 两套分别 3/3，`retained-instrument-capture-{ctp,openctp}.log`。 |
+| `python3 -u tests/regression/run-native-command-fixture.py --family ctp` | 1 → 0 | 首轮 `startup-hosted-stop` 报 SDK Release 超时，固定 CPU 0–3 后重跑整组通过。六组单独的启动、中止、超时、回报和生命周期回归各退出 0。详见 `retained-trader-status.tsv`、`ctp-retained-commands.log`、`ctp-retained-commands-retry.log`。 |
+| `python3 -u tests/regression/run-native-command-fixture.py --family openctp` | 1，续跑 0 | 首轮执行到 `cancel-retry` 时，子进程启动对账超时并退出 101。该场景固定 CPU 4–6 隔离复跑退出 0；从该场景按原有断言跑到组末也退出 0。六组独立启动、中止、超时、回报和生命周期回归各退出 0。详见 `retained-trader-status.tsv`、`openctp-retained-*.log` 和本机续跑入口 `/tmp/ctpbar-evidence/resume-openctp-native.py`。 |
+| 双 SDK `python3 -u tests/regression/run-native-command-fixture.py --family FAMILY --persistence` | 0 | 隔离 Redis 上的两进程恢复，两套均通过，`retained-core-persistence-{ctp,openctp}.log`。 |
+| `cargo test --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1` | 0 | 1 通过，`retained-calendar-release.log`。 |
+| 原有合成 Replay、all-projections、multi-load 12 和原有 storage 两进程 | 0 | `replay-{synthetic,all-projections,multi-load}.log`、`storage-{read,write}.log`。 |
+| `python3 -m unittest discover -s tools/goldminer -p test_history_bars.py` | 0 | 7 通过，`current-goldminer.log`。 |
+| `python3 -m unittest discover -s tools/goldminer` | 0 | 基准和候选各执行 97 项，均有 96 通过、1 跳过，`goldminer-full-base.log`、`goldminer-full-candidate.log`。 |
+| 项目布局、allocator verifier 及原有 Data Python 对照工具 | 0 | `current-layout.log`、`allocator-verifier.log`、`fixture-status.tsv`。 |
+
+复测构建保留 `Cargo.lock` 原有 355 个包的版本、来源和校验摘要，并新增 113 个可选依赖相关包条目。回放工具的 341 个原有包保持原版本、来源和校验摘要。工作树以 `bb82f4a` 交付，`main` 与 `origin/main` 跟踪引用领先 0、落后 0。主要实测日志完整性清单为 `/tmp/ctpbar-evidence/DELIVERY.sha256`。

@@ -89,9 +89,10 @@ if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
     run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1
     run calendar-benchmark cargo test --locked --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
     run data-projection-soak cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
+    run ctp-bar-projection-soak cargo test --locked --offline --release --lib 'data::tests::soak_ctp_bar_projection_state' -- --ignored --nocapture --test-threads=1
     run data-subscription-soak cargo test --locked --release --lib 'data::tests::soak_data_subscription_lifecycle' -- --ignored --nocapture --test-threads=1
 else
-    for case in data-projection-benchmark calendar-benchmark data-projection-soak data-subscription-soak; do
+    for case in data-projection-benchmark calendar-benchmark data-projection-soak ctp-bar-projection-soak data-subscription-soak; do
         defer "$case" DEFERRED_RELEASE_OPT_IN
     done
 fi
@@ -109,7 +110,17 @@ if [[ -f "$out/market-data.json" ]]; then
 else
     defer storage-read DEFERRED_WRITE_FAILED
 fi
-defer parquet-catalog-roundtrip DEFERRED_STORAGE_BACKEND
+run ctpbar-json-write cargo run --locked --offline --manifest-path "$replay" -- ctp-bar-json-write "$out/ctp-bar.json"
+if [[ -f "$out/ctp-bar.json" ]]; then
+    run ctpbar-json-read cargo run --locked --offline --manifest-path "$replay" -- ctp-bar-json-read "$out/ctp-bar.json"
+else
+    defer ctpbar-json-read DEFERRED_WRITE_FAILED
+fi
+for scenario in ctp-bar-custom-only ctp-bar-paired ctp-bar-driver; do
+    run "$scenario" cargo run --locked --offline --manifest-path "$replay" -- "$scenario"
+done
+run ctpbar-catalog-roundtrip cargo test --locked --offline --no-default-features --features arrow --lib arrow_and_catalog_preserve_canonical_partitions
+defer all-projection-parquet-catalog-roundtrip DEFERRED_STORAGE_BACKEND
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"
     failed=1

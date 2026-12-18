@@ -9,6 +9,8 @@
 | [development](development/README.md) | 开发规则、SDK、依赖与运行环境 |
 | [testing](testing/README.md) | 长期测试入口、阶段门禁、性能证据和历史索引 |
 
+持仓量 Bar 的设计及实测入口见 [CtpBar 验收](testing/data-acceptance.md#ctpbar-离线实施与验收)。
+
 ## 阅读顺序
 
 1. 先读 [最高开发原则](development/ctp-adapter-development.md)、[领域原则](architecture/ctp-domain-refactoring.md) 与 [总实现规范](architecture/ctp-refactoring-implementation.md)。先确定 Nautilus 消费者及其契约，再研究 CTP 外部事实和约束；当前实现与 checkpoint 不得反过来定义目标。

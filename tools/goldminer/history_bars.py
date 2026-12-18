@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """First-scope RB native GM bar evidence; no Tick synthesis or production publication."""
 import argparse
+import csv
 import json
 import os
 import sys
-from collections import Counter
-from datetime import date, datetime, time
+from collections import Counter, defaultdict
+from functools import lru_cache
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 from pathlib import Path
 
@@ -135,37 +138,143 @@ def ohlcv(row, tick):
     return v
 
 
+def interest(value, maximum=Decimal("18446744073")):
+    if value is None or value == "":
+        return "missing", None
+    try:
+        value = Decimal(str(value))
+    except InvalidOperation:
+        return "invalid_encoding", None
+    if not value.is_finite():
+        return "nonfinite", None
+    if float(value) == sys.float_info.max:
+        return "dbl_max", None
+    if value < 0:
+        return "negative", None
+    if value != value.to_integral_value():
+        return "fractional", None
+    if value > maximum:
+        return "out_of_range", None
+    return ("zero" if value == 0 else "positive_integer"), value
+
+
+def audit_native_open_interest(root, out):
+    captures = sorted(root.rglob("events.jsonl"))
+    identities = defaultdict(set)
+    files = []
+    for path in captures:
+        contains_quotes = False
+        for line in path.open():
+            event = json.loads(line)
+            row = event.get("data")
+            if not isinstance(row, dict):
+                continue
+            if event["kind"] == "instrument" and event.get("error_id") in (None, 0):
+                if row.get("InstrumentID") and row.get("ExchangeID"):
+                    identities[row["InstrumentID"]].add(row["ExchangeID"])
+            if event["kind"] == "quote_snapshot" and event.get("domain") in (None, "MD"):
+                contains_quotes = True
+        if contains_quotes:
+            files.append(path)
+
+    @lru_cache
+    def phases(exchange, symbol, day):
+        try:
+            return gm.plans(f"{exchange}.{symbol}", day)[day]
+        except (ValueError, FileNotFoundError, KeyError):
+            return ()
+
+    counts = defaultdict(Counter)
+    time_ranges = {}
+    inputs = {}
+    for path in files:
+        request = path.with_name("capture-request.json")
+        if not request.is_file():
+            request = path.with_name("summary.json")
+        provenance = json.loads(request.read_text()) if request.is_file() else {}
+        environment = provenance.get("environment", "unknown")
+        sdk = provenance.get("sdk_version", "unknown")
+        key = str(path)
+        inputs[key] = {"sha256": gm.sha(path), "sdk_version": sdk, "environment": environment}
+        for line in path.open():
+            event = json.loads(line)
+            row = event.get("data")
+            if event["kind"] != "quote_snapshot" or event.get("domain") not in (None, "MD") or not isinstance(row, dict):
+                continue
+            symbol = row.get("InstrumentID", "")
+            markets = identities[symbol]
+            exchange = row.get("ExchangeID")
+            identity = "raw_exchange"
+            if not exchange:
+                exchange = next(iter(markets)) if len(markets) == 1 else "unknown"
+                identity = "local_definition" if exchange != "unknown" else "unknown"
+            day = row.get("TradingDay", "")
+            phase = "unknown_calendar_or_time"
+            try:
+                stamp = datetime.strptime(f"{row['ActionDay']} {row['UpdateTime']}", "%Y%m%d %H:%M:%S").replace(tzinfo=gm.TZ)
+                stamp += timedelta(milliseconds=row["UpdateMillisec"])
+                plan = phases(exchange, symbol, datetime.strptime(day, "%Y%m%d").date())
+                if plan:
+                    phase = next(("phase_close" for _, end, name in plan if stamp == end and name == "continuous"),
+                        next((name for start, end, name in plan if start <= stamp < end),
+                             "post_close" if stamp > plan[-1][1] else "outside_session"))
+            except (ValueError, TypeError, KeyError):
+                stamp = None
+            bucket = (key, exchange, identity, symbol, day, phase)
+            counts[bucket][interest(row.get("OpenInterest"))[0]] += 1
+            if stamp is not None:
+                low, high = time_ranges.get(bucket, (stamp, stamp))
+                time_ranges[bucket] = (min(low, stamp), max(high, stamp))
+    rows = []
+    totals = defaultdict(Counter)
+    for bucket, classes in sorted(counts.items()):
+        path, exchange, identity, symbol, day, phase = bucket
+        rows.append(dict(path=path, exchange=exchange, exchange_evidence=identity, symbol=symbol,
+                         trading_day=day, phase=phase, source_time=time_ranges.get(bucket),
+                         frames=sum(classes.values()), classes=classes))
+        totals[(inputs[path]["environment"], inputs[path]["sdk_version"], exchange)].update(classes)
+    summary = [{"environment": env, "sdk_version": sdk, "exchange": market, "classes": classes}
+               for (env, sdk, market), classes in sorted(totals.items())]
+    out.mkdir(parents=True, exist_ok=False)
+    gm.write_json(out / "native.json", {"inputs": inputs, "groups": rows, "summary": summary})
+    print(json.dumps(summary, indent=2))
+    return bool(rows)
+
+
 def group(index, key, row):
     index.setdefault(key, []).append(row)
 
 
-def compare_key(left, right):
+def compare_key(left, right, left_source="gm", right_source="wh6"):
     if len(left) > 1 and any(x != left[0] for x in left[1:]):
-        return "gm_conflict", []
+        return f"{left_source}_conflict", []
     if len(right) > 1 and any(x != right[0] for x in right[1:]):
-        return "wh6_conflict", []
+        return f"{right_source}_conflict", []
     if len(left) > 1:  # Vendor rows are not deduplicated even if identical.
-        return "gm_duplicate", []
+        return f"{left_source}_duplicate", []
     if not left or not right:
         return ("both_absent" if not left and not right else
-                "missing_gm" if not left else "missing_wh6"), []
+                f"missing_{left_source}" if not left else f"missing_{right_source}"), []
     diff = [k for k,a,b in zip(gm.FIELDS,left[0],right[0]) if a != b]
     return ("different" if diff else "match"), diff
 
 
-def audit(symbol, day, instrument, downloaded, wh6, out):
+def audit(symbol, day, instrument, downloaded, wh6, out, native=None):
     paths = input_paths(instrument, day)
     paths["manifest"] = downloaded / "manifest.json"
+    if native is not None:
+        paths["native_replay"] = native
     initial = hashes(paths)
     m = json.loads(paths["manifest"].read_text())
     phases, windows, facts = scope(symbol, day, instrument)
     if (m["schema_version"] != 1 or m["symbol"] != symbol or m["day"] != day.isoformat()
             or m["status"] not in ("downloaded_not_validated","partial_download")
-            or m["input_sha256"] != {k:v for k,v in initial.items() if k!="manifest"}
+            or m["input_sha256"] != {k:v for k,v in initial.items() if k not in ("manifest", "native_replay")}
             or set(m["pages"]) != set(FREQUENCIES) or m["repair_authorized"] is not False):
         raise ValueError("download scope or source hashes differ")
     tick = facts[-1]
     gm_rows, refs = {f:{} for f in FREQUENCIES}, {f:{} for f in FREQUENCIES}
+    vendor_oi = {source: {f: {} for f in FREQUENCIES} for source in ("gm", "wh6")}
     labels, invalid = [], []
     expected = set(windows)
     close = windows[-1][1]
@@ -210,6 +319,7 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                         raise ValueError("daily label/coverage unresolved")
                     key = day
                 group(gm_rows[frequency],key,value)
+                group(vendor_oi["gm"][frequency], key, (eob, *interest(row.get("position"))))
             except (KeyError,TypeError,ValueError,ArithmeticError) as exc:
                 invalid.append({"source":"gm","frequency":frequency,"row":i,"reason":str(exc)})
     raw = gm.rb_symbol(symbol)
@@ -233,13 +343,37 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                     key=day
                 try:
                     group(refs[frequency],key,ohlcv(row,tick))
+                    group(vendor_oi["wh6"][frequency], key, (t, *interest(row.get("open_interest"))))
                 except (KeyError,ValueError,ArithmeticError) as exc:
                     invalid.append({"source":"wh6","file":name,"row":i,"reason":str(exc)})
+    native_rows = {f: {} for f in FREQUENCIES}
+    if native is not None:
+        with native.open(encoding="utf-8", newline="") as stream:
+            for row in csv.DictReader(stream):
+                period = row["period_minutes"]
+                if period not in ("1", "1440"):
+                    continue
+                nanoseconds = int(row["end_ns"])
+                # Windows in this 1m/1d oracle close on a whole second.
+                if nanoseconds % 10**9:
+                    raise ValueError("Non-second native window end")
+                eob = datetime.fromtimestamp(nanoseconds // 10**9, gm.TZ)
+                if period == "1":
+                    f, key = "60s", (eob - gm.MIN, eob)
+                    if key not in expected:
+                        continue
+                else:
+                    f, key = "1d", day
+                    if eob != close:
+                        continue
+                group(native_rows[f], key, (eob, ohlcv(row, tick), *interest(row["open_interest"])))
     if hashes(paths)!=initial:
         raise ValueError("input changed during audit")
-    counts, comparisons = {}, []
+    counts, oi_counts, native_counts, comparisons = {}, {}, {}, []
     for f,keys in (("60s",windows),("1d",[day])):
         counter=Counter()
+        oi_counter=Counter()
+        native_counter = {source: Counter() for source in ("gm", "wh6")}
         for key in keys:
             l,r=gm_rows[f].get(key,[]),refs[f].get(key,[])
             status,diff=compare_key(l,r)
@@ -248,9 +382,31 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
                 status = ("gm_request_failed" if "error_type" in m["pages"][f]
                           else "coverage_unproven")
             counter[status]+=1
+            gm_oi, wh6_oi = (vendor_oi[source][f].get(key, []) for source in ("gm", "wh6"))
+            if len(gm_oi) != 1 or len(wh6_oi) != 1 or gm_oi[0][2] is None or wh6_oi[0][2] is None:
+                oi_status = "missing_or_uncomparable"
+            else:
+                oi_status = "match" if gm_oi[0][2] == wh6_oi[0][2] else "different"
+            oi_counter[oi_status] += 1
+            native_result = {}
+            for source, values, source_oi in (("gm", l, gm_oi), ("wh6", r, wh6_oi)):
+                left = native_rows[f].get(key, [])
+                ref = source_oi[0][2] if len(source_oi) == 1 else None
+                if len(left) != 1 or ref is None or left[0][3] is None:
+                    result = "missing_or_uncomparable"
+                else:
+                    result = "match" if left[0][3] == ref else "different"
+                ohlc_status, ohlc_diff = compare_key([value[1] for value in left], values, "native", source)
+                native_result[source] = {"open_interest_status": result, "ohlcv_status": ohlc_status,
+                                         "ohlcv_different_fields": ohlc_diff}
+                native_counter[source][result] += 1
             comparisons.append({"frequency":f,"key":key,"status":status,
+                                "native":native_rows[f].get(key,[]),"native_vs_reference":native_result,
+                                "open_interest_status":oi_status,"gm_oi":gm_oi,"wh6_oi":wh6_oi,
                                 "different_fields":diff,"gm":l,"wh6":r})
         counts[f]=dict(counter)
+        oi_counts[f]=dict(oi_counter)
+        native_counts[f] = native_counter
     # Direct daily and minute aggregate are separate observations.
     aggregate = {"status":"INCOMPLETE_MINUTES_OR_DAILY"}
     observed = [gm_rows["60s"][k][0] for k in windows
@@ -278,7 +434,7 @@ def audit(symbol, day, instrument, downloaded, wh6, out):
     gm.write_json(out/"labels.json",labels)
     gm.write_json(out/"invalid.json",invalid)
     report={"status":status,"symbol":symbol,"day":day,"counts":counts,
-            "invalid_rows":len(invalid),"minute_vs_daily":aggregate,"daily_labels":labels,
+            "open_interest_counts":oi_counts,"native_open_interest_counts":native_counts if native else None,"invalid_rows":len(invalid),"minute_vs_daily":aggregate,"daily_labels":labels,
             "input_sha256":initial,"tool_sha256":gm.sha(Path(__file__)),
             "historical_provider_authorized":False,"repair_authorized":False,
             "daily_finality":"NOT_ESTABLISHED","availability":"NOT_ESTABLISHED"}
@@ -299,12 +455,18 @@ def main():
         if name=="audit":
             q.add_argument("--download",required=True,type=gm.nonempty_path)
             q.add_argument("--wh6",required=True,type=gm.nonempty_path)
+            q.add_argument("--native-replay",type=gm.nonempty_path)
+    native = sub.add_parser("native-open-interest")
+    native.add_argument("--root", required=True, type=Path)
+    native.add_argument("--out", required=True, type=Path)
     a=p.parse_args()
     os.umask(0o077)
+    if a.command=="native-open-interest":
+        return 0 if audit_native_open_interest(a.root, a.out) else 1
     if a.command=="download":
         download(a.symbol,a.trading_day,a.instrument,a.out)
     else:
-        audit(a.symbol,a.trading_day,a.instrument,a.download,a.wh6,a.out)
+        audit(a.symbol,a.trading_day,a.instrument,a.download,a.wh6,a.out,a.native_replay)
     return 0
 
 

@@ -1534,6 +1534,7 @@ dependencies = [
  "nautilus-data",
  "nautilus-execution",
  "nautilus-model",
+ "nautilus-trading",
  "rust_decimal",
  "serde_json",
 ]

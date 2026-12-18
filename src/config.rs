@@ -79,6 +79,8 @@ pub struct CtpDataClientConfig {
     /// Required only when configured instruments are missing from the host cache.
     pub instrument_query: Option<CtpTraderConfig>,
     pub instrument_ids: Vec<InstrumentId>,
+    /// Optional immutable local history, explicitly loaded before client startup.
+    pub bar_history: Option<Arc<crate::market_data::CtpBarHistory>>,
     /// Per-candidate bootstrap timeout; an initial sweep can take longer.
     pub connect_timeout: Duration,
     pub market_data_mode: CtpMarketDataMode,

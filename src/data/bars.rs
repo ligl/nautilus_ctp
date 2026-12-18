@@ -109,6 +109,11 @@ impl CtpBarClosePolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CtpBarDiagnostics {
     pub published_quantity: u128,
+    pub published_bars: u64,
+    pub published_extensions: u64,
+    pub admitted_observations: u64,
+    pub invalid_oi_observations: u64,
+    pub missing_extensions: u64,
     pub pending_quantity: u128,
     pub late_quantity: u128,
     pub unallocated_quantity: u128,
@@ -149,6 +154,7 @@ struct Ohlcv {
     low: Price,
     close: Price,
     volume: u64,
+    open_interest: Option<u64>,
     // A parent must actually reach its final continuous phase.
     planned_phase_end: Option<u64>,
     early_close_at: Option<u64>,
@@ -476,6 +482,7 @@ impl BarSeries {
             opening_prefix_verified,
             mut opening_auction,
             day_extrema,
+            open_interest,
             received,
         } = observation;
         let BarWindow {
@@ -661,7 +668,10 @@ impl BarSeries {
                 BarActivity::Trade { price, .. } => Some(price),
                 BarActivity::NoTrade | BarActivity::Rebase | BarActivity::Unallocated { .. } => None,
             });
-            let Some(price) = seed else { return };
+            let Some(price) = seed else {
+                self.record_observation(open_interest);
+                return;
+            };
             debug_assert!(self.windows.back().is_none_or(|(last_end, _)| *last_end < end));
             self.windows.push_back((end, Ohlcv::new(price)));
         }
@@ -683,6 +693,7 @@ impl BarSeries {
             self.invalidate_overflow(end);
             return;
         }
+        window.open_interest = open_interest;
         window.planned_phase_end = Some(session.end);
         window.clock_deadline = clock_deadline;
         if matches!(self.period, BarPeriod::Calendar(_))
@@ -706,6 +717,12 @@ impl BarSeries {
                 window.high = window.high.max(previous_high);
             }
         }
+        self.record_observation(open_interest);
+    }
+
+    fn record_observation(&mut self, open_interest: Option<u64>) {
+        self.diagnostics.admitted_observations += 1;
+        self.diagnostics.invalid_oi_observations += u64::from(open_interest.is_none());
     }
 
     fn invalidate_current(&mut self) {
@@ -725,12 +742,24 @@ impl BarSeries {
 
     /// Eligibility is fixed at the FIFO cutoff; ts_init remains the actual
     /// publication time. A later deadline requires a new cutoff.
+    pub(super) fn record_bar(&mut self) {
+        self.diagnostics.published_bars += 1;
+    }
+
+    pub(super) fn record_extension(&mut self, published: bool) {
+        if published {
+            self.diagnostics.published_extensions += 1;
+        } else {
+            self.diagnostics.missing_extensions += 1;
+        }
+    }
+
     pub(super) fn close_at(
         &mut self,
         cutoff: UnixNanos,
         now: UnixNanos,
         instrument: &FuturesContract,
-    ) -> Result<Option<Bar>> {
+    ) -> Result<Option<(Bar, Option<u64>)>> {
         if self.deadline().is_none_or(|at| cutoff.as_u64() < at) {
             return Ok(None);
         }
@@ -774,7 +803,7 @@ impl BarSeries {
         match result {
             Ok(bar) => {
                 self.diagnostics.published_quantity += u128::from(window.volume);
-                Ok(Some(bar))
+                Ok(Some((bar, window.open_interest)))
             }
             Err(error) => {
                 self.diagnostics.invalidated_quantity += u128::from(window.volume);
@@ -807,6 +836,7 @@ impl Ohlcv {
             low: price,
             close: price,
             volume: 0,
+            open_interest: None,
             planned_phase_end: None,
             early_close_at: None,
             clock_deadline: 0,
@@ -830,7 +860,13 @@ mod tests {
             now: UnixNanos,
             instrument: &FuturesContract,
         ) -> Result<Option<Bar>> {
-            self.close_at(now, now, instrument)
+            self.close_bar_at(now, now, instrument)
+        }
+
+        pub(in crate::data) fn close_bar_at(
+            &mut self, cutoff: UnixNanos, now: UnixNanos, instrument: &FuturesContract,
+        ) -> Result<Option<Bar>> {
+            Ok(self.close_at(cutoff, now, instrument)?.map(|(bar, _)| bar))
         }
     }
 }

@@ -20,6 +20,7 @@
   | 数据类型 | 语义 |
   | --- | --- |
   | `CtpTick` | CTP 原生行情快照的 Rust 领域表示 |
+  | `CtpBar` | 同源标准 Bar 加最后被接纳的整数手持仓量，按需双发布 |
   | `QuoteTick` | 最优买卖报价 |
   | `TradeTick` | 基于可信累计成交量差与 LastPrice 的快照衍生成交 |
   | `OrderBookDepth` | 有效盘口深度 |
@@ -29,7 +30,7 @@
 - 自有交易日历与 K 线聚合，处理夜盘、业务交易日、休市间隔、跨时段窗口及稀疏行情。
 - Live 与 Replay 共享行情投影逻辑，历史回放使用虚拟时钟。
 
-CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真实逐笔成交，Bar 也不能保证还原所有交易所逐笔价格路径。Native Client 不提供历史行情查询接口；历史数据通过 Replay 接入。
+CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真实逐笔成交，Bar 也不能保证还原所有交易所逐笔价格路径。CTP SDK 无历史 Bar 查询接口。配置已批准的本地数据后，Live 与 Replay 均可响应 Nautilus 1m/1d 标准 Bar 和 CtpBar 历史请求。详见 [CtpBar 验收](docs/testing/data-acceptance.md#ctpbar-离线实施与验收)。
 
 ### Execution
 
@@ -148,7 +149,7 @@ let builder = builder.add_data_client_with_routing(
 ### Configuration
 
 - `CtpFrontConfig`：SDK 库路径、前置地址、SDK production mode。
-- `CtpDataClientConfig`：合约列表、行情凭据、可选合约查询配置、连接超时、数据源模式、交易日历。
+- `CtpDataClientConfig`：合约列表、行情凭据、可选合约查询配置、连接超时、数据源模式、交易日历、可选的已批准本地 Bar 历史。
 - `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选原生费率查询范围。不提供旧历史/费用导入配置。
 
 MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。Trader 的 SocketState 仅报告真实 front（ctp-trader-front），账户状态和交易就绪不使用虚拟 socket。

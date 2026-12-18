@@ -1,7 +1,7 @@
 //! Recorded source input. This module only converts facts and records the
 //! production bars delivered by the normal DataEngine/Actor path.
 
-use std::{collections::BTreeSet, fs::File, io::{BufRead, BufReader, BufWriter, Write}, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs::File, io::{BufRead, BufReader, BufWriter, Write}, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
@@ -16,6 +16,8 @@ use nautilus_model::{data::BarType, instruments::FuturesContract};
 use serde_json::Value;
 use std::sync::Arc;
 
+use super::BarOutputs;
+
 fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
     row[key].as_str().with_context(|| format!("Missing string {key}"))
 }
@@ -27,6 +29,7 @@ fn number(row: &Value, key: &str) -> Result<Option<f64>> {
         Some(n) => n,
         None => text(row, key)?.parse()?,
     };
+    if key == "OpenInterest" && !n.is_finite() { return Ok(None); }
     ensure!(n.is_finite(), "Nonfinite {key}");
     Ok(Some(n))
 }
@@ -141,7 +144,7 @@ fn selected_quote(event: &Value, symbol: &str) -> bool {
 
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, capture, metadata, symbol, output, options @ ..] = args else {
-        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS] [--ordinary-ms N] [--phase-end-ms N] [--daily]");
+        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS] [--ordinary-ms N] [--phase-end-ms N] [--daily] [--open-interest | --open-interest-only]");
     };
     ensure!(mode == "recorded", "Unknown replay mode");
     let mut requested = None;
@@ -149,11 +152,17 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut ordinary_ms: Option<u64> = None;
     let mut phase_end_ms: Option<u64> = None;
     let mut daily = false;
+    let mut outputs = BarOutputs::Standard;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         if option == "--daily" {
             ensure!(!daily, "Repeated --daily");
             daily = true;
+            continue;
+        }
+        if matches!(option.as_str(), "--open-interest" | "--open-interest-only") {
+            ensure!(outputs == BarOutputs::Standard, "Select one open-interest output mode");
+            outputs = if option == "--open-interest-only" { BarOutputs::Extended } else { BarOutputs::Both };
             continue;
         }
         let value = options.next().context("Missing replay option value")?;
@@ -248,13 +257,23 @@ pub fn run(args: &[String]) -> Result<()> {
         .collect::<std::result::Result<_, _>>()?;
     let policy = CtpBarClosePolicy::from_millis(ordinary_ms.unwrap_or(2000), phase_end_ms.unwrap_or(2000))?;
     eprintln!("Replay close policy: {policy:?}");
-    let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end, policy)?;
+    let (bars, extensions) = super::run(instrument, calendar, kinds.clone(), inputs, start, end,
+        (policy, outputs))?;
+    let interest: BTreeMap<_, _> = extensions.iter().map(|bar| ((bar.bar_type, bar.ts_event), bar.open_interest)).collect();
+    ensure!(interest.len() == extensions.len(), "Duplicated CtpBar replay window");
     let mut file = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
-    writeln!(file, "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns")?;
+    write!(file, "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns")?;
+    if outputs != BarOutputs::Standard { write!(file, ",open_interest")?; }
+    writeln!(file)?;
     for bar in bars {
         let index = kinds.iter().position(|kind| *kind == bar.bar_type).context("Unexpected bar type")?;
-        writeln!(file, "{},{},{},{},{},{},{},{}", periods[index].0, bar.ts_event.as_u64(),
+        write!(file, "{},{},{},{},{},{},{},{}", periods[index].0, bar.ts_event.as_u64(),
             bar.open, bar.high, bar.low, bar.close, bar.volume, bar.ts_init.as_u64())?;
+        if outputs != BarOutputs::Standard {
+            write!(file, ",")?;
+            if let Some(oi) = interest.get(&(bar.bar_type, bar.ts_event)) { write!(file, "{oi}")?; }
+        }
+        writeln!(file)?;
     }
     file.flush()?;
     Ok(())

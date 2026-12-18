@@ -1277,3 +1277,8 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 移除无现行调用方的 `shfe.py` 及其 4 项专用测试。旧入口从上期所公告生成和发布单所年度文件，相关实现可在 `8ec9a88` 查阅。现行入口由 `main.py` 从 Goldminer 采集或回放六所候选。`verify.sh` 在缺少年度文件或 `schedule.toml` 时报告具体路径并退出 1。
 
 以 `8ec9a88` 为基线，用同一份 2026-12-16 19:30 GM 归档在清理前后分别生成候选。12 份 TOML 和生成报告逐字节一致，完整候选通过 Rust 校验。分别在测试副本移除 `GFEX/2026.toml`、`GFEX/schedule.toml`，两次均退出 1 并报告缺件路径。`uv run --locked --offline python -m unittest discover -s tests -v` 25/25 通过，`cargo test --locked --offline --no-default-features --features <ctp|openctp> --test calendar` 分别通过 12/12。未运行全量回归或在线采集，未发布候选。正式发布仍须独立核验品种存续区间和特殊交易安排。
+
+
+### CtpBar 离线实现（2026-12-18）
+
+以 `bb82f4a` 为基线，当前实现接入 SDK 无关的 CtpBar、共享 Live/Replay 窗口、按需双发布、有界本地历史请求，以及可选的 Arrow/Catalog。验收状态、实际命令和完整证据见 [CB00–CB16](data-acceptance.md#ctpbar-离线实施与验收)。SHFE RB/HC/BU 的现有支持门禁及生产日线最终性约束继续适用。本次未采集在线行情。

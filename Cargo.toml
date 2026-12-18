@@ -11,6 +11,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [features]
 # Opt-in unit-test allocator instrumentation; no production allocator changes.
 hotpath-alloc = []
+native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
+arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
 # Stable SDK-family names; the ABI version is selected by ctp2rs features below.
 default = ["ctp"]
 openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
@@ -22,7 +24,12 @@ nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git
 nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-indicators = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", optional = true }
 nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", default-features = false, optional = true }
+
+arrow = { version = "60.2.0", default-features = false, optional = true }
+nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", default-features = false, features = ["arrow"], optional = true }
+nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", default-features = false, optional = true }
 
 anyhow = "1"
 async-trait = { version = "0.1", optional = true }
@@ -39,6 +46,7 @@ tokio = { version = "1", features = ["macros", "sync"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 # Test and example executables match the locked Nautilus CLI allocator.
 # Never declare a global allocator in the production adapter library.
 mimalloc = "=0.1.52"

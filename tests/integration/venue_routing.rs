@@ -52,6 +52,7 @@ fn routing_calendar() -> Arc<TradingCalendar> {
 
 fn data_config(instrument: &str) -> CtpDataClientConfig {
     CtpDataClientConfig {
+        bar_history: None,
         market_data_mode: Default::default(),
         front: CtpFrontConfig {
             library: "unused".into(),
