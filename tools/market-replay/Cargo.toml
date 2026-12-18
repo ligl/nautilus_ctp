@@ -12,10 +12,10 @@ rust_decimal = "1"
 serde_json = "1"
 jiff = { version = "0.2.42", default-features = false, features = ["std"] }
 nautilus-ctp = { path = "../.." }
-nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
-nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }

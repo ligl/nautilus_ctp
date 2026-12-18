@@ -1282,3 +1282,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 ### CtpBar 离线实现（2026-12-18）
 
 以 `bb82f4a` 为基线，当前实现接入 SDK 无关的 CtpBar、共享 Live/Replay 窗口、按需双发布、有界本地历史请求，以及可选的 Arrow/Catalog。验收状态、实际命令和完整证据见 [CB00–CB16](data-acceptance.md#ctpbar-离线实施与验收)。SHFE RB/HC/BU 的现有支持门禁及生产日线最终性约束继续适用。本次未采集在线行情。
+
+### Nautilus 0.71.0 升级（2026-12-18）
+
+以 `8678163` 为 Adapter 基线，将主工程、独立 Core 消费者和市场回放工具统一锁定至 Nautilus `930aa1a20ced4b7498718ba423657df951c94fa3`。三份锁文件的 Nautilus 来源一致，ctp2rs 锁定仍为 `f5d1e32`。兼容性边界见 [新版契约复核](../architecture/nautilus-adapter-contract-study.md#0-锁定版复核0710-930aa1a2)。
+
+项目布局检查和 `cargo check --locked --offline --all-targets --no-default-features --features ctp,arrow,native-indicator-probe` 通过。独立 Core 消费者和市场回放均通过全目标编译检查，Core 消费者 `market-consumers` 实际运行退出 0。
+
+普通离线回归无 SDK 65 项通过、2 项忽略，原厂 CTP 556 项通过、19 项忽略。原厂 `--startup-abort` 三个场景通过，覆盖 Owned 信号、Hosted 停止标志及启动对账超时后的 SDK Release。双 SDK 分别以 `<family>,native-indicator-probe` 运行 `actor_history_warmup_and_replay_share_native_cache_and_indicator_paths`，各 1 通过，确认历史/实时接缝上的原生 EMA 等价性。全量回归以干净的升级提交另行记录。

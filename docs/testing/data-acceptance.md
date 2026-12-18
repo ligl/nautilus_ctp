@@ -678,6 +678,8 @@ python3 tests/regression/compare-rb2701-minute-bars.py "$proof/native.csv" \
 | CB15 | PASS | 锁定 DataActor → DataEngine → 本地批准文件 → 1m/1d 两类回调与终止；最近 N、范围、合法空窗、缺 OI、未覆盖、未来过滤和清理已分层验证。生产来源批准是独立步骤。 |
 | CB16 | BLOCKED | 数量/覆盖终止、实时缓冲有界、顺序去重/接缝与失败未 Ready 已验证。独立内置 EMA 等价性依赖 CB09。 |
 
+2026-12-18 更新：升级至 Nautilus `930aa1a2` 后，原生 EMA 的历史预热、实时接缝及指标输入专项在 CTP 和 OpenCTP 各通过 1 项，闭合上表 CB09、CB16 的内置指标阻塞。生产来源覆盖仍按对应项目验收。见 [升级验收记录](trader-checkpoint.md#nautilus-0710-升级2026-12-18)。
+
 ### 命令结果和门禁
 
 Rust 验证锁定依赖并离线运行，直接执行的 Cargo 命令采用 `--locked --offline`，原有 fixture 子进程通过 `CARGO_NET_OFFLINE=true` 继承离线设置。Rust 编译使用 `RUSTFLAGS='-D warnings'`。新增可选依赖首次解析走 `cargo check --offline --no-default-features --features arrow`。Cargo 原有包版本均保留。NautilusTrader 与 ctp2rs revision 未改变。

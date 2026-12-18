@@ -101,9 +101,9 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 两个 SDK feature 互斥，不使用 `--all-features`。SDK family 与实际柜台环境是独立配置项，不代表交易权限。
 
-当前 Manifest 固定 NautilusTrader [0.70.0 / 663695d](https://github.com/nautechsystems/nautilus_trader/commit/663695d39621a249858e2e05c64b1e2035d5b803) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
+当前 Manifest 固定 NautilusTrader [0.71.0 / 930aa1a2](https://github.com/nautechsystems/nautilus_trader/commit/930aa1a20ced4b7498718ba423657df951c94fa3) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
 
-主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；统一离线回归在 58bada0 返回 12 项顶层 EXIT_0，[性能报告已审查](docs/testing/s-performance-review-20261210.md)。历史[升级记录](docs/development/dependency-upgrade-20261208.md)仅说明升级过程。
+当前锁定版的双 SDK、独立消费者和全量回归证据见 [Trader 检查点](docs/testing/trader-checkpoint.md#nautilus-0710-升级2026-12-18)。旧版 58bada0 的全量回归和[性能报告](docs/testing/s-performance-review-20261210.md)保留对应版本的验收记录。
 
 ```bash
 # Original CTP

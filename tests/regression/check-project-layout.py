@@ -8,7 +8,7 @@ import tomllib
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = {"nautilus_trader": "663695d39621a249858e2e05c64b1e2035d5b803"}
+PIN = {"nautilus_trader": "930aa1a20ced4b7498718ba423657df951c94fa3"}
 tracked = {s.decode() for s in subprocess.check_output(
     ["git", "ls-files", "-z"], cwd=ROOT).split(b"\0") if s}
 errors = []
