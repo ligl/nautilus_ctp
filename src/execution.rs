@@ -405,7 +405,7 @@ impl CtpExecutionClient {
         self.prepare_report_task(ReportQuery::Positions, move |batch, cache, _| {
             let ReportRows::Positions(rows) = batch.rows else { bail!("CTP unexpected position report response"); };
             reports::independent_position_reports(&rows, &batch.trading_day, batch.observed,
-                cache, account, instrument)
+                cache, account, reports::PositionReportScope::Query(instrument))
         })
     }
 

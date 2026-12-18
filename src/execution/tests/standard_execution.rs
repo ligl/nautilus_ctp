@@ -32,9 +32,15 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
     let mode = std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")?;
     let opposing = match mode.as_str() {
         "periodic" => OrderSide::Buy,
-        "periodic-gross" => OrderSide::Sell,
+        "periodic-gross" | "periodic-zero" => OrderSide::Sell,
         _ => bail!("Periodic canceled fill fixture required"),
     };
+    let closes = mode == "periodic-zero";
+    let opened_marker = if closes {
+        let marker = PathBuf::from(std::env::var("CTP_FIXTURE_PERIODIC_OPENED")?);
+        ensure!(!marker.exists(), "Periodic fixture marker must start absent");
+        Some(marker)
+    } else { None };
     let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
     let instrument = commands::tests::contract();
     let id = instrument.id();
@@ -71,21 +77,29 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
         .add_exec_client_with_routing(Some("CTP".into()),
             Box::new(crate::factories::CtpExecutionClientFactory), Box::new(config), routing)?
         .build()?;
-    let orders = [
-        (ClientOrderId::from("O-PERIODIC-PARTIAL"), "123", "73", OrderSide::Buy, 2, OrderStatus::Canceled),
-        (ClientOrderId::from("O-PERIODIC-FULL"), "124", "74", opposing, 1, OrderStatus::Filled),
+    let mut orders = vec![
+        ("O-PERIODIC-PARTIAL", "123", "73", OrderSide::Buy, 2, OrderStatus::Canceled, false),
+        ("O-PERIODIC-FULL", "124", "74", opposing, 1, OrderStatus::Filled, false),
     ];
+    if closes {
+        orders.extend([
+            ("O-PERIODIC-CLOSE-LONG", "125", "75", OrderSide::Sell, 1, OrderStatus::Filled, true),
+            ("O-PERIODIC-CLOSE-SHORT", "126", "76", OrderSide::Buy, 1, OrderStatus::Filled, true),
+        ]);
+    }
     let at = native_facts::event_time(&day, "00:00:00")?;
     let cache = node.kernel().cache();
     {
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument)?;
-        for (owner, native_venue, _, side, quantity, _) in orders {
+        for &(owner, native_venue, _, side, quantity, _, close) in &orders {
+            let owner = ClientOrderId::from(owner);
             let venue = native_facts::order_id(id, &day, native_venue)?;
+            let offset = if close { "ctp.offset=CLOSE_TODAY" } else { "ctp.offset=OPEN" };
             let mut order = OrderAny::Limit(LimitOrder::new(
                 trader, strategy, id, owner, side, Quantity::from(quantity), Price::from("3100"),
-                TimeInForce::Day, None, false, false, false, None, None, None, None, None, None,
-                None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
+                TimeInForce::Day, None, false, close, false, None, None, None, None, None, None,
+                None, None, None, None, Some(vec![offset.into()]), UUID4::new(), at,
             ));
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                 trader, strategy, id, owner, account, UUID4::new(), at, at,
@@ -106,46 +120,72 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
         let position_events = position_events.clone();
         TypedHandler::from(move |event: &PositionEvent| {
             assert_eq!((event.instrument_id(), event.account_id()), (id, account));
-            assert!(matches!(event, PositionEvent::PositionOpened(_) | PositionEvent::PositionChanged(_)));
-            position_events.set(position_events.get() + 1);
-            if position_events.get() == 2 { handle.stop(); }
+            let count = position_events.get() + 1;
+            if count <= 2 {
+                assert!(matches!(event, PositionEvent::PositionOpened(_) | PositionEvent::PositionChanged(_)));
+            } else {
+                assert!(closes && matches!(event, PositionEvent::PositionClosed(_)));
+            }
+            position_events.set(count);
+            match (count, &opened_marker) {
+                (2, Some(marker)) => std::fs::write(marker, b"both openings applied").expect("Signal fixture after openings"),
+                (2, None) | (4, Some(_)) => handle.stop(),
+                _ => {}
+            }
         })
     };
     let topic = "events.position.FIXTURE-001";
     msgbus::subscribe_position_events(topic.into(), handler.clone(), None);
     let run = tokio::time::timeout(Duration::from_secs(100), node.run_with_mode(NodeRunMode::Hosted)).await;
     msgbus::unsubscribe_position_events(topic.into(), &handler);
-    run.context("Periodic reconciliation did not apply both fills")??;
-    assert_eq!(position_events.get(), 2);
-    let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+    run.context("Periodic reconciliation did not apply all expected fills")??;
+    assert_eq!(position_events.get(), orders.len());
+    let open_fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+    let close_fee = Money::from_decimal_exact("3.1372".parse()?, Currency::CNY())?;
     {
         let cache = cache.borrow();
-        let mut expected_trades = Vec::new();
-        for (owner, venue, native_trade, side, _, status) in orders {
+        let mut expected_trades = std::collections::HashMap::new();
+        for (owner, venue, native_trade, side, _, status, close) in orders {
+            let owner = ClientOrderId::from(owner);
             let order = cache.order(&owner).context("Missing reconciled order")?;
             assert_eq!(order.venue_order_id(), Some(native_facts::order_id(id, &day, venue)?));
             assert_eq!(order.order_side(), side);
             assert_eq!((order.status(), order.filled_qty()), (status, Quantity::from(1)));
             let trade = TradeId::new_checked(format!("{id}:{day}:{native_trade}"))?;
+            let fee = if close { close_fee } else { open_fee };
             assert_eq!(order.trade_ids(), vec![&trade]);
             assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
             let [OrderEventAny::Filled(fill)] = &order.events()[4..] else {
                 bail!("Expected one event after the original cancellation of {owner}");
             };
             assert!(fill.reconciliation);
-            expected_trades.push(trade);
+            assert_eq!(fill.commission, Some(fee));
+            assert!(expected_trades.insert(trade, fee).is_none());
         }
-        let positions = cache.positions_open_refs(None, None, None, None, None);
-        let quantity = |side| positions.iter().filter(|position| position.side == side)
+        let open = cache.positions_open_refs(None, None, None, None, None);
+        let quantity = |side| open.iter().filter(|position| position.side == side)
             .map(|position| position.quantity.as_decimal()).sum::<Decimal>();
-        let expected = if opposing == OrderSide::Sell { (Decimal::ONE, Decimal::ONE) }
-            else { (Decimal::from(2), Decimal::ZERO) };
-        assert_eq!((quantity(PositionSide::Long), quantity(PositionSide::Short)), expected);
-        let mut trades = positions.iter().flat_map(|position| &position.events)
-            .map(|fill| { assert_eq!(fill.commission, Some(fee)); fill.trade_id }).collect::<Vec<_>>();
-        trades.sort_unstable();
-        expected_trades.sort_unstable();
-        assert_eq!(trades, expected_trades);
+        let positions = if closes {
+            assert!(open.is_empty());
+            let closed = cache.positions_closed_refs(None, None, None, None, None);
+            assert_eq!(closed.len(), 2);
+            for position in &closed {
+                let [opening, closing] = position.events.as_slice() else { bail!("Expected one opening and one closing fill"); };
+                assert_ne!(opening.order_side, closing.order_side);
+                assert_eq!((opening.commission, closing.commission), (Some(open_fee), Some(close_fee)));
+            }
+            closed
+        } else {
+            let expected = if opposing == OrderSide::Sell { (Decimal::ONE, Decimal::ONE) }
+                else { (Decimal::from(2), Decimal::ZERO) };
+            assert_eq!((quantity(PositionSide::Long), quantity(PositionSide::Short)), expected);
+            open
+        };
+        for fill in positions.iter().flat_map(|position| &position.events) {
+            let fee = expected_trades.remove(&fill.trade_id).context("Unexpected or repeated position fill")?;
+            assert_eq!(fill.commission, Some(fee));
+        }
+        assert!(expected_trades.is_empty());
     }
     node.dispose();
     println!("LiveNode {mode} canceled fill recovery: PASS");

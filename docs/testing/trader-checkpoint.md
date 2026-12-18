@@ -1342,3 +1342,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `cc942c8`。修复前 CTP 单元测试复现独立查询拒绝已有多、空仓的合约。现在独立持仓查询分别返回两侧的柜台汇总量，保留原有交易日、投机属性及今昨仓字段校验，仓位 ID 和开仓均价留空。显式零仓、单侧报告与查询空结果的原有语义保持。启动 MassStatus 对无柜台仓位身份的双向持仓仍拒绝。
 
 锁定依赖离线运行 `cargo test --locked --offline --no-default-features --features <ctp|openctp> --lib execution::reports::tests::`，双 SDK 各 12/12 PASS，覆盖双侧投影、今昨仓合计和启动拒绝。SDK 夹具通过 `--periodic-gross-position` 双 SDK 各 1/1 PASS。Core 空仓、柜台多一手空一手且双方净量均为零时，LiveNode 发起一次原生成交查询，按两笔原生 TradeID 各入账一次，最终分别保留一手多仓和空仓。既有 `--periodic-canceled-fill` 双 SDK 各 1/1 PASS。各 LiveNode 案例验证一次 SDK Release 和零原生报撤。全量回归继续暂停，实际柜台仍待验。证据目录 `test_data/local/evidence/validation/gross-position-report-jDr4rP`。
+
+### 运行期持仓报告保留显式零仓方向（2026-12-18）
+
+基线 `a0b8406`。修复前的 CTP 单元测试复现已观测的多仓零数量被投影为 `Flat`。运行期独立持仓报告现在保留柜台返回的每个方向，包括数量为零的方向。原生缺行仍不产生报告。启动 MassStatus 继续以单条 `Flat` 表示显式零仓，并保留已有的双向持仓限制。双 SDK 的报告模块测试各 12/12 PASS，覆盖单侧零、双侧零、一侧非零另一侧显式零、查询空结果以及启动零仓投影。
+
+锁定依赖离线运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --periodic-zero-position`，双 SDK 各 1/1 PASS。LiveNode 首轮以两笔原生成交恢复多、空各一手。夹具收到两次 Core 持仓事件的信号后才实报双侧零仓，第二轮由 LiveNode 自动查询成交并按两个原生 TradeID 各补记一次平今成交。两笔各收取 3.1372 CNY，Core 两个原仓位均关闭，四笔成交各入账一次。既有 `--periodic-gross-position` 双 SDK 各 1/1 PASS。各案确认 SDK Release 和零原生报撤调用。实际柜台零仓行的返回范围仍待验，全量回归继续暂停。证据目录 `test_data/local/evidence/validation/directional-zero-prPJTS`。

@@ -746,7 +746,9 @@ public:
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         ++position_queries_;
         const auto runtime_recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
-        const bool gross_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic-gross") == 0;
+        const bool zero_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic-zero") == 0;
+        const bool gross_recovery = zero_recovery ||
+            (runtime_recovery && std::strcmp(runtime_recovery, "periodic-gross") == 0);
         const bool periodic_recovery = gross_recovery ||
             (runtime_recovery && std::strcmp(runtime_recovery, "periodic") == 0);
         if (periodic_recovery && position_queries_ == 2) {
@@ -754,6 +756,19 @@ public:
             queried_open_ = private_trade_row();
             stamp_current(order, queried_open_);
             std::puts("Fixture Trader exposed the periodic position discrepancy");
+            std::fflush(stdout);
+        }
+        const auto opened = zero_recovery ? std::getenv("CTP_FIXTURE_PERIODIC_OPENED") : nullptr;
+        if (opened && std::filesystem::exists(opened) && periodic_close_trade_.TradeID[0] == '\0') {
+            auto order = private_order_row(false, true, "29", "   125");
+            periodic_close_trade_ = private_trade_row();
+            std::strcpy(periodic_close_trade_.OrderRef, "29");
+            std::strcpy(periodic_close_trade_.OrderSysID, "   125");
+            std::strcpy(periodic_close_trade_.TradeID, "75");
+            periodic_close_trade_.Direction = THOST_FTDC_D_Sell;
+            periodic_close_trade_.OffsetFlag = THOST_FTDC_OF_CloseToday;
+            stamp_current(order, periodic_close_trade_);
+            std::puts("Fixture Trader reported explicit zero for both directions");
             std::fflush(stdout);
         }
         if (physical_refresh()) {
@@ -779,8 +794,13 @@ public:
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
         if (periodic_recovery && position_queries_ > 1) {
-            emit(fee_symbol(), THOST_FTDC_PD_Long, gross_recovery ? 1 : 2);
-            if (gross_recovery) emit(fee_symbol(), THOST_FTDC_PD_Short, 1);
+            if (periodic_close_trade_.TradeID[0] != '\0') {
+                emit(fee_symbol(), THOST_FTDC_PD_Long, 0);
+                emit(fee_symbol(), THOST_FTDC_PD_Short, 0);
+            } else {
+                emit(fee_symbol(), THOST_FTDC_PD_Long, gross_recovery ? 1 : 2);
+                if (gross_recovery) emit(fee_symbol(), THOST_FTDC_PD_Short, 1);
+            }
         }
         if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
         if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
@@ -1188,7 +1208,8 @@ public:
         if (const auto recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
-            const bool gross = std::strcmp(recovery, "periodic-gross") == 0;
+            const bool gross = std::strcmp(recovery, "periodic-gross") == 0 ||
+                std::strcmp(recovery, "periodic-zero") == 0;
             const bool periodic = gross || std::strcmp(recovery, "periodic") == 0;
             if (!runtime_canceled_fill_startup_queried_) {
                 runtime_canceled_fill_startup_queried_ = true;
@@ -1209,10 +1230,21 @@ public:
                 std::strcpy(second.OrderSysID, "   124");
                 std::strcpy(second.TradeID, "74");
                 if (gross) second.Direction = THOST_FTDC_D_Sell;
-                std::puts("Fixture Trader returned two late fills to periodic reconciliation");
+                const bool closed = periodic_close_trade_.TradeID[0] != '\0';
+                std::puts(closed ? "Fixture Trader returned the two closing fills to periodic reconciliation"
+                                 : "Fixture Trader returned two late fills to periodic reconciliation");
                 std::fflush(stdout);
                 spi_->OnRspQryTrade(&queried_open_, nullptr, id, false);
-                spi_->OnRspQryTrade(&second, nullptr, id, true);
+                spi_->OnRspQryTrade(&second, nullptr, id, !closed);
+                if (closed) {
+                    auto close_short = periodic_close_trade_;
+                    std::strcpy(close_short.OrderRef, "30");
+                    std::strcpy(close_short.OrderSysID, "   126");
+                    std::strcpy(close_short.TradeID, "76");
+                    close_short.Direction = THOST_FTDC_D_Buy;
+                    spi_->OnRspQryTrade(&periodic_close_trade_, nullptr, id, false);
+                    spi_->OnRspQryTrade(&close_short, nullptr, id, true);
+                }
                 return 0;
             }
             std::puts("Fixture Trader returned late fill through the independent query");
@@ -1589,6 +1621,7 @@ private:
     }
 
     CThostFtdcTradeField queried_open_{};
+    CThostFtdcTradeField periodic_close_trade_{};
     bool runtime_canceled_fill_startup_queried_ = false;
     bool multi_canceled_[3]{};
     int multi_action_id_ = 0;

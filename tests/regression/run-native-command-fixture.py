@@ -199,6 +199,8 @@ def main():
                        help="verify late fills triggered by LiveNode's periodic position check")
     modes.add_argument("--periodic-gross-position", action="store_true",
                        help="verify that LiveNode detects a gross position difference when net is equal")
+    modes.add_argument("--periodic-zero-position", action="store_true",
+                       help="verify recovery when the venue explicitly reports both sides as zero")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
@@ -216,22 +218,28 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
-        if args.periodic_canceled_fill or args.periodic_gross_position:
+        if args.periodic_canceled_fill or args.periodic_gross_position or args.periodic_zero_position:
             day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
-            mode = "periodic-gross" if args.periodic_gross_position else "periodic"
+            mode = ("periodic-zero" if args.periodic_zero_position
+                    else "periodic-gross" if args.periodic_gross_position else "periodic")
+            child_env = dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL=mode,
+                             CTP_FIXTURE_FEE_MODE="settlement-rates", CTP_FIXTURE_LOGIN_DAY=day)
+            if args.periodic_zero_position:
+                child_env["CTP_FIXTURE_PERIODIC_OPENED"] = str(Path(directory) / "positions-opened")
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--offline", "--no-default-features",
                  "--features", args.family, "--lib",
                  "execution::tests::standard_execution::native_periodic_canceled_fill_recovery",
                  "--", "--exact", "--ignored", "--nocapture"],
-                env=dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL=mode,
-                         CTP_FIXTURE_FEE_MODE="settlement-rates", CTP_FIXTURE_LOGIN_DAY=day),
+                env=child_env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
             )
             print(result.stdout, flush=True)
             assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout
             assert result.stdout.count("Fixture Trader exposed the periodic position discrepancy") == 1
             assert result.stdout.count("Fixture Trader returned two late fills to periodic reconciliation") == 1
+            assert result.stdout.count("Fixture Trader reported explicit zero for both directions") == int(args.periodic_zero_position)
+            assert result.stdout.count("Fixture Trader returned the two closing fills to periodic reconciliation") == int(args.periodic_zero_position)
             assert result.stdout.count("Fixture Trader released") == 1
             assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
             assert "Fixture Trader entered ReqOrderAction" not in result.stdout

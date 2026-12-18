@@ -187,7 +187,7 @@ fn compose_mass_rows(
     }
     let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, rates, routes,
         FillScope::ValidatedMass { canceled_fill_deltas: &canceled_fill_deltas })?;
-    let positions = independent_position_reports(native_positions, day, observed, cache, account, None)?;
+    let positions = independent_position_reports(native_positions, day, observed, cache, account, PositionReportScope::Startup)?;
     // Startup evaluates unattributed hedged exposure differently from the
     // runtime gross comparison. The adapter has no native position IDs.
     ensure!(positions.windows(2).all(|pair| pair[0].instrument_id != pair[1].instrument_id),
@@ -392,14 +392,23 @@ pub(super) fn independent_fill_reports(
     Ok(reports)
 }
 
+pub(super) enum PositionReportScope {
+    Startup,
+    Query(Option<InstrumentId>),
+}
+
 /// Gross position facts come directly from the native position query, not
 /// opening lots, trade history, or current close commitments.
 pub(super) fn independent_position_reports(
     rows: &[PositionSnapshot], day: &str, observed: UnixNanos,
-    cache: &Cache, account: AccountId, scope: Option<InstrumentId>,
+    cache: &Cache, account: AccountId, selection: PositionReportScope,
 ) -> Result<Vec<PositionStatusReport>> {
     trading_date(day)?;
-    let mut quantities = HashMap::<InstrumentId, [i64; 2]>::new();
+    let scope = match selection {
+        PositionReportScope::Startup => None,
+        PositionReportScope::Query(instrument) => instrument,
+    };
+    let mut quantities = HashMap::<InstrumentId, [Option<i64>; 2]>::new();
     let mut seen = HashSet::new();
     for row in rows {
         if let Some(id) = scope
@@ -432,18 +441,23 @@ pub(super) fn independent_position_reports(
             }
         };
         ensure!(seen.insert((id, side, bucket)), "CTP duplicate native position bucket");
-        let total = &mut quantities.entry(id).or_default()[side];
+        let total = quantities.entry(id).or_default()[side].get_or_insert(0);
         *total = total.checked_add(i64::from(row.quantity)).context("CTP position quantity overflow")?;
     }
     let mut reports = Vec::with_capacity(quantities.len());
     for (id, [long, short]) in quantities {
-        let sides: &[(PositionSide, i64)] = match (long, short) {
-            (0, 0) => &[(PositionSide::Flat, 0)],
-            (0, _) => &[(PositionSide::Short, short)],
-            (_, 0) => &[(PositionSide::Long, long)],
-            _ => &[(PositionSide::Long, long), (PositionSide::Short, short)],
+        // Runtime can compare observed directions even at zero quantity.
+        // Startup keeps one flat report for an explicitly observed flat instrument.
+        let (long, short, flat) = match selection {
+            PositionReportScope::Startup => {
+                let long = long.filter(|qty| *qty > 0);
+                let short = short.filter(|qty| *qty > 0);
+                (long, short, (long.is_none() && short.is_none()).then_some(0))
+            }
+            PositionReportScope::Query(_) => (long, short, None),
         };
-        for &(side, qty) in sides {
+        for (side, qty) in [(PositionSide::Long, long), (PositionSide::Short, short), (PositionSide::Flat, flat)] {
+            let Some(qty) = qty else { continue; };
             reports.push(PositionStatusReport::new(account, id, side,
                 Quantity::from_decimal_dp(Decimal::from(qty), 0)?, observed, observed, None, None, None));
         }
@@ -1248,7 +1262,7 @@ mod tests {
         let long = row(CtpPositionSide::Long, 3);
         let short = row(CtpPositionSide::Short, 2);
         let project = |rows: &[PositionSnapshot]| independent_position_reports(
-            rows, "20261201", 1.into(), &cache, account, None);
+            rows, "20261201", 1.into(), &cache, account, PositionReportScope::Query(None));
         let reports = project(&[long.clone()]).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].quantity, Quantity::from(3));
@@ -1286,13 +1300,28 @@ mod tests {
         let long = row(CtpPositionSide::Long, PositionBucket::Today, 2);
         let old = row(CtpPositionSide::Long, PositionBucket::Yesterday, 3);
         let project = |rows: &[PositionSnapshot]| independent_position_reports(
-            rows, "20261201", 1.into(), &cache, account, Some(id));
+            rows, "20261201", 1.into(), &cache, account, PositionReportScope::Query(Some(id)));
         let reports = project(&[long.clone(), old.clone()]).unwrap();
         assert_eq!(reports[0].quantity, Quantity::from(5));
         assert_eq!(reports[0].position_side, PositionSide::Long);
         assert!(reports[0].venue_position_id.is_none());
         let zero = row(CtpPositionSide::Long, PositionBucket::Today, 0);
-        assert_eq!(project(&[zero]).unwrap()[0].position_side, PositionSide::Flat);
+        let explicit_long = project(std::slice::from_ref(&zero)).unwrap();
+        assert_eq!(explicit_long.len(), 1);
+        assert_eq!((explicit_long[0].position_side, explicit_long[0].quantity),
+            (PositionSide::Long, Quantity::from(0)));
+        let zero_short = row(CtpPositionSide::Short, PositionBucket::Today, 0);
+        let both_zero = [zero, zero_short.clone()];
+        let flat = project(&both_zero).unwrap();
+        assert_eq!(flat.iter().map(|row| (row.position_side, row.quantity)).collect::<Vec<_>>(),
+            vec![(PositionSide::Long, Quantity::from(0)), (PositionSide::Short, Quantity::from(0))]);
+        let startup = independent_position_reports(&both_zero, "20261201", 1.into(), &cache, account,
+            PositionReportScope::Startup).unwrap();
+        assert_eq!(startup.len(), 1);
+        assert_eq!((startup[0].position_side, startup[0].quantity), (PositionSide::Flat, Quantity::from(0)));
+        let one_sided = project(&[long.clone(), zero_short]).unwrap();
+        assert_eq!(one_sided.iter().map(|row| (row.position_side, row.quantity)).collect::<Vec<_>>(),
+            vec![(PositionSide::Long, Quantity::from(2)), (PositionSide::Short, Quantity::from(0))]);
         assert!(project(&[]).unwrap().is_empty());
         assert!(project(&[long.clone(), long.clone()]).is_err());
         let short = row(CtpPositionSide::Short, PositionBucket::Today, 1);
@@ -1319,7 +1348,7 @@ mod tests {
             let mut cache = Cache::default();
             cache.add_instrument(definition.into()).unwrap();
             let project = |rows: &[PositionSnapshot]| independent_position_reports(
-                rows, "20261201", 1.into(), &cache, AccountId::from("CTP-TEST"), Some(id));
+                rows, "20261201", 1.into(), &cache, AccountId::from("CTP-TEST"), PositionReportScope::Query(Some(id)));
             let mut row = PositionSnapshot {
                 exchange: Ok(exchange), instrument: raw.into(), side: Some(CtpPositionSide::Long),
                 bucket: Some(PositionBucket::Today), speculative: true, quantity: 5, today: 2,
