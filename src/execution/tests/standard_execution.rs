@@ -673,6 +673,7 @@ async fn native_live_node_orders() -> Result<()> {
     }, UnixNanos::default(), UnixNanos::default())?;
     let fee_id = definition.id;
     let canceled_recovery = std::env::var("CTP_FIXTURE_CANCELED_RECOVERY").ok();
+    let partial_recovery = matches!(canceled_recovery.as_deref(), Some("partial" | "trade-after-cancel"));
     let mass_scope = std::env::var("CTP_FIXTURE_MASS_SCOPE").ok();
     let other_definition = mass_scope.as_ref().map(|_| {
         crate::common::parse::parse_future(crate::common::parse::CtpInstrument {
@@ -848,8 +849,9 @@ async fn native_live_node_orders() -> Result<()> {
         let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
         let venue = native_facts::order_id(fee_id, &day, "123")?;
         let at = native_facts::event_time(&day, "00:00:00")?;
+        let quantity = Quantity::from(if partial_recovery { 2 } else { 1 });
         let mut order = OrderAny::Limit(LimitOrder::new(
-            trader, strategy, fee_id, owner, OrderSide::Buy, Quantity::from(1), Price::from("3100"),
+            trader, strategy, fee_id, owner, OrderSide::Buy, quantity, Price::from("3100"),
             TimeInForce::Day, None, false, false, false, None, None, None, None, None,
             None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
         ));
@@ -1017,13 +1019,13 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
-    if matches!(canceled_recovery.as_deref(), Some("missing-fee" | "missing-trade")) {
+    if let Some(expected) = match canceled_recovery.as_deref() {
+        Some("missing-fee") => Some("no proven original commission"),
+        Some("missing-trade") => Some("lacks authoritative trade coverage"),
+        Some("trade-after-cancel") => Some("real trade timestamp follows terminal cancellation"),
+        _ => None,
+    } {
         let error = run.expect_err("Incomplete recovery evidence must fail startup");
-        let expected = if canceled_recovery.as_deref() == Some("missing-fee") {
-            "no proven original commission"
-        } else {
-            "lacks authoritative trade coverage"
-        };
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
         {
@@ -1186,15 +1188,24 @@ async fn native_live_node_orders() -> Result<()> {
             let orders = cache.orders_refs(None, None, None, None, None);
             let seed_only = scenario == "public-mass" && redis_port.is_some();
             assert_eq!(orders.len(), if seed_only { 1 } else { 2 });
-            if canceled_recovery.as_deref() == Some("covered") {
-                let recovered = cache.order(&ClientOrderId::from("O-CANCELED-RECOVERY")).unwrap();
-                assert_eq!(recovered.status(), OrderStatus::Filled);
+            let recovered_order_id = ClientOrderId::from("O-CANCELED-RECOVERY");
+            if matches!(canceled_recovery.as_deref(), Some("covered" | "partial")) {
+                let recovered = cache.order(&recovered_order_id).unwrap();
                 assert_eq!(recovered.filled_qty(), Quantity::from(1));
                 assert_eq!(recovered.trade_ids().len(), 1);
+                if partial_recovery {
+                    assert_eq!(recovered.quantity(), Quantity::from(2));
+                    assert!(!recovered.is_open());
+                }
             }
             for order in orders {
                 assert_eq!(order.instrument_id(), fee_id);
-                assert_eq!(order.status(), OrderStatus::Filled);
+                let status = if partial_recovery && order.client_order_id() == recovered_order_id {
+                    OrderStatus::Canceled
+                } else {
+                    OrderStatus::Filled
+                };
+                assert_eq!(order.status(), status);
                 assert_eq!(order.trade_ids().len(), 1);
                 let amount = if order.is_reduce_only() { "3.1372" } else { "3.1062" };
                 let fee = Money::from_decimal_exact(amount.parse()?, Currency::CNY())?;

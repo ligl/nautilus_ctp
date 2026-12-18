@@ -1460,7 +1460,7 @@ mod tests {
         let query_rows = vec![row.as_ref().clone()];
         let query = || reports::independent_fill_reports(
             &query_rows, day, at, &cache, ClientId::from("CTP"), account, None,
-            Some((&routes, 1)), reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() });
+            Some((&routes, 1)), reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() });
         assert!(query().is_err());
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));

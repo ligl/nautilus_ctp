@@ -948,7 +948,21 @@ public:
         if (public_mass()) {
             auto order = private_order_row(false, true, "27", "   123");
             queried_open_ = private_trade_row();
-            stamp_current(order, queried_open_);
+            const auto traded_at = stamp_current(order, queried_open_);
+            if (const char* recovery = std::getenv("CTP_FIXTURE_CANCELED_RECOVERY");
+                recovery && (std::strcmp(recovery, "partial") == 0 ||
+                             std::strcmp(recovery, "trade-after-cancel") == 0)) {
+                order.OrderStatus = THOST_FTDC_OST_Canceled;
+                order.VolumeTotalOriginal = 2;
+                order.VolumeTotal = 1;
+                const bool conflict = std::strcmp(recovery, "trade-after-cancel") == 0;
+                const std::time_t local = traded_at + 8 * 3600 - (conflict ? 1 : 0);
+                std::tm canceled{};
+                gmtime_r(&local, &canceled);
+                std::strftime(order.InsertDate, sizeof(order.InsertDate), "%Y%m%d", &canceled);
+                std::strftime(order.InsertTime, sizeof(order.InsertTime), "%H:%M:%S", &canceled);
+                std::strcpy(order.CancelTime, order.InsertTime);
+            }
             if (const auto replay = std::getenv("CTP_FIXTURE_REPLAY_TIME")) {
                 if (std::strlen(replay) != 16) return -1;
                 std::memcpy(queried_open_.TradeDate, replay, 8);
@@ -1478,7 +1492,7 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count());
     }
 
-    void stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
+    std::time_t stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
         std::snprintf(order.ExchangeID, sizeof(order.ExchangeID), "%s", fee_market());
         std::snprintf(order.InstrumentID, sizeof(order.InstrumentID), "%s", fee_symbol());
         std::strcpy(trade.ExchangeID, order.ExchangeID);
@@ -1501,6 +1515,7 @@ private:
         std::strcpy(order.TradingDay, trade.TradingDay);
         std::strcpy(order.InsertDate, trade.TradeDate);
         std::strcpy(order.InsertTime, trade.TradeTime);
+        return second;
     }
 
     CThostFtdcTradeField queried_open_{};

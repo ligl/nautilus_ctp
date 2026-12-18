@@ -1316,3 +1316,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 双 SDK 运行 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --canceled-fill-recovery`，各 3/3 PASS。成功场景由标准 LiveNode 推进原 ClientOrderId，保留一次成交和确切手续费，同一原生开仓成交重放后无重复入账。缺费和缺原生成交覆盖的负例保留原撤单状态，无新增持仓。各场景都验证了 SDK Release 和零原生报撤调用。原有 `all_market_external_private_fee_shares_bound_rates_without_repricing` 使用锁定依赖离线执行，双 SDK 各 1/1 PASS。证据目录 `test_data/local/evidence/validation/canceled-fill-recovery.1m_xfnhd`。
 
 专项使用模拟会话中早于成交的费率观察。真实历史缺费、跨日恢复和生产发送仍受现有验收按项约束。全量回归继续暂停。
+
+### 启动对账恢复已撤订单的迟到部分成交（2026-12-18）
+
+基线 `4459dc0`。原厂 SDK 在修复前以 `CTP new queried trade conflicts with Core order` 拒绝一笔本可通过标准对账补记的部分成交。现复用迟到全成的身份、累计数量、剩余量及费用校验，也允许柜台仍报 `Canceled` 时补记由逐笔成交精确解释的累计增量。原生成交时间晚于已证撤单时间仍拒绝整批报告。
+
+`python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --canceled-fill-recovery` 双 SDK 各 5/5 PASS。两手订单补记一手后保留原 ClientOrderId 和 `Canceled`，重复原生回报未产生第二次成交或手续费。两套都拒绝执行时间晚于撤单时间的成交，且通过既有全成恢复、缺费和缺成交覆盖三案。SDK Release 与零原生报撤由每案断言确认。证据目录 `test_data/local/evidence/validation/canceled-partial-recovery.4y80m_7v`。全量回归继续暂停。

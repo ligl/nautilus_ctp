@@ -192,7 +192,7 @@ def main():
     modes.add_argument("--startup-scope", action="store_true",
                        help="verify LiveNode startup with a limited instrument scope")
     modes.add_argument("--canceled-fill-recovery", action="store_true",
-                       help="verify recovery of a canceled order with an authoritative full fill")
+                       help="verify recovery of a canceled order with authoritative fills")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
@@ -225,7 +225,7 @@ def main():
             assert result.stdout.count("CTP history overlap PASS") == 1
             return
         if args.canceled_fill_recovery:
-            for case in ("covered", "missing-fee", "missing-trade"):
+            for case in ("partial", "trade-after-cancel", "covered", "missing-fee", "missing-trade"):
                 marker = Path(directory) / f"canceled-recovery-{case}"
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="public-mass",
                                  CTP_FIXTURE_CANCELED_RECOVERY=case,
@@ -244,10 +244,11 @@ def main():
                 print(result.stdout, flush=True)
                 assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, case
                 assert result.stdout.count("Fixture Trader released") == 1, case
-                assert result.stdout.count("Fixture Trader replayed the recovered opening trade") == int(case == "covered"), case
+                recovered = case in ("partial", "covered")
+                assert result.stdout.count("Fixture Trader replayed the recovered opening trade") == int(recovered), case
                 assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, case
                 assert "Fixture Trader entered ReqOrderAction" not in result.stdout, case
-                expected = ("standard LiveNode execution: public-mass PASS" if case == "covered"
+                expected = ("standard LiveNode execution: public-mass PASS" if recovered
                             else "Canceled startup recovery refused")
                 assert expected in result.stdout and not marker.exists(), case
             return
