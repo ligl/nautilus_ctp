@@ -995,6 +995,8 @@ impl Tracked {
         ensure!(matches!((coverage, observed_commission),
             (None, None) | (Some(TradeCoverage::HeldLocal { .. }), Some(_))),
             "CTP local trade already observed without pending association");
+        ensure!(self.canceled.is_none_or(|(_, canceled_at)| at <= canceled_at),
+            "CTP local trade timestamp follows retained cancellation");
         let total = self.filled.checked_add(i64::from(row.quantity)).context("CTP native fill overflow")?;
         ensure!(!self.rejected && self.fill_count < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
             && self.canceled.is_none_or(|(traded, _)| total <= i64::from(traded)),
@@ -1420,6 +1422,127 @@ mod tests {
         assert!(events.try_recv().is_err());
         assert!(!worker.ready());
         routes.ensure_unclaimed_trade(1, trade)?;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::before_cancel("09:01:59", true)]
+    #[case::at_cancel("09:02:00", true)]
+    #[case::after_cancel("09:02:01", false)]
+    fn pending_local_fill_respects_native_cancel_time(
+        #[case] executed: &str,
+        #[case] allowed: bool,
+    ) -> Result<()> {
+        use crate::{ctp_api::{OrderState, TraderSessionEvidence}, execution::commands::tests::contract};
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let instrument = contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let owner = ClientOrderId::from("O-CANCEL-PENDING-FILL");
+        let day = "20261201";
+        let observed = native_facts::event_time(day, "09:03:00")?;
+        let canceled_at = native_facts::event_time(day, "09:02:00")?;
+        let venue = order_id(id, day, "42")?;
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone())?;
+        let routes = Arc::new(ExecutionRoutes::default());
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, observed, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+            account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let (data, _rx) = unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, data.into());
+        physical.rebase(&[])?;
+        let rates = CommissionRateObservations::fixture_by_volume(day, id,
+            native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
+        let mut worker = test_worker(emitter, Some(rates), Arc::clone(&routes), physical);
+        worker.baseline_day = Some(day.into());
+        let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(2),
+            Price::from("3100"), TimeInForce::Day, None, false, false, false,
+            None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), observed,
+        )));
+        let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
+        worker.local_orders.by_local.insert(local.clone(), owner);
+        worker.local_orders.orders.insert(owner, Tracked {
+            context, offset: Offset::Open, native_quantity: 2, instrument,
+            local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
+            query_binding: false, acceptance_report_pending: false, cancel_report: None,
+            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+        });
+        let mut native = OrderSnapshot {
+            local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 2, traded: 0, remaining: 2,
+            price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+            cancel_time: String::new(), trading_day: day.into(),
+        };
+        let order_event = |row| TraderPrivateEvent::Order(observed, Arc::new(
+            InvestorRow::order_for_test(row, "test", "investor", "funds", "     42")));
+        worker.observe_private(1, day, order_event(native.clone()))?;
+        assert!(matches!(events.try_recv()?, ExecutionEvent::Order(OrderEventAny::Accepted(_))));
+        native.state = Some(OrderState::Canceled);
+        native.order_status = b'5' as i8;
+        native.traded = 1;
+        native.remaining = 1;
+        native.cancel_time = "09:02:00".into();
+        worker.observe_private(1, day, order_event(native))?;
+        assert_eq!(worker.local_orders.orders[&owner].canceled, Some((1, canceled_at)));
+        assert_eq!(worker.local_orders.orders[&owner].filled, 0);
+        assert!(events.try_recv().is_err());
+
+        let available = |worker: &TraderWorker| worker.native_close_available(id, day, CtpOrderSide::Sell, Offset::CloseToday);
+        assert_eq!(available(&worker)?, Quantity::from(0));
+        let row = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: day.into(), time: executed.into(), trading_day: day.into(),
+        }, "test", "investor"));
+        let trade_id = native_facts::trade_id(id, day, &row.trade_id)?;
+        let event = TraderPrivateEvent::Trade(observed, Arc::clone(&row));
+        if allowed {
+            worker.observe_private(1, day, event.clone())?;
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected fill before the cancellation");
+            };
+            assert_eq!((fill.client_order_id, fill.venue_order_id, fill.trade_id, fill.last_qty),
+                (owner, venue, trade_id, Quantity::from(1)));
+            assert_eq!(fill.ts_event, native_facts::event_time(day, executed)?);
+            assert_eq!(fill.commission, Some(Money::from("2 CNY")));
+            let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = events.try_recv()? else {
+                anyhow::bail!("Expected cancellation after the fill");
+            };
+            assert_eq!((canceled.client_order_id, canceled.ts_event), (owner, canceled_at));
+            assert_eq!(worker.local_orders.terminal[&owner].filled, 1);
+            worker.observe_private(1, day, event)?;
+            assert_eq!(available(&worker)?, Quantity::from(1));
+        } else {
+            // Verify the quantity before observe_private's existing error
+            // handling deliberately invalidates the inventory projection.
+            let order = worker.local_orders.orders.get_mut(&owner).unwrap();
+            let identity = native_facts::TradeIdentity::new(row.trade(), id)?;
+            let result = order.fill(&worker.emitter, worker.physical.as_mut().unwrap(),
+                &mut worker.unknown_fee, worker.rates.as_deref(), observed, &row, identity, None, (&routes, 1));
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("CTP local trade timestamp follows retained cancellation"), "{error:#}");
+            assert_eq!(available(&worker)?, Quantity::from(0));
+            let error = worker.observe_private(1, day, event).unwrap_err();
+            assert!(error.to_string().contains("CTP local trade timestamp follows retained cancellation"), "{error:#}");
+            let order = &worker.local_orders.orders[&owner];
+            assert_eq!((order.filled, order.fill_count, order.cancel_emitted), (0, 0, false));
+            assert!(!worker.local_orders.terminal.contains_key(&owner));
+            assert!(available(&worker).is_err());
+            routes.ensure_unclaimed_trade(1, trade_id)?;
+        }
+        assert!(events.try_recv().is_err());
         Ok(())
     }
 

@@ -1354,3 +1354,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `965f51a`。修复前 CTP 的两个反例均错误接受执行时间晚于撤单一秒的成交。现在普通报告路由使用同一原生订单已保留的撤单时间，退休本地订单使用终态收据里的撤单时间。只有执行时间不晚于已确认撤单时间的新增私有成交，才可继续生成标准 `FillReport`。已覆盖回报按原生身份去重。
 
 锁定依赖离线运行 `execution::orders::tests::` 和 `execution::routing::tests::`，CTP 和 OpenCTP 各通过 8 项和 10 项，路由模块各有 1 项基准测试保持忽略。两条路由都验证了撤单前和同秒成交生成一次报告，撤单后一秒的成交没有报告及交付见证。原生 `--receipt-fill` 双 SDK 各 1/1 PASS，验证私有回报、重复回报、Core 成交应用和 SDK 释放。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/private-cancel-time-WWDulO`。
+
+### 等待成交的本地订单校验原生撤单时间（2026-12-18）
+
+基线 `f796fa1`。两手本地订单收到柜台撤单确认时，柜台报告累计一手成交，适配器仍在等待这笔成交回报。修复前 CTP 反例复现执行时间晚于撤单一秒的成交被接受。现在本地订单使用已保留的原生撤单时间，在原生库存更新和标准事件入队前校验新增成交。
+
+锁定依赖离线运行 `cargo test --locked --offline --no-default-features --features <ctp|openctp> --lib execution::orders::tests::`，双 SDK 各 11/11 PASS。撤单前和同秒执行的成交各交付一次 `OrderFilled`，随后交付 `OrderCanceled`。重复回报无新增事件，可平量保持一手。撤单后执行的成交在更新库存、累计成交量或交付见证前被拒绝，worker 按现有错误流程使可平量失效。原生夹具 `--command-races` 双 SDK 各 2/2 PASS。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/local-fill-cancel-time-RJLZxK`。
