@@ -191,6 +191,8 @@ def main():
                        help="hold a collected report receipt across a real private fill")
     modes.add_argument("--startup-scope", action="store_true",
                        help="verify LiveNode startup with a limited instrument scope")
+    modes.add_argument("--canceled-fill-recovery", action="store_true",
+                       help="verify recovery of a canceled order with an authoritative full fill")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
@@ -221,6 +223,33 @@ def main():
             assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout
             assert result.stdout.count("Fixture MD delivered four callbacks during pending history requests") == 1
             assert result.stdout.count("CTP history overlap PASS") == 1
+            return
+        if args.canceled_fill_recovery:
+            for case in ("covered", "missing-fee", "missing-trade"):
+                marker = Path(directory) / f"canceled-recovery-{case}"
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="public-mass",
+                                 CTP_FIXTURE_CANCELED_RECOVERY=case,
+                                 CTP_FIXTURE_LOGIN_DAY=time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600)),
+                                 CTP_FIXTURE_PRIVATE_TRADE_FILE=str(marker))
+                if case != "missing-fee":
+                    child_env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--offline", "--no-default-features",
+                     "--features", args.family, "--lib",
+                     "execution::tests::standard_execution::native_live_node_orders",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, case
+                assert result.stdout.count("Fixture Trader released") == 1, case
+                assert result.stdout.count("Fixture Trader replayed the recovered opening trade") == int(case == "covered"), case
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, case
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, case
+                expected = ("standard LiveNode execution: public-mass PASS" if case == "covered"
+                            else "Canceled startup recovery refused")
+                assert expected in result.stdout and not marker.exists(), case
             return
         if args.startup_scope:
             for scope in ("funded", "unpriced", "account"):

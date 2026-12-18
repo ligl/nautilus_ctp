@@ -672,6 +672,7 @@ async fn native_live_node_orders() -> Result<()> {
         volume_multiple: 10, price_tick: Decimal::ONE,
     }, UnixNanos::default(), UnixNanos::default())?;
     let fee_id = definition.id;
+    let canceled_recovery = std::env::var("CTP_FIXTURE_CANCELED_RECOVERY").ok();
     let mass_scope = std::env::var("CTP_FIXTURE_MASS_SCOPE").ok();
     let other_definition = mass_scope.as_ref().map(|_| {
         crate::common::parse::parse_future(crate::common::parse::CtpInstrument {
@@ -837,6 +838,36 @@ async fn native_live_node_orders() -> Result<()> {
         node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
         node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
+    if canceled_recovery.is_some() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{events::OrderEventAny, orders::{LimitOrder, OrderAny}};
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("FIXTURE-001");
+        let owner = ClientOrderId::from("O-CANCELED-RECOVERY");
+        let account = AccountId::from("CTP-TEST");
+        let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
+        let venue = native_facts::order_id(fee_id, &day, "123")?;
+        let at = native_facts::event_time(&day, "00:00:00")?;
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, fee_id, owner, OrderSide::Buy, Quantity::from(1), Price::from("3100"),
+            TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, fee_id, owner, account, UUID4::new(), at, at,
+        )))?;
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false,
+        )))?;
+        order.apply(OrderEventAny::Canceled(OrderCanceled::new(
+            trader, strategy, fee_id, owner, UUID4::new(), at, at, false,
+            Some(venue), Some(account), None,
+        )))?;
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
+        cache.build_index();
+    }
     let handle = node.handle();
     node.add_strategy(FixtureStrategy {
         core: StrategyCore::new(StrategyConfig {
@@ -986,6 +1017,27 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if matches!(canceled_recovery.as_deref(), Some("missing-fee" | "missing-trade")) {
+        let error = run.expect_err("Incomplete recovery evidence must fail startup");
+        let expected = if canceled_recovery.as_deref() == Some("missing-fee") {
+            "no proven original commission"
+        } else {
+            "lacks authoritative trade coverage"
+        };
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let order = cache.order(&ClientOrderId::from("O-CANCELED-RECOVERY")).unwrap();
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            assert!(order.trade_ids().is_empty());
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+        }
+        assert!(terminal.borrow().is_none(), "Strategy ran without complete recovery evidence");
+        node.dispose();
+        println!("Canceled startup recovery refused: {expected}");
+        return Ok(());
+    }
     if matches!(mass_scope.as_deref(), Some("unpriced" | "account")) {
         let error = run.expect_err("Missing in-scope commission must fail startup");
         assert!(format!("{error:#}").contains("Missing bound CTP commission rate"), "{error:#}");
@@ -1134,6 +1186,12 @@ async fn native_live_node_orders() -> Result<()> {
             let orders = cache.orders_refs(None, None, None, None, None);
             let seed_only = scenario == "public-mass" && redis_port.is_some();
             assert_eq!(orders.len(), if seed_only { 1 } else { 2 });
+            if canceled_recovery.as_deref() == Some("covered") {
+                let recovered = cache.order(&ClientOrderId::from("O-CANCELED-RECOVERY")).unwrap();
+                assert_eq!(recovered.status(), OrderStatus::Filled);
+                assert_eq!(recovered.filled_qty(), Quantity::from(1));
+                assert_eq!(recovered.trade_ids().len(), 1);
+            }
             for order in orders {
                 assert_eq!(order.instrument_id(), fee_id);
                 assert_eq!(order.status(), OrderStatus::Filled);

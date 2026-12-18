@@ -1200,7 +1200,7 @@ mod tests {
                         let rows = [InvestorRow::trade_for_test(row, "test", "investor")];
                         let query = |rates| reports::independent_fill_reports(
                             &rows, day, at, &cache, ClientId::from("CTP"), account, rates,
-                            None, reports::FillScope::ValidatedMass);
+                            None, reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() });
                         assert!(query(None).is_err());
                         let fills = query(Some(&rates))?;
                         assert_eq!(fills.len(), 1);
@@ -1214,7 +1214,7 @@ mod tests {
                         // identities must recover the original fee without rates.
                         let restored = reports::independent_fill_reports(
                             &rows, day, at, &cache, ClientId::from("CTP"), account, None,
-                            None, reports::FillScope::ValidatedMass)?;
+                            None, reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() })?;
                         assert_eq!(restored.len(), 1);
                         assert_eq!(restored[0].commission, fills[0].commission);
                         let order = cache.order(&owner).unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
             let queried = vec![InvestorRow::trade_for_test(row.clone(), "test", "investor")];
             let query = |rate: Option<&CommissionRateObservations>| reports::independent_fill_reports(
                 &queried, day, at, &cache, ClientId::from("CTP"), account, rate,
-                Some((&routes, 1)), reports::FillScope::ValidatedMass);
+                Some((&routes, 1)), reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() });
             // This fixture has independently validated native order terms
             // for the simulated mass report. The fee must survive missing
             // or later rate observations, before association and Core apply.
@@ -1345,13 +1345,13 @@ mod tests {
             let rows = vec![InvestorRow::trade_for_test(first_query.clone(), "test", "investor")];
             let query_first = |rate: Option<&CommissionRateObservations>| reports::independent_fill_reports(
                 &rows, day, at, &cache, ClientId::from("CTP"), account, rate,
-                Some((&routes, 1)), reports::FillScope::ValidatedMass);
+                Some((&routes, 1)), reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() });
             // A failed multi-row projection never commits the first row.
             let mut duplicate = rows.clone();
             duplicate.extend(rows.clone());
             assert!(reports::independent_fill_reports(&duplicate, day, at, &cache,
                 ClientId::from("CTP"), account, Some(&rates), Some((&routes, 1)),
-                reports::FillScope::ValidatedMass).is_err());
+                reports::FillScope::ValidatedMass { late_full_fills: &HashMap::new() }).is_err());
             assert_eq!(routes.query_commission(1, account, first_id, first_venue, &first_query)?, None);
             if market == CtpExchange::Dce {
                 // Failed estimation must not retain an invented first fee.

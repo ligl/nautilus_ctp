@@ -160,14 +160,22 @@ fn compose_mass_rows(
     // actual cross-source identity and quantity evidence, and derive avg_px
     // and last-fill timestamps only from real native trades.
     let mut orders = validate_order_trade_rows(native_orders, native_trades, cache, account, observed, cancellations)?;
+    let mut late_full_fills = HashMap::new();
     for report in &mut orders {
         correlate_cached_order(cache, client, report)?;
         if let Some(id) = report.client_order_id {
             let order = cache.order(&id).context("Missing confirmed CTP order")?;
-            // An already-terminal conflicting status is not a proven forward
-            // correction; preserve this limitation until consumer tests cover it.
-            ensure!(!order.is_closed() || order.status() == report.order_status,
-                "CTP conflicting terminal Core order requires separate evidence");
+            if order.is_closed() && order.status() != report.order_status {
+                // Core can apply real late fills to a canceled order. Require
+                // the native trades to explain the entire remaining quantity.
+                ensure!(order.status() == OrderStatus::Canceled
+                    && report.order_status == OrderStatus::Filled
+                    && report.filled_qty == report.quantity
+                    && report.filled_qty > order.filled_qty(),
+                    "CTP conflicting terminal Core order requires separate evidence");
+                let missing = report.filled_qty.as_decimal() - order.filled_qty().as_decimal();
+                late_full_fills.insert(report.venue_order_id, missing);
+            }
         } else {
             // Unbound external openings require complete native order terms
             // and real fills. Never synthesize a close position association.
@@ -176,7 +184,8 @@ fn compose_mass_rows(
                 "CTP external economic order recovery is not covered");
         }
     }
-    let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, rates, routes, FillScope::ValidatedMass)?;
+    let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, rates, routes,
+        FillScope::ValidatedMass { late_full_fills: &late_full_fills })?;
     let positions = independent_position_reports(native_positions, day, observed, cache, account, None)?;
 
     // Missing previously booked same-day fills also cannot certify complete
@@ -252,9 +261,9 @@ pub(super) fn independent_order_reports(
     Ok(reports)
 }
 
-pub(super) enum FillScope {
+pub(super) enum FillScope<'a> {
     /// Only after validate_order_trade_rows has verified native order terms.
-    ValidatedMass,
+    ValidatedMass { late_full_fills: &'a HashMap<VenueOrderId, Decimal> },
     Query {
         instrument: Option<InstrumentId>,
         venue: Option<VenueOrderId>,
@@ -268,12 +277,12 @@ pub(super) enum FillScope {
 pub(super) fn independent_fill_reports(
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
     cache: &Cache, client: ClientId, account: AccountId, rates: Option<&CommissionRateObservations>,
-    routes: Option<(&super::routing::ExecutionRoutes, u64)>, selection: FillScope,
+    routes: Option<(&super::routing::ExecutionRoutes, u64)>, selection: FillScope<'_>,
 ) -> Result<Vec<FillReport>> {
     trading_date(day)?;
-    let (scope, venue_scope, window) = match &selection {
-        FillScope::ValidatedMass => (None, None, None),
-        FillScope::Query { instrument, venue, window } => (*instrument, *venue, window.as_ref()),
+    let (scope, venue_scope, window, late_full_fills) = match &selection {
+        FillScope::ValidatedMass { late_full_fills } => (None, None, None, Some(*late_full_fills)),
+        FillScope::Query { instrument, venue, window } => (*instrument, *venue, window.as_ref(), None),
     };
     let scope = if let Some(venue) = venue_scope {
         let (instrument, target_day) = venue_scope_identity(venue, scope)?;
@@ -329,13 +338,15 @@ pub(super) fn independent_fill_reports(
             }
             let quantity = new_qty.entry(venue).or_default();
             *quantity = quantity.checked_add(Decimal::from(row.quantity)).context("CTP queried fill quantity overflow")?;
-            ensure!(!order.is_closed() && *quantity <= order.leaves_qty().as_decimal()
+            let recovers_canceled = late_full_fills.is_some_and(|missing| missing.contains_key(&venue));
+            ensure!((!order.is_closed() || recovers_canceled)
+                && *quantity <= order.leaves_qty().as_decimal()
                 && !order.trade_ids().contains(&&trade_id)
                 && order.price().is_some_and(|limit| match side {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP new queried trade conflicts with Core order");
         } else {
-            ensure!(matches!(selection, FillScope::ValidatedMass) && offset == Offset::Open,
+            ensure!(matches!(selection, FillScope::ValidatedMass { .. }) && offset == Offset::Open,
                 "CTP fill report requires proven native order terms");
         }
         let commission = if let Some(fee) = witnessed {
@@ -352,6 +363,10 @@ pub(super) fn independent_fill_reports(
         reports.push(FillReport::new(account, id, venue, trade_id, side,
             Quantity::from(row.quantity as u64), price, commission, LiquiditySide::NoLiquiditySide,
             client_order, None, at, observed, None));
+    }
+    if let Some(missing) = late_full_fills {
+        ensure!(missing.iter().all(|(venue, quantity)| new_qty.get(venue) == Some(quantity)),
+            "CTP late full fill does not cover the remaining Core quantity");
     }
     // An empty trade query does not establish that a targeted order was
     // within the native history scope. Do not treat that as proven no fills.

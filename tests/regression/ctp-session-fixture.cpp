@@ -411,7 +411,13 @@ public:
                         }
                         opening_sent = true;
                         stamp_current(order, trade);
-                        if (public_mass()) spi_->OnRtnTrade(&queried_open_);
+                        if (public_mass()) {
+                            spi_->OnRtnTrade(&queried_open_);
+                            if (std::getenv("CTP_FIXTURE_CANCELED_RECOVERY")) {
+                                std::puts("Fixture Trader replayed the recovered opening trade");
+                                std::fflush(stdout);
+                            }
+                        }
                         spi_->OnRtnOrder(&order);
                         spi_->OnRtnTrade(&trade);
                         spi_->OnRtnTrade(&trade);
@@ -1156,6 +1162,13 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         if (public_mass()) {
+            if (const char* recovery = std::getenv("CTP_FIXTURE_CANCELED_RECOVERY");
+                recovery && std::strcmp(recovery, "missing-trade") == 0) {
+                std::puts("Fixture Trader omitted the trade for the filled order");
+                std::fflush(stdout);
+                spi_->OnRspQryTrade(nullptr, nullptr, id, true);
+                return 0;
+            }
             if (scoped_mass_fixture()) {
                 auto other = queried_open_;
                 std::strcpy(other.InstrumentID, "hc2701");

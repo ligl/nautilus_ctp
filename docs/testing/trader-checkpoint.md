@@ -1308,3 +1308,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 ### CtpBar 双合约并发专项（2026-12-18）
 
 基线 `4aca136`。CTP 与 OpenCTP 的本地 SDK 分别通过 `--md-history-overlap`，两套共 2/2 PASS。实际 LiveNode 中覆盖两个合约的标准/扩展历史请求、独立失败及重叠的原生行情回调，验证实时同源双发、Cache 和收线 OI。测量范围、日志和剩余生产负载证据见 [Data 双合约验收](data-acceptance.md#ctpbar-双合约行情与历史请求并发2026-12-18)。全量回归继续暂停。
+
+### 启动对账恢复已撤订单的迟到全成（2026-12-18）
+
+基线 `68104de`，Nautilus `930aa1a2`。修复前原厂 SDK fixture 复现报告投影以 `CTP conflicting terminal Core order requires separate evidence` 拒绝启动。现在对身份和订单条款已确认的 Core `Canceled` 订单，只有原生 `Filled` 与逐笔成交一致、未入账成交量精确补足 Core 剩余量且费用有依据时，MassStatus 才可交给 Core 应用这次状态推进。
+
+双 SDK 运行 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --canceled-fill-recovery`，各 3/3 PASS。成功场景由标准 LiveNode 推进原 ClientOrderId，保留一次成交和确切手续费，同一原生开仓成交重放后无重复入账。缺费和缺原生成交覆盖的负例保留原撤单状态，无新增持仓。各场景都验证了 SDK Release 和零原生报撤调用。原有 `all_market_external_private_fee_shares_bound_rates_without_repricing` 使用锁定依赖离线执行，双 SDK 各 1/1 PASS。证据目录 `test_data/local/evidence/validation/canceled-fill-recovery.1m_xfnhd`。
+
+专项使用模拟会话中早于成交的费率观察。真实历史缺费、跨日恢复和生产发送仍受现有验收按项约束。全量回归继续暂停。
