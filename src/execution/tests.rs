@@ -974,6 +974,168 @@ async fn native_report_receipt_private_fill() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires isolated Trader SDK fixture"]
+async fn native_canceled_fill_query_recovery() -> Result<()> {
+    use std::path::PathBuf;
+
+    use nautilus_common::{clock::VirtualClock, live::runner::set_system_event_sender,
+        messages::{ExecutionEvent, SystemEvent, system::SocketState}};
+    use nautilus_core::UUID4;
+    use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_model::{
+        enums::{PositionSide, TimeInForce},
+        events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderSubmitted},
+        identifiers::{StrategyId, TradeId},
+        orders::{LimitOrder, OrderAny},
+        types::{Money, Price},
+    };
+    use crate::config::CtpAuthentication;
+
+    let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+    ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+        "Isolated fixture required");
+    let case = std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")?;
+    let expected_error = match case.as_str() {
+        "partial" | "full" => None,
+        "missing-fee" => Some("no proven original commission"),
+        "trade-after-cancel" => Some("CTP queried trade timestamp follows retained cancellation"),
+        "over-cancel-quantity" => Some("CTP queried trades exceed retained cancellation quantity"),
+        _ => bail!("Unexpected runtime canceled fill fixture {case}"),
+    };
+    let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
+    let (system_tx, mut systems) = mpsc::unbounded_channel::<SystemEvent>();
+    set_system_event_sender(system_tx);
+    let (exec_tx, mut events) = mpsc::unbounded_channel::<ExecutionEvent>();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = commands::tests::contract();
+    let id = instrument.id();
+    let trader = nautilus_common::msgbus::get_message_bus().borrow().trader_id;
+    let strategy = StrategyId::from("FIXTURE-001");
+    let client_id = ClientId::from("CTP");
+    let account_id = AccountId::from("CTP-TEST");
+    let owner = ClientOrderId::from("O-CANCELED-QUERY");
+    let venue = native_facts::order_id(id, &day, "123")?;
+    let at = native_facts::event_time(&day, "00:00:00")?;
+    let quantity = Quantity::from(if case == "full" { 1 } else { 2 });
+    let mut order = OrderAny::Limit(LimitOrder::new(
+        trader, strategy, id, owner, OrderSide::Buy, quantity, Price::from("3100"),
+        TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+        None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
+    ));
+    order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+        trader, strategy, id, owner, account_id, UUID4::new(), at, at,
+    )))?;
+    order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+        trader, strategy, id, owner, venue, account_id, UUID4::new(), at, at, false,
+    )))?;
+    order.apply(OrderEventAny::Canceled(OrderCanceled::new(
+        trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account_id), None,
+    )))?;
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument)?;
+        cache.add_order(order, None, Some(client_id), false)?;
+        cache.build_index();
+    }
+    let mut client = CtpExecutionClient::new(trader, client_id, CacheView::new(cache.clone()),
+        CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+                authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(20),
+            rate_instruments: if case == "missing-fee" { vec![] } else { vec![id] },
+            account_refresh_interval: None,
+        })?;
+    client.emitter.set_sender(exec_tx);
+    client.connect().await?;
+    let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(VirtualClock::new())), cache.clone(), None);
+    engine.register_client(Box::new(client))?;
+    let SystemEvent::SocketState(connected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+        .await?.context("Missing connected event")?;
+    assert_eq!(connected.state, SocketState::Connected);
+    let ExecutionEvent::Account(account) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await?.context("Missing reported account")? else { bail!("Expected account event"); };
+    cache.borrow_mut().add_account(account.into())?;
+    let query_start = get_atomic_clock_realtime().get_time_ns();
+    let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing initial mass")?;
+    assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+    assert_eq!(mass.order_reports().contains_key(&venue),
+        matches!(case.as_str(), "trade-after-cancel" | "over-cancel-quantity"));
+    engine.reconcile_execution_mass_status(&mass);
+    let assert_unfilled = || {
+        let cache = cache.borrow();
+        let order = cache.order(&owner).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert!(order.filled_qty().is_zero() && order.trade_ids().is_empty());
+        assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+    };
+    assert_unfilled();
+    let query = |engine: &ExecutionEngine| {
+        let end = get_atomic_clock_realtime().get_time_ns();
+        let command = GenerateFillReports::new(UUID4::new(), end,
+            Some(id), None, Some(query_start), Some(end), None, None);
+        let task = engine.get_client(&client_id).context("Missing client").and_then(|client|
+            client.generate_fill_reports_task(&command).context("Missing fill report task"));
+        async move {
+            let task = task?;
+            tokio::time::timeout(Duration::from_secs(10), task.collection).await?;
+            (task.finish)()
+        }
+    };
+    let result = query(&engine).await;
+    assert_unfilled();
+    if let Some(expected_error) = expected_error {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+    } else {
+        let fills = result?;
+        let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+        let trade = TradeId::new_checked(format!("{id}:{day}:73"))?;
+        let [fill] = fills.as_slice() else { bail!("Expected a single native fill"); };
+        assert_eq!((fill.venue_order_id, fill.trade_id, fill.commission, fill.last_qty),
+            (venue, trade, fee, Quantity::from(1)));
+        engine.reconcile_fill_report(fill);
+        let check = || {
+            let cache = cache.borrow();
+            let order = cache.order(&owner).unwrap();
+            assert_eq!(order.status(), if case == "full" { OrderStatus::Filled } else { OrderStatus::Canceled });
+            assert_eq!(order.filled_qty(), Quantity::from(1));
+            assert_eq!(order.trade_ids(), vec![&trade]);
+            assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+            let positions = cache.positions_open_refs(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            let position = &positions[0];
+            assert_eq!((position.side, position.quantity), (PositionSide::Long, Quantity::from(1)));
+            assert_eq!(position.events.len(), 1);
+            assert_eq!(position.events[0].trade_id, trade);
+            assert_eq!(position.commissions(), vec![fee]);
+            (order.events().len(), position.id, position.realized_pnl)
+        };
+        let before = check();
+        let replay = query(&engine).await?;
+        let [replayed] = replay.as_slice() else { bail!("Expected a single replayed native fill"); };
+        assert_eq!((replayed.trade_id, replayed.commission), (trade, fee));
+        engine.reconcile_fill_report(replayed);
+        assert_eq!(check(), before);
+    }
+    assert!(engine.check_connected());
+    engine.disconnect().await?;
+    let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+        .await?.context("Missing clean disconnect")?;
+    assert_eq!(disconnected.state, SocketState::Disconnected);
+    assert!(systems.try_recv().is_err());
+    while let Ok(event) = events.try_recv() {
+        assert!(matches!(event, ExecutionEvent::Account(_)));
+    }
+    println!("native canceled fill query recovery: {case} PASS");
+    Ok(())
+}
+
 // Shared test-only measurement. Sample timings include Instant overhead;
 // never subtract an assumed timer cost or treat sampled rate as end-to-end throughput.
 // Keep the original Vec/timing implementation in ordinary builds. The

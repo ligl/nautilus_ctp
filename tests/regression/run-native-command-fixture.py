@@ -193,6 +193,8 @@ def main():
                        help="verify LiveNode startup with a limited instrument scope")
     modes.add_argument("--canceled-fill-recovery", action="store_true",
                        help="verify recovery of a canceled order with authoritative fills")
+    modes.add_argument("--runtime-canceled-fill", action="store_true",
+                       help="verify late fills through the standard independent fill query")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
@@ -210,6 +212,28 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.runtime_canceled_fill:
+            day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
+            for case in ("partial", "full", "missing-fee", "trade-after-cancel", "over-cancel-quantity"):
+                child_env = dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL=case, CTP_FIXTURE_LOGIN_DAY=day)
+                if case != "missing-fee":
+                    child_env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--offline", "--no-default-features",
+                     "--features", args.family, "--lib",
+                     "execution::tests::native_canceled_fill_query_recovery",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, case
+                assert result.stdout.count("Fixture Trader released") == 1, case
+                queries = 2 if case in ("partial", "full") else 1
+                assert result.stdout.count("Fixture Trader returned late fill through the independent query") == queries, case
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, case
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, case
+                assert f"native canceled fill query recovery: {case} PASS" in result.stdout, case
+            return
         if args.md_history_overlap:
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--offline", "--no-default-features",

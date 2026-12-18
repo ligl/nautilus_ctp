@@ -340,12 +340,20 @@ pub(super) fn independent_fill_reports(
             let quantity = new_qty.entry(venue).or_default();
             *quantity = quantity.checked_add(Decimal::from(row.quantity)).context("CTP queried fill quantity overflow")?;
             let recovers_canceled = canceled_fill_deltas.is_some_and(|missing| missing.contains_key(&venue));
-            ensure!((!order.is_closed() || recovers_canceled)
+            let queries_canceled = canceled_fill_deltas.is_none() && order.status() == OrderStatus::Canceled;
+            ensure!((!order.is_closed() || recovers_canceled || queries_canceled)
                 && *quantity <= order.leaves_qty().as_decimal()
                 && !order.trade_ids().contains(&&trade_id)
                 && order.price().is_some_and(|limit| match side {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP new queried trade conflicts with Core order");
+            // Only the native terminal witness establishes the venue cutoff.
+            if queries_canceled && let Some((routes, generation)) = routes
+                && let Some((traded, canceled_at)) = routes.queried_fill_cancellation(generation, account, venue)? {
+                ensure!(at <= canceled_at, "CTP queried trade timestamp follows retained cancellation");
+                ensure!(order.filled_qty().as_decimal() + *quantity <= Decimal::from(traded),
+                    "CTP queried trades exceed retained cancellation quantity");
+            }
         } else {
             ensure!(matches!(selection, FillScope::ValidatedMass { .. }) && offset == Offset::Open,
                 "CTP fill report requires proven native order terms");

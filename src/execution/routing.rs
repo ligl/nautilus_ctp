@@ -211,6 +211,16 @@ impl ExecutionRoutes {
         Ok(times)
     }
 
+    /// Read a terminal cancellation already witnessed on the report route.
+    pub(super) fn queried_fill_cancellation(&self, generation: u64, account: AccountId,
+        venue: VenueOrderId) -> Result<Option<(i32, UnixNanos)>> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let Some(routes) = active.as_ref() else { return Ok(None); };
+        ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
+            "CTP fill query route expired or wrong account");
+        Ok(routes.native_orders.get(&venue).and_then(|order| order.canceled))
+    }
+
     /// Reuse the first fee observation for a queried native trade, even
     /// before Core has applied its private FillReport. This is not a Core
     /// apply acknowledgement or permission to associate an unknown order.

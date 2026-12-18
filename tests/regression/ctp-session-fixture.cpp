@@ -843,6 +843,25 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (const char* recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
+            const bool after_cancel = std::strcmp(recovery, "trade-after-cancel") == 0;
+            if (!after_cancel && std::strcmp(recovery, "over-cancel-quantity") != 0) {
+                spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+                return 0;
+            }
+            auto order = private_order_row(true, false, "27", "   123");
+            queried_open_ = private_trade_row();
+            const std::time_t local = stamp_current(order, queried_open_) + 8 * 3600 - (after_cancel ? 1 : 0);
+            std::tm canceled{};
+            gmtime_r(&local, &canceled);
+            std::strftime(order.InsertDate, sizeof(order.InsertDate), "%Y%m%d", &canceled);
+            std::strftime(order.InsertTime, sizeof(order.InsertTime), "%H:%M:%S", &canceled);
+            std::strcpy(order.CancelTime, order.InsertTime);
+            order.VolumeTotalOriginal = 2;
+            order.VolumeTotal = 2;
+            spi_->OnRspQryOrder(&order, nullptr, id, true);
+            return 0;
+        }
         if (const auto pending = std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
             if (std::getenv("CTP_FIXTURE_RECEIPT_FILL")) {
                 if (!runtime_initial_order_seen_) {
@@ -1150,6 +1169,26 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
+            if (std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            if (!runtime_canceled_fill_startup_queried_) {
+                runtime_canceled_fill_startup_queried_ = true;
+                // The first snapshot omits the fill. Its execution is
+                // already inside the later reconciliation request's window.
+                if (queried_open_.TradeID[0] == '\0') {
+                    auto order = private_order_row(false, true, "27", "   123");
+                    queried_open_ = private_trade_row();
+                    stamp_current(order, queried_open_);
+                }
+                spi_->OnRspQryTrade(nullptr, nullptr, id, true);
+                return 0;
+            }
+            std::puts("Fixture Trader returned late fill through the independent query");
+            std::fflush(stdout);
+            spi_->OnRspQryTrade(&queried_open_, nullptr, id, true);
+            return 0;
+        }
         if (std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
             if (runtime_initial_trade_seen_ || !runtime_initial_order_seen_) {
                 std::puts("ERROR: unexpected runtime trade query");
@@ -1519,6 +1558,7 @@ private:
     }
 
     CThostFtdcTradeField queried_open_{};
+    bool runtime_canceled_fill_startup_queried_ = false;
     bool multi_canceled_[3]{};
     int multi_action_id_ = 0;
 

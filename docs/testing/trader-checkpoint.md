@@ -1322,3 +1322,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `4459dc0`。原厂 SDK 在修复前以 `CTP new queried trade conflicts with Core order` 拒绝一笔本可通过标准对账补记的部分成交。现复用迟到全成的身份、累计数量、剩余量及费用校验，也允许柜台仍报 `Canceled` 时补记由逐笔成交精确解释的累计增量。原生成交时间晚于已证撤单时间仍拒绝整批报告。
 
 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --canceled-fill-recovery` 双 SDK 各 5/5 PASS。两手订单补记一手后保留原 ClientOrderId 和 `Canceled`，重复原生回报未产生第二次成交或手续费。两套都拒绝执行时间晚于撤单时间的成交，且通过既有全成恢复、缺费和缺成交覆盖三案。SDK Release 与零原生报撤由每案断言确认。证据目录 `test_data/local/evidence/validation/canceled-partial-recovery.4y80m_7v`。全量回归继续暂停。
+
+### 运行期成交查询恢复已撤订单（2026-12-18）
+
+基线 `2e8ddb6`。修复前 CTP 夹具返回晚到的部分成交，独立报告任务以 `CTP new queried trade conflicts with Core order` 拒绝。现在同一交易日和受理窗口内，标准 `GenerateFillReports` 可为已确认归属的 `Canceled` 订单补报可验证的逐笔成交。查询保留账户、条款、剩余量及手续费检查。已有会话撤单见证时，报告还检查执行时间和累计成交量。Core 的本地撤单时间不作为柜台截止时间。
+
+双 SDK 以锁定依赖离线运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --runtime-canceled-fill`，各 5/5 PASS。测试使用标准有界成交报告任务并由实际 ExecutionEngine 应用。两手补一手后保留 `Canceled`，一手补足后推进为 `Filled`。两案复查后均保留一笔原生 TradeID、一次手续费和一手持仓。缺少费用证据、成交晚于柜台撤单时间、成交量超过柜台撤单时的累计量三案均拒绝，Core 无新增成交或持仓。各案确认 SDK Release 和零原生报撤调用。
+
+同次验证重跑 `--canceled-fill-recovery`，CTP 与 OpenCTP 的启动对账各 5/5 PASS。运行期结果覆盖报告任务和 Core 入账，周期触发和实际柜台证据仍待验。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/runtime-canceled-fill-5K1imE`。
