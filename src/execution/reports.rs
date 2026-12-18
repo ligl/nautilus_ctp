@@ -24,7 +24,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    common::enums::{CtpExchange, ctp_venue, split_future_id},
+    common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
         OrderState, PositionBucket, PositionSnapshot, CommissionRateObservations, ReportBatch, ReportRows, TradeSnapshot,
@@ -50,6 +50,57 @@ pub(super) fn reconciliation_created_order(cache: &Cache, report: &OrderStatusRe
     anyhow::bail!("Missing Core initialization for route classification")
 }
 
+/// LiveNode's reconciliation scope, resolved using the same cached
+/// definitions as report projection. An empty ID list means account-wide.
+#[derive(Default)]
+pub(super) struct MassScope<'a> {
+    instruments: &'a [InstrumentId],
+    native: HashSet<(CtpExchange, &'a str)>,
+}
+
+impl<'a> MassScope<'a> {
+    pub(super) fn new(cache: &'a Cache, instruments: &'a [InstrumentId]) -> Result<Self> {
+        let mut native = HashSet::new();
+        for id in instruments.iter().filter(|id| id.venue == ctp_venue()) {
+            let InstrumentAny::FuturesContract(future) = contract(cache, *id)? else {
+                unreachable!("contract returns a futures definition");
+            };
+            native.insert((split_future_id(id)?.1, future.raw_symbol.as_str()));
+        }
+        Ok(Self { instruments, native })
+    }
+
+    fn includes(&self, id: InstrumentId) -> bool {
+        self.instruments.is_empty() || self.instruments.contains(&id)
+    }
+
+    pub(super) fn retain_rows(
+        &self,
+        orders: &mut Vec<InvestorRow<OrderSnapshot>>,
+        trades: &mut Vec<InvestorRow<TradeSnapshot>>,
+        positions: &mut Vec<PositionSnapshot>,
+    ) {
+        if self.instruments.is_empty() {
+            return;
+        }
+        orders.retain(|row| self.includes_native(&row.exchange, &row.instrument));
+        trades.retain(|row| self.includes_native(&row.exchange, &row.instrument));
+        positions.retain(|row| self.includes_native(&row.exchange, &row.instrument));
+    }
+
+    pub(super) fn includes_native(
+        &self, exchange: &Result<CtpExchange, UnknownCtpExchange>, symbol: &str,
+    ) -> bool {
+        if self.instruments.is_empty() {
+            return true;
+        }
+        match exchange {
+            Ok(exchange) => self.native.contains(&(*exchange, symbol)),
+            Err(_) => self.native.iter().any(|&(_, raw)| raw == symbol),
+        }
+    }
+}
+
 /// Common initial standard report projection. Native command ownership
 /// is validated separately; fee evidence is supplied by the caller.
 pub(super) fn project_mass_status(
@@ -59,12 +110,13 @@ pub(super) fn project_mass_status(
     account: AccountId,
     venue: Venue,
     rates: Option<&CommissionRateObservations>,
+    scope: &MassScope<'_>,
 ) -> Result<ExecutionMassStatus> {
     coverage.ensure_current()?;
     let report = compose_mass_rows(
         &coverage.login_trading_day, &coverage.orders, &coverage.trades, &coverage.positions,
         get_atomic_clock_realtime().get_time_ns(), cache, client_id, account, venue,
-        coverage.collected_from, &CancelTimes::new(), rates, None,
+        coverage.collected_from, &CancelTimes::new(), rates, None, scope,
     )?;
     coverage.ensure_current()?;
     Ok(report)
@@ -76,6 +128,7 @@ pub(super) fn compose_read_only_mass(
     order_batch: &ReportBatch, trade_batch: &ReportBatch, position_batch: &ReportBatch,
     cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes,
     routes: Option<(&super::routing::ExecutionRoutes, u64)>,
+    scope: &MassScope<'_>,
 ) -> Result<ExecutionMassStatus> {
     let day = order_batch.trading_day.as_str();
     ensure!(trade_batch.trading_day == day && position_batch.trading_day == day,
@@ -85,7 +138,7 @@ pub(super) fn compose_read_only_mass(
     let ReportRows::Trades(native_trades) = &trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
     let ReportRows::Positions(native_positions) = &position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
     compose_mass_rows(day, native_orders, native_trades, native_positions,
-        observed, cache, client, account, venue, observed_from, cancellations, trade_batch.rates.as_deref(), routes)
+        observed, cache, client, account, venue, observed_from, cancellations, trade_batch.rates.as_deref(), routes, scope)
 }
 
 fn compose_mass_rows(
@@ -94,6 +147,7 @@ fn compose_mass_rows(
     observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
     venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes, rates: Option<&CommissionRateObservations>,
     routes: Option<(&super::routing::ExecutionRoutes, u64)>,
+    scope: &MassScope<'_>,
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
@@ -129,6 +183,9 @@ fn compose_mass_rows(
     // current-day evidence. This is not a status equality check.
     let reported_fills: HashSet<_> = fills.iter().map(|f| (f.venue_order_id, f.trade_id)).collect();
     for order in cache.orders_refs(Some(&venue), None, None, Some(&account), None) {
+        if !scope.includes(order.instrument_id()) {
+            continue;
+        }
         for event in order.events() {
             if let OrderEventAny::Filled(fill) = event {
                 let mut fields = fill.venue_order_id.as_str().split(':');
@@ -147,7 +204,7 @@ fn compose_mass_rows(
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);
-    ensure_cache_covered(cache, &mass, day)?;
+    ensure_cache_covered(cache, &mass, day, scope)?;
     Ok(mass)
 }
 
@@ -548,9 +605,9 @@ pub(super) fn project_targeted_report(
 /// A known different client can own an unassigned order; otherwise a domestic
 /// futures order without an account is ambiguous. A known CTP client with a
 /// different account also requires explicit migration/reconciliation.
-fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -> Result<()> {
+fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId, scope: &MassScope<'_>) -> Result<()> {
     for order in cache.orders_refs(None, None, None, None, None) {
-        if order.is_closed() || !(order.is_open() || order.is_inflight()
+        if !scope.includes(order.instrument_id()) || order.is_closed() || !(order.is_open() || order.is_inflight()
             || cache.is_order_dispatched(&order.client_order_id())) {
             continue;
         }
@@ -571,22 +628,22 @@ fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -
     Ok(())
 }
 
-fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus, day: &str) -> Result<()> {
-    ensure_order_ownership(cache, report.account_id, report.client_id)?;
-    ensure_no_unverified_position_correction(cache, report)?;
-    ensure_active_order_coverage(cache, report, Some(day))
+fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus, day: &str, scope: &MassScope<'_>) -> Result<()> {
+    ensure_order_ownership(cache, report.account_id, report.client_id, scope)?;
+    ensure_no_unverified_position_correction(cache, report, scope)?;
+    ensure_active_order_coverage(cache, report, Some(day), scope)
 }
 
 /// Current-day native queries do not establish terminal outcomes for older
 /// orders. The report consumer may retain a confirmed prior-day order; the
 /// isolated command recovery path still requires positive native coverage.
 pub(super) fn ensure_active_order_coverage(
-    cache: &Cache, report: &ExecutionMassStatus, report_day: Option<&str>,
+    cache: &Cache, report: &ExecutionMassStatus, report_day: Option<&str>, scope: &MassScope<'_>,
 ) -> Result<()> {
     let account = Some(&report.account_id);
     let reports = report.order_reports();
     for order in cache.orders_refs(None, None, None, account, None) {
-        if order.is_closed() || !(order.is_open() || order.is_inflight()
+        if !scope.includes(order.instrument_id()) || order.is_closed() || !(order.is_open() || order.is_inflight()
             || cache.is_order_dispatched(&order.client_order_id())) {
             continue;
         }
@@ -615,10 +672,13 @@ pub(super) fn ensure_active_order_coverage(
 /// Temporary economic representability guard: the locked Core may create
 /// synthetic position fills even when requires_authoritative_fills is true.
 /// Do not treat this as a permanent report producer or position ledger rule.
-fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
+fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMassStatus, scope: &MassScope<'_>) -> Result<()> {
     let account = Some(&report.account_id);
     let mut gross = HashMap::<(InstrumentId, PositionSide), Decimal>::new();
     for position in cache.positions_open_refs(None, None, None, account, None) {
+        if !scope.includes(position.instrument_id) {
+            continue;
+        }
         let value = gross.entry((position.instrument_id, position.side)).or_default();
         *value = value.checked_add(position.quantity.as_decimal()).context("CTP Core gross overflow")?;
     }
@@ -811,7 +871,7 @@ mod tests {
         account: AccountId,
         venue: Venue,
     ) -> Result<ExecutionMassStatus> {
-        project_mass_status(&coverage, cache, client_id, account, venue, None)
+        project_mass_status(&coverage, cache, client_id, account, venue, None, &MassScope::default())
     }
 
     /// Query responses must cover every actual fill represented by the
@@ -901,14 +961,14 @@ mod tests {
         routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderSessionEvidence::for_test(),
             &cache, &mass, &rows, &[], true).unwrap();
         let times = routes.query_cancellations(1, [&row], None).unwrap();
-        let snapshot = routes.validate_repeat_snapshot(1, &rows, &[]).unwrap();
+        let snapshot = routes.validate_repeat_snapshot(1, &rows, &[], &MassScope::default()).unwrap();
         assert_eq!(snapshot, times);
         let repeated = validate_order_trade_rows(&rows, &[], &cache, account, later, &snapshot).unwrap();
         assert_eq!(repeated[0].ts_last, first.ts_last);
         let mut stale = rows.clone();
         stale[0].state = Some(OrderState::Resting);
-        assert!(routes.validate_repeat_snapshot(1, &stale, &[]).is_err());
-        assert!(routes.validate_repeat_snapshot(2, &rows, &[]).is_err());
+        assert!(routes.validate_repeat_snapshot(1, &stale, &[], &MassScope::default()).is_err());
+        assert!(routes.validate_repeat_snapshot(2, &rows, &[], &MassScope::default()).is_err());
         assert!(routes.query_cancellations(2, [&row], None).is_err());
         let mut foreign = row.clone();
         foreign.local.order_ref = "102".into();
@@ -965,11 +1025,11 @@ mod tests {
         cache.add_order(make_order("OTHER", other), None, Some(ClientId::from("OTHER")), false).unwrap();
         cache.build_index();
         let empty = ExecutionMassStatus::new(client, account, Venue::from("CTP"), 0.into(), None);
-        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_ok());
+        assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_ok());
         cache.add_order(make_order("OWN", account), None, Some(client), false).unwrap();
         cache.build_index();
         assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
-        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_err());
+        assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_err());
     }
 
     #[test]
@@ -1004,10 +1064,10 @@ mod tests {
         cache.add_order(order, None, Some(client), false).unwrap();
         cache.build_index();
         let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
-        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_ok());
-        assert!(ensure_cache_covered(&cache, &empty, "20261201").is_err());
-        assert!(ensure_cache_covered(&cache, &empty, "20261130").is_err());
-        assert!(ensure_active_order_coverage(&cache, &empty, None).is_err());
+        assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_ok());
+        assert!(ensure_cache_covered(&cache, &empty, "20261201", &MassScope::default()).is_err());
+        assert!(ensure_cache_covered(&cache, &empty, "20261130", &MassScope::default()).is_err());
+        assert!(ensure_active_order_coverage(&cache, &empty, None, &MassScope::default()).is_err());
         assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Accepted);
     }
 
@@ -1079,7 +1139,7 @@ mod tests {
         // The same account, contract and economic terms do not prove identity.
         assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
         let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
-        assert!(ensure_cache_covered(&unresolved_cache, &empty, "20261211").is_err());
+        assert!(ensure_cache_covered(&unresolved_cache, &empty, "20261211", &MassScope::default()).is_err());
         let cmd = GenerateOrderStatusReport::new(UUID4::new(), 0.into(), Some(instrument),
             Some(id), None, None, None);
         assert!(resolve_query_identity(&unresolved_cache, client, account, &cmd).is_err());
@@ -1167,7 +1227,7 @@ mod tests {
         assert!(project(&[long.clone(), long]).is_err());
         let mut mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
         mass.add_position_reports(reports);
-        assert!(ensure_cache_covered(&Cache::default(), &mass, "20261202").is_err());
+        assert!(ensure_cache_covered(&Cache::default(), &mass, "20261202", &MassScope::default()).is_err());
     }
 
     #[test]
@@ -1357,7 +1417,7 @@ mod tests {
         // position report, and lot history is not a required input.
         coverage.positions[0].short_frozen = 1;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_err());
-        assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue(), None).is_ok());
+        assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue(), None, &MassScope::default()).is_ok());
         coverage.positions[0].short_frozen = 0;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_ok());
         let observed = get_atomic_clock_realtime().get_time_ns();
@@ -1383,9 +1443,9 @@ mod tests {
             let mixed = ExecutionCoverage::for_test("20261201".into(), positions,
                 vec![coverage.orders[0].order().clone(), external_order],
                 vec![coverage.trades[0].trade().clone(), external_trade.clone()], session_evidence.clone());
-            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None).is_err());
-            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late)).is_err());
-            let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
+            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None, &MassScope::default()).is_err());
+            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late), &MassScope::default()).is_err());
+            let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate), &MassScope::default()).unwrap();
             assert!(!super::super::commands::validate_recovered_commands(&mixed, &cache, &mass,
                 trader, client, account, &[CtpExchange::Shfe]).unwrap());
             let routes = super::super::routing::ExecutionRoutes::default();
@@ -1490,7 +1550,7 @@ mod tests {
             &batch(ReportRows::Orders(coverage.orders.clone())),
             &batch(ReportRows::Trades(coverage.trades.clone())),
             &batch(ReportRows::Positions(coverage.positions.clone())),
-            &cache, client, account, ctp_venue(), observed, &CancelTimes::new(), None,
+            &cache, client, account, ctp_venue(), observed, &CancelTimes::new(), None, &MassScope::default(),
         ).unwrap();
         // Retain raw sources for the later forward-status case, not a
         // second runtime state. The legacy fixture remains separately tested.
@@ -1616,12 +1676,12 @@ mod tests {
             isolated.orders = native_orders.clone();
             isolated.trades = native_trades.clone();
             isolated.positions = native_positions.clone();
-            let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue(), None).unwrap();
+            let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue(), None, &MassScope::default()).unwrap();
             let public_mass = compose_read_only_mass(
                 &batch(ReportRows::Orders(native_orders)),
                 &batch(ReportRows::Trades(native_trades)),
                 &batch(ReportRows::Positions(native_positions)),
-                &cache, client, account, ctp_venue(), observed, &CancelTimes::new(), None,
+                &cache, client, account, ctp_venue(), observed, &CancelTimes::new(), None, &MassScope::default(),
             ).unwrap();
             // Different collection timestamps are expected; the native
             // economic facts and forward status must agree.

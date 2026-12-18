@@ -1290,3 +1290,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 项目布局检查和 `cargo check --locked --offline --all-targets --no-default-features --features ctp,arrow,native-indicator-probe` 通过。独立 Core 消费者和市场回放均通过全目标编译检查，Core 消费者 `market-consumers` 实际运行退出 0。
 
 普通离线回归无 SDK 65 项通过、2 项忽略，原厂 CTP 556 项通过、19 项忽略。原厂 `--startup-abort` 三个场景通过，覆盖 Owned 信号、Hosted 停止标志及启动对账超时后的 SDK Release。双 SDK 分别以 `<family>,native-indicator-probe` 运行 `actor_history_warmup_and_replay_share_native_cache_and_indicator_paths`，各 1 通过，确认历史/实时接缝上的原生 EMA 等价性。全量回归以干净的升级提交另行记录。
+
+### Trader 启动对账合约范围（2026-12-18）
+
+基线 `ace011c`，Nautilus `930aa1a2`。公开执行客户端处理 `LiveExecutionEngineConfig.reconciliation_instrument_ids` 传入的启动范围。按缓存提供的真实交易所和原生合约匹配订单、成交、持仓，在经济投影、Core 缓存覆盖检查和启动见证登记前筛选。账户级原生查询、交易日/会话校验、范围内费用及覆盖要求继续生效。空范围使用全账户逻辑。后续按范围查询只要求被选合约的已知见证出现在回包中。
+
+离线执行 `python3 -u tests/regression/run-native-command-fixture.py --family <ctp|openctp> --startup-scope`，双 SDK 各 3/3 PASS。同一份模拟账户事实中，选择有费率的 rb2701 时，范围外 hc2701 的缺费成交不阻断启动，Core 仅对账 rb2701，后续私有平仓及重复回报通过；选择缺费 hc2701 或使用空范围时，启动均因缺少适用费率拒绝，Core 没有应用残缺报告。每案原生 SDK 执行 Release，报单和撤单原生入口均未进入。现有 `held_report_preserves_original_fee_and_never_infers_mixed_close_allocation` 专项增加范围内/外见证断言，双 SDK 各 1/1 PASS。证据目录 `test_data/local/evidence/validation/startup-scope.2b05n_mg`。
+
+本次仅执行离线专项。升级后的全量回归按用户决定暂缓。

@@ -692,6 +692,7 @@ public:
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
         if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
+        if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2
             && !(recovered_close_fill() && recovered_close_filled_.load())) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
@@ -882,6 +883,13 @@ public:
             }
             std::printf("Fixture public opening timestamp %s%s\n", queried_open_.TradeDate, queried_open_.TradeTime);
             std::fflush(stdout);
+            if (scoped_mass_fixture()) {
+                auto other = order;
+                std::strcpy(other.InstrumentID, "hc2701");
+                std::strcpy(other.OrderRef, "29");
+                std::strcpy(other.OrderSysID, "   125");
+                spi_->OnRspQryOrder(&other, nullptr, id, false);
+            }
             spi_->OnRspQryOrder(&order, nullptr, id, true);
             return 0;
         }
@@ -1079,6 +1087,16 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         if (public_mass()) {
+            if (scoped_mass_fixture()) {
+                auto other = queried_open_;
+                std::strcpy(other.InstrumentID, "hc2701");
+                std::strcpy(other.OrderRef, "29");
+                std::strcpy(other.OrderSysID, "   125");
+                std::strcpy(other.TradeID, "75");
+                spi_->OnRspQryTrade(&other, nullptr, id, false);
+                std::puts("Fixture Trader provided a second startup trade without a rate");
+                std::fflush(stdout);
+            }
             spi_->OnRspQryTrade(&queried_open_, nullptr, id, true);
             return 0;
         }
@@ -1365,6 +1383,10 @@ private:
         const auto scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "public-mass") == 0 ||
                             std::strcmp(scenario, "public-replay") == 0);
+    }
+
+    static bool scoped_mass_fixture() {
+        return public_mass() && std::getenv("CTP_FIXTURE_MASS_SCOPE") != nullptr;
     }
 
     static std::time_t wall_second() {

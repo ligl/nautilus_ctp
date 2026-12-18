@@ -189,6 +189,8 @@ def main():
                        help="actual LiveNode report deadline followed by fresh reconciliation")
     modes.add_argument("--receipt-fill", action="store_true",
                        help="hold a collected report receipt across a real private fill")
+    modes.add_argument("--startup-scope", action="store_true",
+                       help="verify LiveNode startup with a limited instrument scope")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -204,6 +206,32 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.startup_scope:
+            for scope in ("funded", "unpriced", "account"):
+                marker = Path(directory) / f"scope-{scope}"
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="public-mass",
+                                 CTP_FIXTURE_MASS_SCOPE=scope,
+                                 CTP_FIXTURE_FEE_MODE="settlement-rates",
+                                 CTP_FIXTURE_LOGIN_DAY=time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600)),
+                                 CTP_FIXTURE_PRIVATE_TRADE_FILE=str(marker))
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scope
+                assert result.stdout.count("Fixture Trader provided a second startup trade without a rate") == 1, scope
+                assert result.stdout.count("Fixture Trader released") == 1, scope
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scope
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scope
+                expected = ("standard LiveNode execution: public-mass PASS" if scope == "funded"
+                            else "Scoped startup rejected missing commission as expected")
+                assert expected in result.stdout, scope
+                assert not marker.exists(), scope
+            return
         if args.prior_active_orders:
             for scenario in ("r4-prior-active-observe", "r4-prior-active-conflict"):
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario)

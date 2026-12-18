@@ -661,7 +661,7 @@ pub(super) fn validate_recovered_commands(
         "CTP recovery account or route conflict");
     // A report can be valid while historical active order outcomes are
     // unknown. The isolated command recovery requires stronger evidence.
-    reports::ensure_active_order_coverage(cache, mass, None)?;
+    reports::ensure_active_order_coverage(cache, mass, None, &reports::MassScope::default())?;
     let reports = mass.order_reports();
     let mut checked_positions = HashSet::new();
     for observation in &coverage.orders {

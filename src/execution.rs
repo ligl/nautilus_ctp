@@ -417,7 +417,7 @@ impl CtpExecutionClient {
 
     /// The host may request another snapshot without reinstalling private
     /// routes. A single activity revision must cover all three native queries.
-    async fn generate_repeat_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
+    async fn generate_repeat_mass(&self, generation: u64, instruments: &[InstrumentId]) -> Result<ExecutionMassStatus> {
         let observed_from = get_atomic_clock_realtime().get_time_ns();
         let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader session evidence unavailable")?;
@@ -430,17 +430,20 @@ impl CtpExecutionClient {
             self.execution_routes.ensure_healthy(generation)
         };
         check_snapshot()?;
-        let orders = self.collect_mass_report_batch(generation, ReportQuery::Orders(None)).await?;
-        let trades = self.collect_mass_report_batch(generation, ReportQuery::Trades).await?;
-        let positions = self.collect_mass_report_batch(generation, ReportQuery::Positions).await?;
+        let mut orders = self.collect_mass_report_batch(generation, ReportQuery::Orders(None)).await?;
+        let mut trades = self.collect_mass_report_batch(generation, ReportQuery::Trades).await?;
+        let mut positions = self.collect_mass_report_batch(generation, ReportQuery::Positions).await?;
         check_snapshot()?;
-        let ReportRows::Orders(native_orders) = &orders.rows else { bail!("CTP unexpected order batch"); };
-        let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
-        let cancellations = self.execution_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?;
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        let scope = reports::MassScope::new(&cache, instruments)?;
+        let ReportRows::Orders(native_orders) = &mut orders.rows else { bail!("CTP unexpected order batch"); };
+        let ReportRows::Trades(native_trades) = &mut trades.rows else { bail!("CTP unexpected trade batch"); };
+        let ReportRows::Positions(native_positions) = &mut positions.rows else { bail!("CTP unexpected position batch"); };
+        scope.retain_rows(native_orders, native_trades, native_positions);
+        let cancellations = self.execution_routes.validate_repeat_snapshot(generation, native_orders, native_trades, &scope)?;
         let report = reports::compose_read_only_mass(
             &orders, &trades, &positions, &cache, self.client_id, self.account_id(), self.venue(),
-            observed_from, &cancellations, Some((&self.execution_routes, generation)),
+            observed_from, &cancellations, Some((&self.execution_routes, generation)), &scope,
         )?;
         check_snapshot()?;
         Ok(report)
@@ -777,6 +780,14 @@ impl ExecutionClient for CtpExecutionClient {
         &self,
         lookback: Option<u64>,
     ) -> Result<Option<ExecutionMassStatus>> {
+        self.generate_startup_mass_status(lookback, &[]).await
+    }
+
+    async fn generate_startup_mass_status(
+        &self,
+        lookback: Option<u64>,
+        instruments: &[InstrumentId],
+    ) -> Result<Option<ExecutionMassStatus>> {
         ensure!(
             lookback.is_none(),
             "CTP does not yet support bounded execution history"
@@ -789,7 +800,7 @@ impl ExecutionClient for CtpExecutionClient {
         let isolated = self.native_send_enabled();
         if self.execution_routes.is_active(generation) {
             ensure!(!isolated, "CTP startup execution routes already installed for this generation");
-            return self.generate_repeat_mass(generation).await.map(Some);
+            return self.generate_repeat_mass(generation, instruments).await.map(Some);
         }
         ensure!(self.has_initial_execution_evidence(),
             "CTP private execution state changed before reconciliation");
@@ -804,18 +815,22 @@ impl ExecutionClient for CtpExecutionClient {
                 generation,
                 response: sender,
             }))?;
-        let (coverage, rates) = receiver
+        let (mut coverage, rates) = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
         let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader session evidence unavailable")?;
         let (report, command_seed) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            // The isolated send fixture still needs its account-wide
+            // command baseline. The public route uses LiveNode's scope.
+            let scope = reports::MassScope::new(&cache, if isolated { &[] } else { instruments })?;
+            scope.retain_rows(&mut coverage.orders, &mut coverage.trades, &mut coverage.positions);
             // Standard reports use the same economic evidence irrespective
             // of command admission. A fixture fee oracle is never an input.
             let report = reports::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
-                rates.as_deref(),
+                rates.as_deref(), &scope,
             )?;
             let command_seed = if isolated {
                 let unknown_fee = commands::validate_recovered_commands(&coverage, &cache, &report,

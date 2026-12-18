@@ -672,6 +672,20 @@ async fn native_live_node_orders() -> Result<()> {
         volume_multiple: 10, price_tick: Decimal::ONE,
     }, UnixNanos::default(), UnixNanos::default())?;
     let fee_id = definition.id;
+    let mass_scope = std::env::var("CTP_FIXTURE_MASS_SCOPE").ok();
+    let other_definition = mass_scope.as_ref().map(|_| {
+        crate::common::parse::parse_future(crate::common::parse::CtpInstrument {
+            instrument_id: "hc2701", exchange_id: "SHFE", product_id: "hc",
+            product_class: "1", delivery_year: 2027, delivery_month: 1, open_date: "20260102", expire_date: "20270115",
+            volume_multiple: 10, price_tick: Decimal::ONE,
+        }, UnixNanos::default(), UnixNanos::default())
+    }).transpose()?;
+    let reconciliation_instrument_ids = match mass_scope.as_deref() {
+        None | Some("account") => None,
+        Some("funded") => Some(vec![fee_id.to_string()]),
+        Some("unpriced") => Some(vec![other_definition.as_ref().unwrap().id.to_string()]),
+        Some(value) => anyhow::bail!("Unknown startup fixture scope {value}"),
+    };
     let config = CtpExecutionClientConfig {
         trader: CtpTraderConfig {
             front: CtpFrontConfig {
@@ -706,6 +720,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut exec_config = LiveExecutionEngineConfig {
         reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
         generate_missing_orders: false,
+        reconciliation_instrument_ids,
         ..Default::default()
     };
     if runtime_abort {
@@ -747,6 +762,9 @@ async fn native_live_node_orders() -> Result<()> {
         }));
     }
     let mut node = builder.build()?;
+    if let Some(other) = other_definition {
+        node.kernel().cache().borrow_mut().add_instrument(other.into())?;
+    }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
     if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-physical-refresh" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict" | "r4-prior-active-observe" | "r3-recovered-close-fill") {
@@ -968,6 +986,16 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if matches!(mass_scope.as_deref(), Some("unpriced" | "account")) {
+        let error = run.expect_err("Missing in-scope commission must fail startup");
+        assert!(format!("{error:#}").contains("Missing bound CTP commission rate"), "{error:#}");
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        assert!(terminal.borrow().is_none(), "Strategy ran despite missing startup commission");
+        assert!(cache.borrow().orders_refs(None, None, None, None, None).is_empty());
+        node.dispose();
+        println!("Scoped startup rejected missing commission as expected");
+        return Ok(());
+    }
     if runtime_abort {
         run?;
         assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);

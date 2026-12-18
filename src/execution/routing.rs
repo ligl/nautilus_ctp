@@ -396,11 +396,12 @@ impl ExecutionRoutes {
         Ok(())
     }
 
-    /// Compare a repeat account-wide mass observation with all previously
+    /// Compare a repeat mass observation with all previously
     /// retained native facts, including fills not yet associated to orders.
     /// A query is not a private stream ACK or proof of economic continuity.
     pub(super) fn validate_repeat_snapshot(&self, generation: u64,
         orders: &[InvestorRow<OrderSnapshot>], trades: &[InvestorRow<TradeSnapshot>],
+        scope: &reports::MassScope<'_>,
     ) -> Result<reports::CancelTimes> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|r| r.generation == generation && r.fault.is_none())
@@ -425,7 +426,9 @@ impl ExecutionRoutes {
             }
         }
         ensure!(routes.native_orders.iter().all(|(id, row)|
-            row.route != OrderRoute::Report || order_ids.contains(id)),
+            row.route != OrderRoute::Report
+                || !scope.includes_native(&row.native.exchange, &row.native.instrument)
+                || order_ids.contains(id)),
             "CTP repeat mass omits a retained native order");
 
         let mut trade_ids = std::collections::HashSet::new();
@@ -439,7 +442,8 @@ impl ExecutionRoutes {
                 ensure!(prior.native.trade() == row.trade(), "CTP mass trade contradicts delivered evidence");
             }
         }
-        ensure!(routes.trades.keys().all(|id| trade_ids.contains(id)),
+        ensure!(routes.trades.iter().all(|(id, row)|
+            !scope.includes_native(&row.native.exchange, &row.native.instrument) || trade_ids.contains(id)),
             "CTP repeat mass omits a retained native trade");
         Ok(times)
     }
@@ -1520,7 +1524,7 @@ mod tests {
         assert!(events.try_recv().is_err());
         let held_rows = [&opening, &closing].into_iter().map(|row|
             InvestorRow::trade_for_test(row.clone(), "test", "investor")).collect::<Vec<_>>();
-        routes.validate_repeat_snapshot(1, &[], &held_rows)?;
+        routes.validate_repeat_snapshot(1, &[], &held_rows, &reports::MassScope::default())?;
         assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held_count, 2);
         // Fill the remaining shared witness slots with isolated synthetic
         // occupancy, not delivered economic facts. Held trades already own
@@ -1593,14 +1597,22 @@ mod tests {
                 [&opening, &closing].into_iter().map(|row|
                     InvestorRow::trade_for_test(row.clone(), "test", "investor")).collect::<Vec<_>>())
         };
-        routes.validate_repeat_snapshot(1, &orders, &trades)?;
-        assert!(routes.validate_repeat_snapshot(1, &orders, &trades[..1]).is_err());
+        routes.validate_repeat_snapshot(1, &orders, &trades, &reports::MassScope::default())?;
+        assert!(routes.validate_repeat_snapshot(1, &orders, &trades[..1], &reports::MassScope::default()).is_err());
+        let other_instrument = crate::execution::commands::tests::contract();
+        let selected = [other_instrument.id()];
+        cache.add_instrument(other_instrument)?;
+        let other_scope = reports::MassScope::new(&cache, &selected)?;
+        routes.validate_repeat_snapshot(1, &[], &[], &other_scope)?;
+        let selected = [id];
+        let same_scope = reports::MassScope::new(&cache, &selected)?;
+        assert!(routes.validate_repeat_snapshot(1, &orders, &trades[..1], &same_scope).is_err());
         // A repeat query may discover a new trade without claiming delivery.
         let discovered = trade("44", "103", "77", CtpOrderSide::Buy, Offset::Open, 1, "09:03:00");
         let mut extended = trades.clone();
         extended.push(InvestorRow::trade_for_test(discovered, "test", "investor"));
-        routes.validate_repeat_snapshot(1, &orders, &extended)?;
-        assert!(routes.validate_repeat_snapshot(1, &orders[..1], &trades).is_err());
+        routes.validate_repeat_snapshot(1, &orders, &extended, &reports::MassScope::default())?;
+        assert!(routes.validate_repeat_snapshot(1, &orders[..1], &trades, &reports::MassScope::default()).is_err());
         // Even earlier opening trades do not certify an allocation for a
         // generic close. No fee, witness, or event may be invented.
         let failed = trade("45", "104", "78", CtpOrderSide::Sell, Offset::Close, 1, "09:04:00");

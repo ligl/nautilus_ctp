@@ -144,7 +144,7 @@ let builder = builder.add_data_client_with_routing(
 
 完整接入示例见 [node_data_tester.rs](examples/node_data_tester.rs)，包含客户端配置、统一 CTP 路由及策略订阅。
 
-**Trader 宿主配置（当前锁定 Nautilus 版本）：** CTP-only LiveNode 应保留 `reconciliation: true`，显式设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`；若开启定期 open check，使用 `open_check_lookback_mins: None`。Core 默认允许生成缺失订单，`requires_authoritative_fills` 并不能全面阻止 position-only 合成成交。此为宿主全局策略，不由 Adapter 静默设置，多 Adapter 部署须评估其他 venue 的需求。详见[系统集成复审 §2.1](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。锁定 Core 的 Hosted 模式 `handle.stop()` 不唤醒启动对账中的等待，宿主须设置有限 `timeout_reconciliation`；Owned 模式的 SIGTERM 可以中断该等待。Running 阶段的报告等待取消与原生查询自身超时不同，已取得双 SDK 隔离验证。生产发送仍关闭。
+**Trader 宿主配置（当前锁定 Nautilus 版本）：** CTP-only LiveNode 应保留 `reconciliation: true`，显式设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`；若开启定期 open check，使用 `open_check_lookback_mins: None`。`reconciliation_instrument_ids` 可限定公开客户端的启动对账投影，空范围使用全账户。Core 默认允许生成缺失订单，`requires_authoritative_fills` 并不能全面阻止 position-only 合成成交。此为宿主全局策略，不由 Adapter 静默设置，多 Adapter 部署须评估其他 venue 的需求。详见[系统集成复审 §2.1](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。锁定 Core 的 Hosted 模式 `handle.stop()` 不唤醒启动对账中的等待，宿主须设置有限 `timeout_reconciliation`；Owned 模式的 SIGTERM 可以中断该等待。Running 阶段的报告等待取消与原生查询自身超时不同，已取得双 SDK 隔离验证。生产发送仍关闭。
 
 ### Configuration
 
