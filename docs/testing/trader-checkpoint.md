@@ -1329,4 +1329,10 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 
 双 SDK 以锁定依赖离线运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --runtime-canceled-fill`，各 5/5 PASS。测试使用标准有界成交报告任务并由实际 ExecutionEngine 应用。两手补一手后保留 `Canceled`，一手补足后推进为 `Filled`。两案复查后均保留一笔原生 TradeID、一次手续费和一手持仓。缺少费用证据、成交晚于柜台撤单时间、成交量超过柜台撤单时的累计量三案均拒绝，Core 无新增成交或持仓。各案确认 SDK Release 和零原生报撤调用。
 
-同次验证重跑 `--canceled-fill-recovery`，CTP 与 OpenCTP 的启动对账各 5/5 PASS。运行期结果覆盖报告任务和 Core 入账，周期触发和实际柜台证据仍待验。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/runtime-canceled-fill-5K1imE`。
+同次验证重跑 `--canceled-fill-recovery`，CTP 与 OpenCTP 的启动对账各 5/5 PASS。运行期结果覆盖报告任务和 Core 入账。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/runtime-canceled-fill-5K1imE`。
+
+### LiveNode 周期持仓检查补记迟到成交（2026-12-18）
+
+基线 `80e3ed2`。用公开 CTP 执行客户端启动实际 LiveNode。启动时 Core 有两笔已撤订单，原生快照无成交和持仓。周期检查发现柜台多头两手后，LiveNode 自行发起有界成交查询。夹具返回同一合约的两笔原生成交。两手订单补一手后仍为 `Canceled`，一手订单补足后转为 `Filled`。Core 保留两个原 ClientOrderId 和两个原生 TradeID，各计入一笔成交及 3.1062 CNY 手续费，合计多头两手。
+
+以锁定依赖离线执行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --periodic-canceled-fill`，CTP 1/1 PASS，OpenCTP 1/1 PASS。各案检查一次周期差异、一次原生成交查询、一次 SDK Release 和零原生报撤调用。测试配置回看一分钟，启动对账完成 61 秒后开放周期调度，使回看窗口完整落在已观测会话内。停机保留测试持仓用于最终断言，两套均记录了两条残余持仓告警。全量回归继续暂停，实际柜台仍待验。证据目录 `test_data/local/evidence/validation/periodic-canceled-fill-yPzt5y`。

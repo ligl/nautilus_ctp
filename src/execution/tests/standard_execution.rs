@@ -13,6 +13,138 @@ use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, S
 use super::*;
 use crate::{config::CtpAuthentication, close::{CloseAvailability, ClosePriority, Offset, allocate_close}};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the compiled local SDK fixture, no broker access"]
+async fn native_periodic_canceled_fill_recovery() -> Result<()> {
+    use std::cell::Cell;
+
+    use nautilus_common::logging::logger::LoggerConfig;
+    use nautilus_core::UUID4;
+    use nautilus_model::{
+        events::{OrderEventAny, PositionEvent},
+        identifiers::StrategyId,
+        orders::{LimitOrder, OrderAny},
+    };
+
+    let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+    ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+        "Isolated fixture required");
+    ensure!(std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")? == "periodic",
+        "Periodic canceled fill fixture required");
+    let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
+    let instrument = commands::tests::contract();
+    let id = instrument.id();
+    let trader = TraderId::from("TESTER-001");
+    let strategy = StrategyId::from("FIXTURE-001");
+    let account = AccountId::from("CTP-TEST");
+    let client = ClientId::from("CTP");
+    let config = CtpExecutionClientConfig {
+        trader: CtpTraderConfig {
+            front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+            credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+            authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+        },
+        exchanges: vec![CtpExchange::Shfe], account_id: account,
+        investor_id: "investor".into(), native_account_id: "funds".into(),
+        connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], account_refresh_interval: None,
+    };
+    let routing = config.routing();
+    let mut node = LiveNode::builder(trader, Environment::Sandbox)?
+        .with_logging(LoggerConfig::from_spec("stdout=Warn;is_colored=false")?)
+        .with_delay_post_stop_secs(0)
+        .with_timeout_reconciliation_secs(15)
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            reconciliation: true,
+            generate_missing_orders: false,
+            position_check_interval_secs: Some(1.0),
+            position_check_lookback_mins: 1,
+            position_check_threshold_ms: 0,
+            // Schedule the first periodic check after its full lookback is
+            // inside the observed session. The fixture waits for that query.
+            reconciliation_startup_delay_secs: 61.0,
+            ..Default::default()
+        })
+        .add_exec_client_with_routing(Some("CTP".into()),
+            Box::new(crate::factories::CtpExecutionClientFactory), Box::new(config), routing)?
+        .build()?;
+    let orders = [
+        (ClientOrderId::from("O-PERIODIC-PARTIAL"), "123", "73", 2, OrderStatus::Canceled),
+        (ClientOrderId::from("O-PERIODIC-FULL"), "124", "74", 1, OrderStatus::Filled),
+    ];
+    let at = native_facts::event_time(&day, "00:00:00")?;
+    let cache = node.kernel().cache();
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument)?;
+        for (owner, native_venue, _, quantity, _) in orders {
+            let venue = native_facts::order_id(id, &day, native_venue)?;
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, id, owner, OrderSide::Buy, Quantity::from(quantity), Price::from("3100"),
+                TimeInForce::Day, None, false, false, false, None, None, None, None, None, None,
+                None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, id, owner, account, UUID4::new(), at, at,
+            )))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, id, owner, venue, account, UUID4::new(), at, at, false,
+            )))?;
+            order.apply(OrderEventAny::Canceled(OrderCanceled::new(
+                trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account), None,
+            )))?;
+            cache.add_order(order, None, Some(client), false)?;
+        }
+        cache.build_index();
+    }
+    let handle = node.handle();
+    let position_events = Rc::new(Cell::new(0));
+    let handler = {
+        let position_events = position_events.clone();
+        TypedHandler::from(move |event: &PositionEvent| {
+            assert_eq!((event.instrument_id(), event.account_id()), (id, account));
+            assert!(matches!(event, PositionEvent::PositionOpened(_) | PositionEvent::PositionChanged(_)));
+            position_events.set(position_events.get() + 1);
+            if position_events.get() == 2 { handle.stop(); }
+        })
+    };
+    let topic = "events.position.FIXTURE-001";
+    msgbus::subscribe_position_events(topic.into(), handler.clone(), None);
+    let run = tokio::time::timeout(Duration::from_secs(100), node.run_with_mode(NodeRunMode::Hosted)).await;
+    msgbus::unsubscribe_position_events(topic.into(), &handler);
+    run.context("Periodic reconciliation did not apply both fills")??;
+    assert_eq!(position_events.get(), 2);
+    let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+    {
+        let cache = cache.borrow();
+        let mut expected_trades = Vec::new();
+        for (owner, venue, native_trade, _, status) in orders {
+            let order = cache.order(&owner).context("Missing reconciled order")?;
+            assert_eq!(order.venue_order_id(), Some(native_facts::order_id(id, &day, venue)?));
+            assert_eq!((order.status(), order.filled_qty()), (status, Quantity::from(1)));
+            let trade = TradeId::new_checked(format!("{id}:{day}:{native_trade}"))?;
+            assert_eq!(order.trade_ids(), vec![&trade]);
+            assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+            let [OrderEventAny::Filled(fill)] = &order.events()[4..] else {
+                bail!("Expected one event after the original cancellation of {owner}");
+            };
+            assert!(fill.reconciliation);
+            expected_trades.push(trade);
+        }
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert!(positions.iter().all(|position| position.side == PositionSide::Long));
+        let quantity = positions.iter().map(|position| position.quantity.as_decimal()).sum::<Decimal>();
+        assert_eq!(quantity, Decimal::from(2));
+        let mut trades = positions.iter().flat_map(|position| &position.events)
+            .map(|fill| { assert_eq!(fill.commission, Some(fee)); fill.trade_id }).collect::<Vec<_>>();
+        trades.sort_unstable();
+        expected_trades.sort_unstable();
+        assert_eq!(trades, expected_trades);
+    }
+    node.dispose();
+    println!("LiveNode periodic canceled fill recovery: PASS");
+    Ok(())
+}
+
 #[derive(Debug)]
 struct FixtureFactory;
 

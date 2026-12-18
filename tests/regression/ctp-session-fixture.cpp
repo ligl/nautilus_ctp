@@ -745,6 +745,15 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         ++position_queries_;
+        const auto runtime_recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
+        const bool periodic_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic") == 0;
+        if (periodic_recovery && position_queries_ == 2) {
+            auto order = private_order_row(false, true, "27", "   123");
+            queried_open_ = private_trade_row();
+            stamp_current(order, queried_open_);
+            std::puts("Fixture Trader exposed the periodic position discrepancy");
+            std::fflush(stdout);
+        }
         if (physical_refresh()) {
             std::puts(position_queries_ == 1
                 ? "Fixture Trader initial physical freeze mismatch"
@@ -757,7 +766,8 @@ public:
             std::strcpy(row.InvestorID, "investor");
             std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "%s", instrument);
             std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
-            std::strcpy(row.TradingDay, public_mass() ? queried_open_.TradingDay : (overnight() ? "20261202" : "20261201"));
+            std::strcpy(row.TradingDay, (public_mass() || periodic_recovery)
+                ? queried_open_.TradingDay : (overnight() ? "20261202" : "20261201"));
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.PosiDirection = direction;
             row.PositionDate = overnight() ? THOST_FTDC_PSD_History : THOST_FTDC_PSD_Today;
@@ -766,6 +776,7 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (periodic_recovery && position_queries_ > 1) emit(fee_symbol(), THOST_FTDC_PD_Long, 2);
         if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
         if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
@@ -1169,19 +1180,32 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
-        if (std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
+        if (const auto recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            const bool periodic = std::strcmp(recovery, "periodic") == 0;
             if (!runtime_canceled_fill_startup_queried_) {
                 runtime_canceled_fill_startup_queried_ = true;
                 // The first snapshot omits the fill. Its execution is
                 // already inside the later reconciliation request's window.
-                if (queried_open_.TradeID[0] == '\0') {
+                if (!periodic && queried_open_.TradeID[0] == '\0') {
                     auto order = private_order_row(false, true, "27", "   123");
                     queried_open_ = private_trade_row();
                     stamp_current(order, queried_open_);
                 }
                 spi_->OnRspQryTrade(nullptr, nullptr, id, true);
+                return 0;
+            }
+            if (periodic) {
+                if (position_queries_ < 2 || queried_open_.TradeID[0] == '\0') return -98;
+                auto second = queried_open_;
+                std::strcpy(second.OrderRef, "28");
+                std::strcpy(second.OrderSysID, "   124");
+                std::strcpy(second.TradeID, "74");
+                std::puts("Fixture Trader returned two late fills to periodic reconciliation");
+                std::fflush(stdout);
+                spi_->OnRspQryTrade(&queried_open_, nullptr, id, false);
+                spi_->OnRspQryTrade(&second, nullptr, id, true);
                 return 0;
             }
             std::puts("Fixture Trader returned late fill through the independent query");
