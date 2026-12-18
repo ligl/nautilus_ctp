@@ -197,6 +197,8 @@ def main():
                        help="verify late fills through the standard independent fill query")
     modes.add_argument("--periodic-canceled-fill", action="store_true",
                        help="verify late fills triggered by LiveNode's periodic position check")
+    modes.add_argument("--periodic-gross-position", action="store_true",
+                       help="verify that LiveNode detects a gross position difference when net is equal")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
     args = parser.parse_args()
@@ -214,14 +216,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
-        if args.periodic_canceled_fill:
+        if args.periodic_canceled_fill or args.periodic_gross_position:
             day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
+            mode = "periodic-gross" if args.periodic_gross_position else "periodic"
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--offline", "--no-default-features",
                  "--features", args.family, "--lib",
                  "execution::tests::standard_execution::native_periodic_canceled_fill_recovery",
                  "--", "--exact", "--ignored", "--nocapture"],
-                env=dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL="periodic",
+                env=dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL=mode,
                          CTP_FIXTURE_FEE_MODE="settlement-rates", CTP_FIXTURE_LOGIN_DAY=day),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
             )
@@ -232,7 +235,7 @@ def main():
             assert result.stdout.count("Fixture Trader released") == 1
             assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
             assert "Fixture Trader entered ReqOrderAction" not in result.stdout
-            assert "LiveNode periodic canceled fill recovery: PASS" in result.stdout
+            assert f"LiveNode {mode} canceled fill recovery: PASS" in result.stdout
             return
         if args.runtime_canceled_fill:
             day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))

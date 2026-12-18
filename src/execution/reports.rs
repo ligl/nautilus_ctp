@@ -188,6 +188,10 @@ fn compose_mass_rows(
     let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, rates, routes,
         FillScope::ValidatedMass { canceled_fill_deltas: &canceled_fill_deltas })?;
     let positions = independent_position_reports(native_positions, day, observed, cache, account, None)?;
+    // Startup evaluates unattributed hedged exposure differently from the
+    // runtime gross comparison. The adapter has no native position IDs.
+    ensure!(positions.windows(2).all(|pair| pair[0].instrument_id != pair[1].instrument_id),
+        "CTP gross dual-sided position cannot be reconciled at startup without venue position identity");
 
     // Missing previously booked same-day fills also cannot certify complete
     // current-day evidence. This is not a status equality check.
@@ -433,13 +437,16 @@ pub(super) fn independent_position_reports(
     }
     let mut reports = Vec::with_capacity(quantities.len());
     for (id, [long, short]) in quantities {
-        ensure!(long == 0 || short == 0,
-            "CTP gross dual-sided position cannot be reconciled without venue position identity");
-        let (side, qty) = if long > 0 { (PositionSide::Long, long) }
-            else if short > 0 { (PositionSide::Short, short) }
-            else { (PositionSide::Flat, 0) };
-        reports.push(PositionStatusReport::new(account, id, side,
-            Quantity::from_decimal_dp(Decimal::from(qty), 0)?, observed, observed, None, None, None));
+        let sides: &[(PositionSide, i64)] = match (long, short) {
+            (0, 0) => &[(PositionSide::Flat, 0)],
+            (0, _) => &[(PositionSide::Short, short)],
+            (_, 0) => &[(PositionSide::Long, long)],
+            _ => &[(PositionSide::Long, long), (PositionSide::Short, short)],
+        };
+        for &(side, qty) in sides {
+            reports.push(PositionStatusReport::new(account, id, side,
+                Quantity::from_decimal_dp(Decimal::from(qty), 0)?, observed, observed, None, None, None));
+        }
     }
     reports.sort_by_key(|row| row.instrument_id);
     Ok(reports)
@@ -1247,7 +1254,16 @@ mod tests {
         assert_eq!(reports[0].quantity, Quantity::from(3));
         assert_eq!(reports[0].position_side, PositionSide::Long);
         assert!(reports[0].venue_position_id.is_none() && reports[0].avg_px_open.is_none());
-        assert!(project(&[long.clone(), short]).is_err());
+        let native_positions = [long.clone(), short];
+        let both = project(&native_positions).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!((both[0].position_side, both[0].quantity), (PositionSide::Long, Quantity::from(3)));
+        assert_eq!((both[1].position_side, both[1].quantity), (PositionSide::Short, Quantity::from(2)));
+        assert!(both.iter().all(|report| report.venue_position_id.is_none() && report.avg_px_open.is_none()));
+        let error = compose_mass_rows("20261201", &[], &[], &native_positions,
+            1.into(), &cache, ClientId::from("CTP"), account, ctp_venue(), 1.into(),
+            &CancelTimes::new(), None, None, &MassScope::default()).unwrap_err();
+        assert!(error.to_string().contains("cannot be reconciled at startup without venue position identity"));
         assert!(project(&[long.clone(), long]).is_err());
         let mut mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
         mass.add_position_reports(reports);
@@ -1271,7 +1287,7 @@ mod tests {
         let old = row(CtpPositionSide::Long, PositionBucket::Yesterday, 3);
         let project = |rows: &[PositionSnapshot]| independent_position_reports(
             rows, "20261201", 1.into(), &cache, account, Some(id));
-        let reports = project(&[long.clone(), old]).unwrap();
+        let reports = project(&[long.clone(), old.clone()]).unwrap();
         assert_eq!(reports[0].quantity, Quantity::from(5));
         assert_eq!(reports[0].position_side, PositionSide::Long);
         assert!(reports[0].venue_position_id.is_none());
@@ -1280,7 +1296,10 @@ mod tests {
         assert!(project(&[]).unwrap().is_empty());
         assert!(project(&[long.clone(), long.clone()]).is_err());
         let short = row(CtpPositionSide::Short, PositionBucket::Today, 1);
-        assert!(project(&[long, short]).is_err());
+        let both = project(&[long, old, short]).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!((both[0].position_side, both[0].quantity), (PositionSide::Long, Quantity::from(5)));
+        assert_eq!((both[1].position_side, both[1].quantity), (PositionSide::Short, Quantity::from(1)));
     }
 
     #[test]

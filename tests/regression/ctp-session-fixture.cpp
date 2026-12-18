@@ -746,7 +746,9 @@ public:
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         ++position_queries_;
         const auto runtime_recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
-        const bool periodic_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic") == 0;
+        const bool gross_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic-gross") == 0;
+        const bool periodic_recovery = gross_recovery ||
+            (runtime_recovery && std::strcmp(runtime_recovery, "periodic") == 0);
         if (periodic_recovery && position_queries_ == 2) {
             auto order = private_order_row(false, true, "27", "   123");
             queried_open_ = private_trade_row();
@@ -776,7 +778,10 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
-        if (periodic_recovery && position_queries_ > 1) emit(fee_symbol(), THOST_FTDC_PD_Long, 2);
+        if (periodic_recovery && position_queries_ > 1) {
+            emit(fee_symbol(), THOST_FTDC_PD_Long, gross_recovery ? 1 : 2);
+            if (gross_recovery) emit(fee_symbol(), THOST_FTDC_PD_Short, 1);
+        }
         if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
         if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
@@ -1183,7 +1188,8 @@ public:
         if (const auto recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
-            const bool periodic = std::strcmp(recovery, "periodic") == 0;
+            const bool gross = std::strcmp(recovery, "periodic-gross") == 0;
+            const bool periodic = gross || std::strcmp(recovery, "periodic") == 0;
             if (!runtime_canceled_fill_startup_queried_) {
                 runtime_canceled_fill_startup_queried_ = true;
                 // The first snapshot omits the fill. Its execution is
@@ -1202,6 +1208,7 @@ public:
                 std::strcpy(second.OrderRef, "28");
                 std::strcpy(second.OrderSysID, "   124");
                 std::strcpy(second.TradeID, "74");
+                if (gross) second.Direction = THOST_FTDC_D_Sell;
                 std::puts("Fixture Trader returned two late fills to periodic reconciliation");
                 std::fflush(stdout);
                 spi_->OnRspQryTrade(&queried_open_, nullptr, id, false);

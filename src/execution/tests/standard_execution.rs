@@ -29,8 +29,12 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
     let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
     ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
         "Isolated fixture required");
-    ensure!(std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")? == "periodic",
-        "Periodic canceled fill fixture required");
+    let mode = std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")?;
+    let opposing = match mode.as_str() {
+        "periodic" => OrderSide::Buy,
+        "periodic-gross" => OrderSide::Sell,
+        _ => bail!("Periodic canceled fill fixture required"),
+    };
     let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
     let instrument = commands::tests::contract();
     let id = instrument.id();
@@ -68,18 +72,18 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
             Box::new(crate::factories::CtpExecutionClientFactory), Box::new(config), routing)?
         .build()?;
     let orders = [
-        (ClientOrderId::from("O-PERIODIC-PARTIAL"), "123", "73", 2, OrderStatus::Canceled),
-        (ClientOrderId::from("O-PERIODIC-FULL"), "124", "74", 1, OrderStatus::Filled),
+        (ClientOrderId::from("O-PERIODIC-PARTIAL"), "123", "73", OrderSide::Buy, 2, OrderStatus::Canceled),
+        (ClientOrderId::from("O-PERIODIC-FULL"), "124", "74", opposing, 1, OrderStatus::Filled),
     ];
     let at = native_facts::event_time(&day, "00:00:00")?;
     let cache = node.kernel().cache();
     {
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument)?;
-        for (owner, native_venue, _, quantity, _) in orders {
+        for (owner, native_venue, _, side, quantity, _) in orders {
             let venue = native_facts::order_id(id, &day, native_venue)?;
             let mut order = OrderAny::Limit(LimitOrder::new(
-                trader, strategy, id, owner, OrderSide::Buy, Quantity::from(quantity), Price::from("3100"),
+                trader, strategy, id, owner, side, Quantity::from(quantity), Price::from("3100"),
                 TimeInForce::Day, None, false, false, false, None, None, None, None, None, None,
                 None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
             ));
@@ -117,9 +121,10 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
     {
         let cache = cache.borrow();
         let mut expected_trades = Vec::new();
-        for (owner, venue, native_trade, _, status) in orders {
+        for (owner, venue, native_trade, side, _, status) in orders {
             let order = cache.order(&owner).context("Missing reconciled order")?;
             assert_eq!(order.venue_order_id(), Some(native_facts::order_id(id, &day, venue)?));
+            assert_eq!(order.order_side(), side);
             assert_eq!((order.status(), order.filled_qty()), (status, Quantity::from(1)));
             let trade = TradeId::new_checked(format!("{id}:{day}:{native_trade}"))?;
             assert_eq!(order.trade_ids(), vec![&trade]);
@@ -131,9 +136,11 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
             expected_trades.push(trade);
         }
         let positions = cache.positions_open_refs(None, None, None, None, None);
-        assert!(positions.iter().all(|position| position.side == PositionSide::Long));
-        let quantity = positions.iter().map(|position| position.quantity.as_decimal()).sum::<Decimal>();
-        assert_eq!(quantity, Decimal::from(2));
+        let quantity = |side| positions.iter().filter(|position| position.side == side)
+            .map(|position| position.quantity.as_decimal()).sum::<Decimal>();
+        let expected = if opposing == OrderSide::Sell { (Decimal::ONE, Decimal::ONE) }
+            else { (Decimal::from(2), Decimal::ZERO) };
+        assert_eq!((quantity(PositionSide::Long), quantity(PositionSide::Short)), expected);
         let mut trades = positions.iter().flat_map(|position| &position.events)
             .map(|fill| { assert_eq!(fill.commission, Some(fee)); fill.trade_id }).collect::<Vec<_>>();
         trades.sort_unstable();
@@ -141,7 +148,7 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
         assert_eq!(trades, expected_trades);
     }
     node.dispose();
-    println!("LiveNode periodic canceled fill recovery: PASS");
+    println!("LiveNode {mode} canceled fill recovery: PASS");
     Ok(())
 }
 
