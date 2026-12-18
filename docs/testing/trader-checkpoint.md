@@ -1348,3 +1348,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `a0b8406`。修复前的 CTP 单元测试复现已观测的多仓零数量被投影为 `Flat`。运行期独立持仓报告现在保留柜台返回的每个方向，包括数量为零的方向。原生缺行仍不产生报告。启动 MassStatus 继续以单条 `Flat` 表示显式零仓，并保留已有的双向持仓限制。双 SDK 的报告模块测试各 12/12 PASS，覆盖单侧零、双侧零、一侧非零另一侧显式零、查询空结果以及启动零仓投影。
 
 锁定依赖离线运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --periodic-zero-position`，双 SDK 各 1/1 PASS。LiveNode 首轮以两笔原生成交恢复多、空各一手。夹具收到两次 Core 持仓事件的信号后才实报双侧零仓，第二轮由 LiveNode 自动查询成交并按两个原生 TradeID 各补记一次平今成交。两笔各收取 3.1372 CNY，Core 两个原仓位均关闭，四笔成交各入账一次。既有 `--periodic-gross-position` 双 SDK 各 1/1 PASS。各案确认 SDK Release 和零原生报撤调用。实际柜台零仓行的返回范围仍待验，全量回归继续暂停。证据目录 `test_data/local/evidence/validation/directional-zero-prPJTS`。
+
+### 私有迟到成交校验原生撤单时间（2026-12-18）
+
+基线 `965f51a`。修复前 CTP 的两个反例均错误接受执行时间晚于撤单一秒的成交。现在普通报告路由使用同一原生订单已保留的撤单时间，退休本地订单使用终态收据里的撤单时间。只有执行时间不晚于已确认撤单时间的新增私有成交，才可继续生成标准 `FillReport`。已覆盖回报按原生身份去重。
+
+锁定依赖离线运行 `execution::orders::tests::` 和 `execution::routing::tests::`，CTP 和 OpenCTP 各通过 8 项和 10 项，路由模块各有 1 项基准测试保持忽略。两条路由都验证了撤单前和同秒成交生成一次报告，撤单后一秒的成交没有报告及交付见证。原生 `--receipt-fill` 双 SDK 各 1/1 PASS，验证私有回报、重复回报、Core 成交应用和 SDK 释放。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/private-cancel-time-WWDulO`。

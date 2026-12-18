@@ -553,6 +553,7 @@ impl TraderWorker {
                     let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                     let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
                         observation, receipt.context, native.order(),
+                        receipt.canceled.map(|(_, at)| at),
                         |_, _| None,
                         self.rates.as_deref());
                     let invalidated = self.suspend_inventory();
@@ -1270,10 +1271,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::pending_identity(false)]
-    #[case::delivered_replay(true)]
+    #[case::pending_identity(None, false)]
+    #[case::delivered_replay(Some("09:01:00"), true)]
+    #[case::at_cancel(Some("09:02:00"), true)]
+    #[case::after_cancel(Some("09:02:01"), false)]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity(
-        #[case] delivered_replay: bool,
+        #[case] fill_time: Option<&str>,
+        #[case] allowed: bool,
     ) -> Result<()> {
         use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use crate::execution::{commands::tests::contract, routing::ExecutionRoutes};
@@ -1287,7 +1291,8 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let owner = ClientOrderId::from("O-CANCELED");
         let day = "20261201";
-        let at = native_facts::event_time(day, "09:02:00")?;
+        let cancel_at = native_facts::event_time(day, "09:02:00")?;
+        let at = native_facts::event_time(day, "09:03:00")?;
         let venue = order_id(id, day, "42")?;
         let trade = TradeId::from("rb2701-XSGE.CTP:20261201:75");
         let mut cache = Cache::default();
@@ -1318,24 +1323,30 @@ mod tests {
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: "09:02:00".into(), trading_day: day.into(),
         };
-        let native = Arc::new(InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"));
-        routes.bind_local_order(1, venue, owner, Arc::clone(&native))?;
+        // The immutable native selector was bound before cancellation.
+        // Only the terminal receipt carries the confirmed cancel time.
+        let binding = OrderSnapshot {
+            order_status: b'3' as i8, state: Some(OrderState::Resting), cancel_time: String::new(),
+            ..native.clone()
+        };
+        let binding = Arc::new(InvestorRow::order_for_test(binding, "test", "investor", "funds", "     42"));
+        routes.bind_local_order(1, venue, owner, Arc::clone(&binding))?;
         worker.local_orders.terminal.insert(owner, TerminalReceipt {
             context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
-            venue: Some((venue, native)), filled: 0,
-            canceled: Some((0, at)), rejected: false,
+            venue: Some((venue, binding)), filled: 0,
+            canceled: Some((0, cancel_at)), rejected: false,
         });
         let fill = |system: &str, reference: &str| Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
             order_ref: reference.into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: system.into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
             offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
-            date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+            date: day.into(), time: fill_time.unwrap_or("09:01:00").into(), trading_day: day.into(),
         }, "test", "investor"));
         // A terminal replay must obey the same cancellation quantity
         // contract as an ordinary native report. Both documented remaining
         // representations are accepted; impossible values are not duplicates.
         let receipt = &worker.local_orders.terminal[&owner];
-        let mut replay = receipt.venue.as_ref().unwrap().1.order().clone();
+        let mut replay = native;
         for remaining in [0, 1] {
             replay.remaining = remaining;
             receipt.verify_order(&replay, at)?;
@@ -1344,7 +1355,7 @@ mod tests {
             replay.remaining = remaining;
             assert!(receipt.verify_order(&replay, at).is_err());
         }
-        if delivered_replay {
+        if let Some(executed) = fill_time {
             use crate::close::{CloseBucket, CloseInventory, ClosePosition};
             use nautilus_model::enums::PositionSide;
 
@@ -1354,13 +1365,23 @@ mod tests {
             };
             assert_eq!(closing(&worker)?, Quantity::from(0));
             let original = fill("42", "101");
-            worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&original)))?;
+            let result = worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&original)));
+            if !allowed {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("CTP private trade timestamp follows retained cancellation"), "{error:#}");
+                assert!(events.try_recv().is_err());
+                assert!(closing(&worker).is_err());
+                routes.ensure_unclaimed_trade(1, trade)?;
+                return Ok(());
+            }
+            result?;
             let ExecutionEvent::Report(ExecutionReport::Fill(report)) = events.try_recv()? else {
                 anyhow::bail!("Expected the first late fill to become a standard report");
             };
             assert_eq!(report.trade_id, trade);
             assert_eq!(report.client_order_id, Some(owner));
             assert_eq!(report.commission, Money::from("2 CNY"));
+            assert_eq!(report.ts_event, native_facts::event_time(day, executed)?);
             assert!(closing(&worker).is_err());
 
             // Install a fresh physical projection at the availability layer.

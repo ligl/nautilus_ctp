@@ -740,14 +740,16 @@ impl ExecutionRoutes {
     /// execution. Query history is still handled by reconciliation.
     pub(super) fn deliver_recovered_trade(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, at: UnixNanos, observation: &Arc<InvestorRow<TradeSnapshot>>,
-        context: OrderContext, native_order: &OrderSnapshot,
+        context: OrderContext, native_order: &OrderSnapshot, canceled_at: Option<UnixNanos>,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
         live_rates: Option<&CommissionRateObservations>) -> Result<()> {
-        self.deliver_trade(generation, day, emitter, at, observation, Some((context, native_order)), original_fee, live_rates)
+        self.deliver_trade(generation, day, emitter, at, observation,
+            Some((context, native_order, canceled_at)), original_fee, live_rates)
     }
 
     fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
-        at: UnixNanos, observation: &Arc<InvestorRow<TradeSnapshot>>, recovered: Option<(OrderContext, &OrderSnapshot)>,
+        at: UnixNanos, observation: &Arc<InvestorRow<TradeSnapshot>>,
+        recovered: Option<(OrderContext, &OrderSnapshot, Option<UnixNanos>)>,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
         live_rates: Option<&CommissionRateObservations>) -> Result<()> {
         let row = observation.trade();
@@ -785,16 +787,22 @@ impl ExecutionRoutes {
         let side = native_facts::nautilus_side(row.side.context("Missing CTP trade side")?);
         let price = fact.price;
         let ts_event = fact.at;
-        let native_order = recovered.as_ref().map(|(_, native)| *native)
-            .or_else(|| routes.native_orders.get(&venue).filter(|row| row.route == OrderRoute::Report)
-                .map(|row| row.native.order()));
+        let report_order = routes.native_orders.get(&venue).filter(|row| row.route == OrderRoute::Report);
+        let native_order = recovered.as_ref().map(|(_, native, _)| *native)
+            .or_else(|| report_order.map(|order| order.native.order()));
         ensure!(recovered.is_some() || routes.native_orders.get(&venue)
             .is_none_or(|row| row.route == OrderRoute::Report),
             "CTP local order trade requires typed or recovered delivery");
         if let Some(native_order) = native_order {
             fact.check_order(native_order, definition)?;
         }
-        let owner = recovered.as_ref().map(|(context, _)| context).or_else(|| routes.core_attributions.get(&venue));
+        // The callback may arrive after the cancellation. Only the native
+        // execution time is comparable with the retained venue cutoff.
+        let canceled_at = recovered.as_ref().and_then(|(_, _, canceled_at)| *canceled_at)
+            .or_else(|| report_order.and_then(|order| order.canceled.map(|(_, at)| at)));
+        ensure!(canceled_at.is_none_or(|canceled_at| ts_event <= canceled_at),
+            "CTP private trade timestamp follows retained cancellation");
+        let owner = recovered.as_ref().map(|(context, _, _)| context).or_else(|| routes.core_attributions.get(&venue));
         if let Some(context) = owner {
             ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
                 && context.is_reduce_only == (offset != Offset::Open) && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
@@ -1462,11 +1470,12 @@ mod tests {
             let observation = Arc::new(InvestorRow::trade_for_test(row, "test", "investor"));
             // Isolated direct calls deliberately vary rate evidence. The
             // real worker retires its generation on a delivery error.
+            let canceled_at = Some(native_facts::event_time(day, "09:02:00")?);
             assert!(routes.deliver_recovered_trade(1, day, &emitter, at, &observation, context,
-                &native, |_, _| None, Some(&late)).is_err());
+                &native, canceled_at, |_, _| None, Some(&late)).is_err());
             assert!(events.try_recv().is_err());
             routes.deliver_recovered_trade(1, day, &emitter, at, &observation, context,
-                &native, |_, _| None, Some(&rates))?;
+                &native, canceled_at, |_, _| None, Some(&rates))?;
             let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
                 anyhow::bail!("Expected recovered standard FillReport");
             };
@@ -1474,9 +1483,77 @@ mod tests {
             assert_eq!(fill.instrument_id, id);
             assert_eq!(fill.commission, Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?);
             routes.deliver_recovered_trade(1, day, &emitter, at, &observation, context,
-                &native, |_, _| panic!("Replayed fee must not be evaluated"), Some(&late))?;
+                &native, canceled_at, |_, _| panic!("Replayed fee must not be evaluated"), Some(&late))?;
             assert!(events.try_recv().is_err());
         }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::before_cancel("09:01:59", true)]
+    #[case::at_cancel("09:02:00", true)]
+    #[case::after_cancel("09:02:01", false)]
+    fn private_report_fill_respects_native_cancel_time(
+        #[case] executed: &str,
+        #[case] allowed: bool,
+    ) -> Result<()> {
+        use nautilus_model::enums::AccountType;
+
+        let definition = contract();
+        let id = definition.id();
+        let day = "20261201";
+        let observed = native_facts::event_time(day, "09:03:00")?;
+        let account = AccountId::from("CTP-TEST");
+        let mut cache = Cache::default();
+        cache.add_instrument(definition)?;
+        let routes = ExecutionRoutes::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), observed, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], true)?;
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let native = OrderSnapshot {
+            local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() },
+            order_status: b'5' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 2, traded: 1, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+            cancel_time: "09:02:00".into(), trading_day: day.into(),
+        };
+        let order = Arc::new(InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"));
+        routes.deliver(1, day, &emitter, TraderPrivateEvent::Order(observed, order))?;
+        let ExecutionEvent::Report(ExecutionReport::Order(canceled)) = events.try_recv()? else {
+            anyhow::bail!("Expected the native canceled order report");
+        };
+        assert_eq!(canceled.order_status, OrderStatus::Canceled);
+        assert_eq!(canceled.ts_last, native_facts::event_time(day, "09:02:00")?);
+        let row = TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: day.into(), time: executed.into(), trading_day: day.into(),
+        };
+        let trade = native_facts::trade_id(id, day, &row.trade_id)?;
+        let event = TraderPrivateEvent::Trade(observed, Arc::new(InvestorRow::trade_for_test(row, "test", "investor")));
+        let fee = Money::from("2 CNY");
+        let result = routes.deliver_with_fee(1, day, &emitter, event.clone(), |_, _| Some(fee), None);
+        if allowed {
+            result?;
+            let ExecutionEvent::Report(ExecutionReport::Fill(report)) = events.try_recv()? else {
+                anyhow::bail!("Expected the late private fill");
+            };
+            assert_eq!((report.trade_id, report.venue_order_id, report.commission),
+                (trade, canceled.venue_order_id, fee));
+            assert_eq!(report.ts_event, native_facts::event_time(day, executed)?);
+            routes.deliver(1, day, &emitter, event)?;
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("CTP private trade timestamp follows retained cancellation"), "{error:#}");
+            routes.ensure_unclaimed_trade(1, trade)?;
+        }
+        assert!(events.try_recv().is_err());
         Ok(())
     }
 
@@ -1819,7 +1896,7 @@ mod tests {
         };
         let fee = Money::from("2 CNY");
         routes.deliver_recovered_trade(1, "20261201", &emitter, at, &observed_trade, context,
-            &native, |actual_venue, _| (actual_venue == venue).then_some(fee), None)?;
+            &native, None, |actual_venue, _| (actual_venue == venue).then_some(fee), None)?;
         let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv()? else {
             anyhow::bail!("Expected recovered standard FillReport");
         };
