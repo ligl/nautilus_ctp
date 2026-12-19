@@ -114,10 +114,10 @@ def run_read_only_example(family, env, directory, library):
             "volume": "1", "ts_event": stamp, "ts_init": stamp,
         }} for stamp in stamps],
     }]))
-    config = directory / "node.toml"
-    template = ROOT / "config/test-environments/ctp-production.example.toml"
-    production_config = tomllib.loads(template.read_text())
-    production_config.update(
+    config = directory / "config/test-environments/ctp-production.local.toml"
+    config.parent.mkdir(parents=True)
+    production_config = dict(
+        environment="Live", production_mode=True,
         md_library=str(library), trader_library=str(library),
         md_front="tcp://127.0.0.1:1", trader_front="tcp://127.0.0.1:1",
         broker_id="0000", user_id="fixture", password="local-fixture-password",
@@ -130,11 +130,12 @@ def run_read_only_example(family, env, directory, library):
     child_env = dict(env, CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
                      CTP_FIXTURE_SEND_SCENARIO="read-only-example")
 
-    def run_example(values):
-        config.write_text("".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
-                                  for key, value in values.items()))
+    def run_example(values=None):
+        if values is not None:
+            config.write_text("".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+                                      for key, value in values.items()))
         result = subprocess.run(
-            [executable, "--config", str(config)], cwd=ROOT, env=child_env,
+            [executable], cwd=directory, env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50, check=False,
         )
         print(result.stdout, flush=True)
@@ -150,6 +151,12 @@ def run_read_only_example(family, env, directory, library):
         assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
         assert result.stdout.count(f"Fixture Trader production_mode={production_mode}") == 2
         assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == 1
+
+    missing = run_example()
+    assert missing.returncode != 0
+    assert "Cannot read local CTP configuration config/test-environments/ctp-production.local.toml" in missing.stdout
+    assert "Fixture Trader production_mode=" not in missing.stdout
+    assert "Fixture MD production_mode=" not in missing.stdout
 
     for field in ("production_mode", "password", "auth_code"):
         incomplete = production_config.copy()

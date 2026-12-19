@@ -54,8 +54,11 @@ mod read_only {
 
     #[derive(Parser)]
     struct Args {
-        /// Path to the local example configuration.
-        #[arg(long)]
+        /// Path to the private local CTP configuration.
+        #[arg(
+            long,
+            default_value = "config/test-environments/ctp-production.local.toml"
+        )]
         config: PathBuf,
     }
 
@@ -206,7 +209,13 @@ mod read_only {
     pub(super) async fn run() -> Result<()> {
         let args = Args::parse();
         let config: Config = {
-            let source = SecretString::from(std::fs::read_to_string(&args.config)?);
+            let source = std::fs::read_to_string(&args.config).with_context(|| {
+                format!(
+                    "Cannot read local CTP configuration {}",
+                    args.config.display()
+                )
+            })?;
+            let source = SecretString::from(source);
             let source = source.expose_secret();
             // TOML's error display can include the source line and its credentials.
             toml::from_str(source).map_err(|error: toml::de::Error| {

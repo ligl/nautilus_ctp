@@ -1392,3 +1392,5 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 `ctp_livenode` 从 [正式柜台模板](../../config/test-environments/ctp-production.example.toml) 对应的私有 TOML 显式读取 Nautilus `environment`、原生 `production_mode` 和登录 `password`，使用认证时成对填写 `app_id` 与 `auth_code`。生产模板沿用默认 `ctp` 构建，正式动态库与锁定 ctp2rs 的 ABI 兼容是部署假设。实际库、前置、认证、账户绑定及终端采集由目标期货公司验收。当前示例只读。
 
 锁定依赖运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --read-only-example`，两套各通过六案。使用正式模板和本地夹具前置时，MD 与 Trader 构造器均收到 `true`，完成账户对账、历史预热、实时 Bar 消费及关闭。测评配置中两个构造器均收到 `false`，历史不足时正常释放原生会话并退出非零。夹具验证 MD、Trader 登录及认证请求使用 TOML 中的凭据。省略 SDK 模式、登录密码、配对认证码或传入错误类型的密码均在构造 SDK 前失败，诊断中无凭据。两套均无原生报撤调用。无 SDK 示例编译、仓库布局和日志 SHA-256 核验通过。未访问柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-production-20261219`。
+
+后续修正配置入口。`ctp_livenode` 默认读取 `config/test-environments/ctp-production.local.toml`，可通过 `--config` 显式指定其他私有配置。`.example.toml` 用于初始化本地配置，示例程序和回归夹具各自读取私有 TOML。夹具在临时工作目录生成独立的本地配置，并验证缺少默认文件时在加载 SDK 前报错。上述锁定命令双 SDK 各通过七案。无 SDK 示例编译、仓库布局和日志 SHA-256 核验通过。仅生成权限为 `0600` 的本机空白配置副本，未写入真实凭据或连接柜台。证据目录 `test_data/local/evidence/validation/ctp-production-local-20261219`。

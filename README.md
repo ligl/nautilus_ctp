@@ -151,16 +151,20 @@ python3 tests/regression/run-native-command-fixture.py --family ctp --read-only-
 python3 tests/regression/run-native-command-fixture.py --family openctp --read-only-example
 ```
 
-正式柜台只读接入使用默认的 `ctp` feature。以模板创建私有的 `config/test-environments/ctp-production.local.toml`，填入期货公司认可的 SDK 路径、MD/Trader 前置、账户与认证参数。模板预填 `environment = "Live"` 和 `production_mode = true`。`environment` 交给 Nautilus，`production_mode` 交给两种原生 API 的构造器，后者按期货公司提供的接入参数填写。 [正式柜台配置模板](config/test-environments/ctp-production.example.toml)
+正式柜台只读接入使用默认的 `ctp` feature。首次配置时，从模板复制一份私有的 `config/test-environments/ctp-production.local.toml`，再填入期货公司认可的 SDK 路径、MD/Trader 前置、账户与认证参数。模板预填 `environment = "Live"` 和 `production_mode = true`。`environment` 交给 Nautilus，`production_mode` 交给两种原生 API 的构造器，后者按期货公司提供的接入参数填写。 [正式柜台配置模板](config/test-environments/ctp-production.example.toml)
+
+```bash
+(umask 077; set -C; cat config/test-environments/ctp-production.example.toml \
+  > config/test-environments/ctp-production.local.toml)
+```
 
 将登录 `password` 和认证 `auth_code` 一并填入私有 TOML。`app_id` 与 `auth_code` 成对填写，文件权限设为 `0600`。使用覆盖目标合约和交易日的日历，以及 `CtpHistorySeries` JSON 格式的已批准历史。预热目标使用一分钟外部 LAST Bar，历史窗口起止时间填写 Unix 秒。取得正式柜台只读连接授权后，从仓库根目录运行：
 
 ```bash
-cargo run --locked --example ctp_livenode -- \
-  --config config/test-environments/ctp-production.local.toml
+cargo run --locked --example ctp_livenode
 ```
 
-OpenCTP 兼容构建使用 `--no-default-features --features openctp`，并填对应环境的 SDK 和连接参数。示例接收预热后的第一根实时 Bar 即关闭，生产报撤单继续由 Adapter 的执行门禁控制。 [本地夹具的配置与历史示例](tests/regression/run-native-command-fixture.py)
+程序默认读取上述私有文件，缺少时直接报错。运行其他环境时可用 `-- --config <路径>` 指定对应的本地 TOML。OpenCTP 兼容构建使用 `--no-default-features --features openctp`，并填对应环境的 SDK 和连接参数。示例接收预热后的第一根实时 Bar 即关闭，生产报撤单继续由 Adapter 的执行门禁控制。 [本地夹具的配置与历史示例](tests/regression/run-native-command-fixture.py)
 
 行情、盘口和订阅诊断另见 [node_data_tester.rs](examples/node_data_tester.rs)。
 
