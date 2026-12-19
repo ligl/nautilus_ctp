@@ -90,18 +90,18 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 ### Requirements
 
 - Rust 1.100.1 或更高版本（Edition 2024）。
-- 与编译 feature 匹配的 CTP SDK 动态库及 ctp2rs 所需构建环境。
+- 与编译 feature 匹配的 CTP SDK 动态库。ctp2rs 0.2.0 的绑定生成使用纯 Rust，不再需要 libclang。
 - 对应交易所、品种及日期范围的交易日历。
 
 | Cargo feature | SDK family | ABI |
 | --- | --- | --- |
 | `ctp`（默认） | 原厂 CTP | 6.7.13 |
-| `openctp` | OpenCTP | 6.7.11 |
+| `openctp` | OpenCTP | 6.7.2 |
 | 无默认 feature | 无原生 SDK 的公共模块 | — |
 
 两个 SDK feature 互斥，不使用 `--all-features`。SDK family 与实际柜台环境是独立配置项，不代表交易权限。
 
-当前 Manifest 固定 NautilusTrader [0.71.0 / 930aa1a2](https://github.com/nautechsystems/nautilus_trader/commit/930aa1a20ced4b7498718ba423657df951c94fa3) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
+当前 Manifest 固定 NautilusTrader [0.71.0 / 930aa1a2](https://github.com/nautechsystems/nautilus_trader/commit/930aa1a20ced4b7498718ba423657df951c94fa3) 与 ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。ctp2rs 0.2.0 移除了 CTP 6.7.11 feature；OpenCTP 构建改用上游支持的 6.7.2 绑定。此前基于 6.7.11 的证据不自动适用于新绑定。本地 6.7.2 库取自 ctp2rs 上游，但不是已核验的 TTS 发行包；SDK 版本探测和离线构建不代表前置兼容性。主工程及直接依赖 ctp2rs 的独立工具使用一致 revision。
 
 当前锁定版的双 SDK、独立消费者和全量回归证据见 [Trader 检查点](docs/testing/trader-checkpoint.md#nautilus-0710-升级2026-12-18)。旧版 58bada0 的全量回归和[性能报告](docs/testing/s-performance-review-20261210.md)保留对应版本的验收记录。
 

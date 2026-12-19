@@ -898,7 +898,7 @@ def fixture_sdk_version(header):
     private = re.search(r"virtual void SubscribePrivateTopic\(([^)]*)\)", header)
     if not private:
         raise ValueError("Cannot identify SDK family from Trader header")
-    return "v6.7.13" if "," in private[1] else "openctp-tts v6.7.11"
+    return "v6.7.13" if "," in private[1] else "v6.7.2_20230913"
 
 
 def compile_trader_fixture(headers, directory):

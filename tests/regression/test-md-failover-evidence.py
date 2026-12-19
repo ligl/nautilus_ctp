@@ -184,7 +184,7 @@ class TestFailoverEvidence(unittest.TestCase):
 
     def test_fixture_sdk_version_matches_header_family(self):
         self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type, int seq)"), "v6.7.13")
-        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "openctp-tts v6.7.11")
+        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "v6.7.2_20230913")
         with self.assertRaises(ValueError):
             probe.fixture_sdk_version("")
 

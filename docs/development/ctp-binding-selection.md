@@ -1,5 +1,9 @@
 # CTP Rust binding 选型审查
 
+## 当前依赖基线（2026-12-19）
+
+当前工程锁定 ctp2rs `0.2.0` / `c116be6813aded017e155e36daf77d3dda84b33a`。该版保留原厂 CTP `ctp_v6_7_13`，新增可选 `ctp_v6_7_16`，并移除 `ctp_v6_7_11`；OpenCTP 构建因此改用上游支持的 `openctp` + `ctp_v6_7_2`。此前基于 `0.1.11` 和 TTS `6.7.11` 的连接、查询及回放记录仍是其原版本的历史证据，不能推定新绑定与运行库 ABI 兼容。本机 6.7.2 库取自 ctp2rs 上游内置 Linux SDK，版本探测和离线构建通过，但不是供应方核实的 TTS 包，也没有前置连接证据。
+
 日期：2026-11-11。结论：优先采用 `ctp2rs` 进行兼容性验证。后续已在独立工具中编译固定版本并连接TTS的MD/Trader前置，见[TTS-CONNECT-001](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-connect.md)；根工程依赖不变。以下比较保留源码审查依据，连接通过不代表完整业务或内存安全验收通过。
 
 ## 审查基线

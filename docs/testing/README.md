@@ -23,7 +23,7 @@ bash test.sh --full --release
 
 默认不编译 Release；多合约回放与可选原始录制回放使用 Debug，耗时不能与 Release 基线比较。性能 A/B、两项 benchmark 及两项 soak 默认记录 `DEFERRED_RELEASE_OPT_IN`；显式开启后才执行。直接调用 project/data shell 脚本可设置 `CTP_TEST_RELEASE=1`；环境证据记录该选择。
 
-全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。新归档路径为 `test_data/local/evidence/validation`，历史报告中的旧路径保持原样。详见 [证据存储契约](evidence-storage.md)。默认离线回归不连接真实或模拟柜台，不报撤单。
+全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.2）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。新归档路径为 `test_data/local/evidence/validation`，历史报告中的旧路径保持原样。详见 [证据存储契约](evidence-storage.md)。默认离线回归不连接真实或模拟柜台，不报撤单。
 
 [Core 消费测试](../../tests/core-consumers/README.md) 与 [生产回放工具](../../tools/market-replay/Cargo.toml) 使用独立锁文件；[SDK 采集工具](../../tools/ctp-capture/README.md) 不属于默认回归，在线使用需独立授权。历史研究仅通过 [归档索引](history.md) 查询。
 

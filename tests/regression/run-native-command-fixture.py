@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[2]
 SDK_HEADERS = {
     "ctp": "ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64",
-    "openctp": "ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64",
+    "openctp": "ctp-dyn/api/ctp/v6.7.2/v6.7.2_20230913_api_traderapi_se_linux64",
 }
 
 

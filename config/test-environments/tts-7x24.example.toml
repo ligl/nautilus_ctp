@@ -3,30 +3,30 @@
 schema_version = 1
 environment_id = "tts-7x24"
 role = "primary_online_testing"
-readiness = "FRONTS_CONNECTED_LOGIN_AND_BUSINESS_PENDING"
+readiness = "SDK_VERSION_PROBED_TTS_ABI_AND_CONNECTIVITY_UNVERIFIED"
 account_available_reported_by_user = true
 platform = "linux-x86_64"
 timezone = "Asia/Shanghai"
 
 [binding]
 package = "ctp2rs"
-revision = "f5d1e3244bb1e8831742e0efbe7a707780e39261"
+revision = "c116be6813aded017e155e36daf77d3dda84b33a"
 default_features = false
-features = ["v1alpha1", "openctp", "ctp_v6_7_11"]
-build_status = "PENDING_CURRENT_PIN_REVALIDATION"
+features = ["v1alpha1", "openctp", "ctp_v6_7_2"]
+build_status = "PASS_LOCAL_CTP2RS_0_2_0_TESTS_ONLY"
 
 [sdk]
-version = "6.7.11"
-source_url = "http://openctp.cn/download/CTPAPI/TTS/tts_6.7.11.zip"
-archive_sha256 = "f9d4aec4aa3b3d1ec9f0587d37a447f6bfe4158745226279cc078257faa3a6ee"
-raw_include_dir = "test_data/local/sdk/tts/6.7.11/include"
-utf8_build_include_dir = "test_data/local/sdk/tts/6.7.11/build-include"
-md_library = "test_data/local/sdk/tts/6.7.11/lib/thostmduserapi_se.so"
-md_sha256 = "c81a6fdb0c70110190fa6a64d138c0fcb13c33cca076a3dde9f479af6c45a887"
-trader_library = "test_data/local/sdk/tts/6.7.11/lib/thosttraderapi_se.so"
-trader_sha256 = "6f4b31f178be5433d12deb8533f9cb3876f5429e8bbd76ed0d4e64fadb1486ad"
-md_version_observed = "openctp-tts v6.7.11"
-trader_version_observed = "openctp-tts v6.7.11"
+version = "6.7.2"
+origin = "ctp2rs bundled Linux x86_64 CTP 6.7.2 SDK; not a verified TTS package"
+source_url = "https://github.com/pseudocodes/ctp2rs/tree/c116be6813aded017e155e36daf77d3dda84b33a/ctp-dyn/api/ctp/v6.7.2/v6.7.2_20230913_api_traderapi_se_linux64"
+raw_include_dir = "test_data/local/sdk/tts/6.7.2/include"
+utf8_build_include_dir = "test_data/local/sdk/tts/6.7.2/build-include"
+md_library = "test_data/local/sdk/tts/6.7.2/lib/thostmduserapi_se.so"
+md_sha256 = "89cab7d56092df214d726edb2d097551d2f3495d54cf7b411d3db4e53ac89765"
+trader_library = "test_data/local/sdk/tts/6.7.2/lib/thosttraderapi_se.so"
+trader_sha256 = "174dc18189e192954465b32e14784d9c15ade0298d50107b343f4ec6354a8aac"
+md_version_observed = "v6.7.2_20230913 10:48:10.4926"
+trader_version_observed = "v6.7.2_20230913 10:48:10.4926"
 
 [connection]
 source_url = "http://openctp.cn/Trading.html"
@@ -34,7 +34,7 @@ source_date = "2026-11-11"
 md_front = "tcp://trading.openctp.cn:30011"
 trader_front = "tcp://trading.openctp.cn:30001"
 broker_id_published = "9999"
-front_addresses_verified_by_connection = true
+front_addresses_verified_by_connection = false
 service_window = "supplier_advertised_7x24_except_nightly_settlement_pause"
 production_mode = false
 production_mode_status = "EXPLICIT_TTS_SIMULATION_MODE"
@@ -56,8 +56,8 @@ login_enabled = true
 orders_enabled = false
 
 [verification]
-native_library_loading = "PASS"
+native_library_loading = "PASS_LOCAL_VERSION_PROBE_2026_12_19"
 header_layout_and_full_abi = "NOT_RUN"
-front_connectivity = "PASS_CONNECT_ONLY_2026_11_11"
+front_connectivity = "NOT_RUN_FOR_6_7_2"
 authentication = "NOT_RUN"
 business_semantics = "NOT_RUN"

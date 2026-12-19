@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 #[cfg(not(feature = "localctp"))]
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt, path::PathBuf};
 
-const REVISION: &str = "f5d1e3244bb1e8831742e0efbe7a707780e39261";
+const REVISION: &str = "c116be6813aded017e155e36daf77d3dda84b33a";
 
 #[cfg(feature = "simnow")]
 fn native_diagnostics() -> bool {
@@ -521,7 +521,7 @@ impl TraderSpi for TraderCallbacks {
             order.map(|o| {
                 #[allow(unused_mut)]
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
-                #[cfg(not(feature = "localctp"))]
+                #[cfg(feature = "simnow")]
                 capture_memo(&mut data, &o.OrderMemo);
                 capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
@@ -541,7 +541,7 @@ impl TraderSpi for TraderCallbacks {
             order.map(|o| {
                 #[allow(unused_mut)]
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
-                #[cfg(not(feature = "localctp"))]
+                #[cfg(feature = "simnow")]
                 capture_memo(&mut data, &o.OrderMemo);
                 capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
@@ -754,7 +754,7 @@ impl TraderSpi for TraderCallbacks {
         })));
     }
 }
-#[cfg(not(feature = "localctp"))]
+#[cfg(feature = "simnow")]
 fn capture_memo(data: &mut Value, memo: &[i8]) {
     if env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1") {
         // Exact bytes up to the first NUL, without lossy text decoding.
@@ -786,7 +786,7 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
         "ContingentCondition":flag(r.ContingentCondition),"ForceCloseReason":flag(r.ForceCloseReason),
         "IsAutoSuspend":r.IsAutoSuspend,"UserForceClose":r.UserForceClose,
         "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()});
-    #[cfg(not(feature = "localctp"))]
+    #[cfg(feature = "simnow")]
     capture_memo(&mut data, &r.OrderMemo);
     capture_order_request(&mut data, &r.OrderRef, r.RequestID);
     #[cfg(feature = "simnow")]
@@ -1088,7 +1088,7 @@ fn load_profile_for(path: &str, order_test: bool) -> Result<Profile> {
         profile.binding.revision == REVISION && !profile.binding.default_features,
         "Binding baseline mismatch"
     );
-    let expected: HashSet<_> = ["v1alpha1", "openctp", "ctp_v6_7_11"]
+    let expected: HashSet<_> = ["v1alpha1", "openctp", "ctp_v6_7_2"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1100,8 +1100,8 @@ fn load_profile_for(path: &str, order_test: bool) -> Result<Profile> {
             .cloned()
             .collect::<HashSet<_>>()
             == expected
-            && profile.transport.sdk.version == "6.7.11",
-        "Only the isolated 6.7.11 build is supported"
+            && profile.transport.sdk.version == "6.7.2",
+        "Only the isolated 6.7.2 build is supported"
     );
     ensure!(
         profile.execution.orders_enabled == order_test,
@@ -1493,6 +1493,8 @@ fn run_collector(
             "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1");
     }
     if mode == "--order-memo-test" {
+        ensure!(cfg!(feature = "simnow"),
+            "OrderMemo is only available in the SimNow CTP 6.7.13 fixture");
         ensure!(env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1"),
             "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
     }

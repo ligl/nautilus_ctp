@@ -55,7 +55,7 @@ resolve_headers() {
     printf '%s\n' "${matches[0]}"
 }
 ctp="$(resolve_headers CTP "$ctp_override" 'ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64')" || exit 2
-openctp="$(resolve_headers OpenCTP "$openctp_override" 'ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64')" || exit 2
+openctp="$(resolve_headers OpenCTP "$openctp_override" 'ctp-dyn/api/ctp/v6.7.2/v6.7.2_20230913_api_traderapi_se_linux64')" || exit 2
 printf 'CTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$ctp" "$openctp"
 cd "$root" || exit 1
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }

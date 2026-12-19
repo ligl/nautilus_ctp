@@ -2,6 +2,10 @@
 
 Status: LOCK_RESOLUTION_AND_REGRESSION_PENDING. Previous validated baseline: 4cb8ba9ee4ef52abf311250999f609977ec4a3a1. The candidate was fast-forwarded to main by explicit user request; upgraded acceptance remains pending.
 
+## ctp2rs 0.2.0 upgrade — 2026-12-19
+
+The current dependency upgrade is tracked separately from the 2026-12-08 candidate below. ctp2rs upstream released `0.2.0` at `c116be6813aded017e155e36daf77d3dda84b33a`, replacing bindgen/libclang with pure-Rust code generation, retaining CTP 6.7.13 and removing the 6.7.11 feature. The approved OpenCTP feature now selects upstream-supported CTP 6.7.2. Manifests and direct lockfiles are updated in the root package, `tools/ctp-capture`, and `tools/market-replay`; CTP-specific capture of `OrderMemo` remains limited to the 6.7.13 SimNow feature. The local 6.7.2 libraries are the upstream bundled Linux SDK, not a supplier-verified TTS distribution. Version probing and offline tests do not establish TTS front compatibility. Full regression and final acceptance are recorded in the current Trader checkpoint.
+
 | Dependency | Previous | Candidate |
 | --- | --- | --- |
 | NautilusTrader develop | 0.69.0 / 4fe0e3c3b60f05b31f8682f24609d5914ddd4267 | 0.70.0 / 663695d39621a249858e2e05c64b1e2035d5b803 |

@@ -505,9 +505,11 @@ impl Test<'_> {
         put(&mut order.ExchangeID, self.exchange, "ExchangeID")?;
         put(&mut order.OrderRef, &reference, "OrderRef")?;
         // Use distinct synthetic values, one at the C string capacity boundary.
+        #[cfg(feature = "simnow")]
         let memo = if self.memo_test {
             match id { 50 => "OM-Open", 70 => "OM-Close1234", _ => "" }
         } else { "" };
+        #[cfg(feature = "simnow")]
         if self.memo_test {
             put(&mut order.OrderMemo, memo, "OrderMemo")?;
         }

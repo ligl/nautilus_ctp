@@ -14,7 +14,7 @@ import tempfile
 def compile_fixture(headers, directory, family):
     source = Path(__file__).with_name("ctp-provider-fixture.cpp")
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
-    version = "v6.7.13" if family == "ctp" else "openctp-tts v6.7.11"
+    version = "v6.7.13" if family == "ctp" else "v6.7.2_20230913"
     private = re.search(r"virtual void SubscribePrivateTopic\(([^)]*)\)", header)
     if not private or (("," in private[1]) != (family == "ctp")):
         raise ValueError("Trader header does not match selected SDK family")

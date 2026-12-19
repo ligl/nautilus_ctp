@@ -12,7 +12,7 @@ timezone = "Asia/Shanghai"
 
 [binding]
 package = "ctp2rs"
-revision = "f5d1e3244bb1e8831742e0efbe7a707780e39261"
+revision = "c116be6813aded017e155e36daf77d3dda84b33a"
 default_features = false
 features = ["v1alpha1", "ctp_v6_7_13"]
 build_status = "PENDING_CURRENT_PIN_REVALIDATION"

@@ -1,8 +1,8 @@
 # 测试环境准备配置
 
-这些 TOML 文件登记 SDK 与连接参数。TTS配置已由[只读采集工具](../../tools/ctp-capture/README.md)读取；尚无Nautilus适配器配置加载器。独立版本探测工具直接接收库路径，不读取这些文件或任何 credentials 环境变量。
+这些 TOML 文件登记 SDK 与连接参数。ctp2rs 0.2.0 移除了 OpenCTP 6.7.11 feature；TTS 6.7.11 的 profile、库和在线证据仅属于旧 ctp2rs 0.1.11 基线。当前 OpenCTP feature 改用 ctp2rs 上游的 6.7.2 SDK。仓库现存 6.7.2 `.so` 是 ctp2rs 内置的 Linux SDK，不是经供应方核实的 TTS 发行包；版本加载通过不证明 TTS ABI 或前置兼容。独立版本探测工具直接接收库路径，不读取 credentials。
 
-- [TTS 7x24](tts-7x24.example.toml)是主要在线测试环境。6.7.11库加载、ctp2rs编译、双前置登录、只读查询以及一条回放行情采集已通过。[只读采集结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md)
+- [TTS 7x24](tts-7x24.example.toml)保留历史连接端点与私有凭据环境变量名；当前 6.7.2 profile 只用于版本/离线构建校验，在线连接门禁未通过。旧 6.7.11 的双前置登录和只读查询证据仅适用于旧 binding。[历史只读采集结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md)
 - [SimNow](simnow.example.toml)用于原厂 SDK 和柜台复验。6.7.13 已在7×24 测试环境通过双前置登录、查询和首条行情采集。[SimNow 只读结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
 
 ## 文件分工
@@ -25,10 +25,11 @@
 mkdir -p target
 rustc --edition=2024 tools/ctp-sdk-version.rs -o target/ctp-sdk-version
 timeout 15s target/ctp-sdk-version "$PWD/test_data/local/sdk/simnow/6.7.13/lib/thostmduserapi_se.so" "$PWD/test_data/local/sdk/simnow/6.7.13/lib/thosttraderapi_se.so" 6.7.13
+timeout 15s target/ctp-sdk-version "$PWD/test_data/local/sdk/tts/6.7.2/lib/thostmduserapi_se.so" "$PWD/test_data/local/sdk/tts/6.7.2/lib/thosttraderapi_se.so" 6.7.2
 timeout 15s target/ctp-sdk-version "$PWD/test_data/local/sdk/tts/6.7.11/lib/thostmduserapi_se.so" "$PWD/test_data/local/sdk/tts/6.7.11/lib/thosttraderapi_se.so" 6.7.11
 ```
 
-工具会执行库的原生加载和 GetApiVersion，因此并非纯静态扫描；它不会创建 API 实例、调用 Init、登录或下单。通过仅证明这两个特定库在本机能加载并报告预期版本，不证明 ctp2rs 编译、完整 ABI、前置接受该版本或业务兼容。
+工具会执行库的原生加载和 GetApiVersion，因此并非纯静态扫描；它不会创建 API 实例、调用 Init、登录或下单。通过仅证明该库能加载并报告预期版本，不证明 ctp2rs 编译、完整 ABI、前置接受该版本或业务兼容。
 
 后续实际连接配置由本机环境变量注入账号、密码及认证参数，不将真实值写入此处。具体子环境未确定前，不从历史博客复制 IP，也不根据“SimNow 7x24”名称推断结算和行情日期；服务可用性必须另测。
 

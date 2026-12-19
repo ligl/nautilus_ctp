@@ -1,25 +1,23 @@
 # Native SDK 原始回报采集
 
-此独立工具由历史 TTS 探针迁移，默认完整测试不构建、不启动它。在线连接必须经明确授权并仅使用已核对的测试环境。现存旧实验模式及共用代码暂保留以避免未经验证的代码切割，不属于当前验收或推荐使用入口；历史命令见 [归档 README](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/validation-probes/tts-probe/README.md)。注意：2026-12-12 已修正采集器及示例配置中与 Cargo.toml 不一致的旧 revision 标签，当前 pin 为 f5d1e32；历史记录不得回写或升级为当前构建证据。当前采集器尚待本地重新编译及离线 SDK smoke，运行前须核实实际 ABI、配置、库哈希与记录身份。
+此独立工具由历史 TTS 探针迁移，默认完整测试不构建、不启动它。在线连接必须经明确授权并仅使用已核对的测试环境。现存旧实验模式及共用代码暂保留以避免未经验证的代码切割，不属于当前验收或推荐使用入口；历史命令见 [归档 README](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/validation-probes/tts-probe/README.md)。当前采集工具 pin 为 ctp2rs 0.2.0 / c116be6。新版移除 6.7.11 binding，TTS build feature 改用 6.7.2；本地 6.7.2 库来自上游内置 Linux SDK，不是供应方核验的 TTS 包。已通过本地版本探测和离线编译/单测，但未连接 TTS 前置，不应把模板中的历史地址或凭据当作运行授权。
 
-该工具使用固定版本 ctp2rs 和 TTS 6.7.11 原生库直接连接前置。它为后续 CTP → Nautilus 映射提供真实输入，没有接入 Nautilus Engine，因此结果不能作为 CTP 业务兼容性结论。
+该工具的历史运行证据使用 ctp2rs 0.1.11 和 TTS 6.7.11 原生库。当前构建目标为 ctp2rs 0.2.0 的 OpenCTP 6.7.2 binding；只有取得供应方确认的匹配运行库并完成 ABI 与前置验证后才可连接。工具没有接入 Nautilus Engine，采集结果也不能单独作为 Adapter 业务兼容性结论。
 
 原生 API 创建及回调逻辑已抽到 `src/lib.rs`，此前供[历史节点工具](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/tts-node/README.md)使用；本CLI的执行范围不变。旧连接记录保留抽取前源码指纹，新节点记录登记共享库指纹。
+
+除 SimNow CTP 6.7.13 专题外，以下 TTS 在线连接、只读采集和跨日章节均记录 ctp2rs 0.1.11 / TTS 6.7.11 历史流程；不适用于当前 binding。只有本节 build/test 命令用于当前 ctp2rs 0.2.0。当前上游提供的 6.7.2 库未经 TTS 供应方确认，禁止将其用于 TTS 前置连接或写操作。历史运行证据及原始命令保留，不代表当前环境通过。
 
 所有命令在仓库根目录执行。先按[环境记录](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.md)准备 SDK；配置中的库 SHA-256 必须匹配。工具独立锁定依赖与 SDK features，避免与 SimNow 6.7.13 混用。
 
 ```bash
-export CTP_API_INCLUDE_DIR="$PWD/test_data/local/sdk/tts/6.7.11/build-include"
-export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+export CTP_API_INCLUDE_DIR="$PWD/test_data/local/sdk/tts/6.7.2/build-include"
 export CARGO_TARGET_DIR="$PWD/target/tts-probe"
 CARGO_BUILD_JOBS=2 cargo build --locked --manifest-path tools/ctp-capture/Cargo.toml
 cargo test --locked --manifest-path tools/ctp-capture/Cargo.toml
 ```
-不读取账号的连接测试：
-
-```bash
-timeout 45s target/tts-probe/debug/nautilus-ctp-tts-probe config/test-environments/tts-7x24.example.toml --connect-only
-```
+ctp2rs 0.2.0 使用纯 Rust 绑定生成，不再依赖 libclang。以上仅为离线编译与测试命令，不验证 TTS SDK/前置兼容性。
+当前 6.7.2 库不是供应方核验的 TTS 包，因此没有可用的 TTS `--connect-only` 命令。不要用它连接模板中的 TTS 地址。
 
 ## 只读测试
 
@@ -112,7 +110,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 
 ### 恢复本机 SimNow 6.7.13 SDK
 
-`python3 tools/ctp-capture/restore-simnow-sdk.py` 优先读取历史 `~/Downloads/v6.7.13_20260225_trader.zip`（也可 `--archive` 指定），校验原包、原始成员及 UTF-8 构建头的历史 SHA256。默认原包不存在时，从锁定的 ctp2rs Git checkout 读取提交中的 Linux 6.7.13 库及 UTF-8 头；两库必须匹配历史 SHA256。后者只恢复构建头，不声称恢复原始头文件；原包如存在但哈希不匹配则拒绝，不自动降级。工具不联网、不执行 SDK、不覆盖不同的本机文件。恢复后仍需 build 与 SDK smoke。历史基线见 [ENV-PREP-001](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
+`python3 tools/ctp-capture/restore-simnow-sdk.py` 优先读取历史 `~/Downloads/v6.7.13_20260225_trader.zip`（也可 `--archive` 指定），校验原包、原始成员及 UTF-8 构建头的历史 SHA256。默认原包不存在时，从历史 ctp2rs `f5d1e32` Git checkout 读取提交中的 Linux 6.7.13 库及 UTF-8 头；两库必须匹配历史 SHA256。该固定版本不是当前项目依赖的 `c116be6`。新版内置的 6.7.13 库哈希相同，但头文件哈希不同，不能替代历史构建头。恢复后仍需 build 与 SDK smoke。历史基线见 [ENV-PREP-001](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
 
 ### 原厂 SDK 生命周期 smoke（当前 pin）
 
@@ -291,20 +289,9 @@ python3 tests/regression/test-m3-declaration-fees.py
 
 ## TTS 7x24 跨日工程验证（2026-12-14）
 
-独立入口 `tests/regression/run-tts-rollover.sh` 复用既有双品种 native carry state machine（`multi_rollover.rs`），不把 SimNow 专用 M3 普通 Close 费用实验或 6.7.13 诊断字段强行移植到 OpenCTP。候选验证范围为 TTS 自身真实 Trader day、SHFE dated inventory、多空方向、活动单及冻结、原成交身份、QUICK/RESTART 查询和实际平今/平昨扣减；不是普通 Close 动态计费额度、原厂结算或 Nautilus 实际恢复通过。历史 054 观察为先验对照，不继承为当前 pin 的验收。
+历史入口 `tests/regression/run-tts-rollover.sh` 建立在 ctp2rs 0.1.11 / TTS 6.7.11 绑定及对应库上。ctp2rs 0.2.0 不再提供该绑定；此入口及其历史证据不适用于当前 TTS profile，须先取得供应方确认的 6.7.2 运行库并重新验证。不要用 `test_data/local/sdk/tts/6.7.2` 中的上游标准 CTP SDK 代替 TTS 库执行在线测试。
 
-先在独立 TTS 6.7.11 头文件与 target 下重新编译，不复用 SimNow build：
-
-```bash
-CTP_API_INCLUDE_DIR="$PWD/test_data/local/sdk/tts/6.7.11/build-include" \
-CARGO_TARGET_DIR="$PWD/target/tts-probe" \
-cargo build --locked --manifest-path tools/ctp-capture/Cargo.toml \
-  --no-default-features --features tts --bin nautilus-ctp-tts-probe
-
-python3 tests/regression/verify-tts-rollover.py self-test
-bash -n tests/regression/run-tts-rollover.sh
-bash tests/regression/run-tts-rollover.sh --preflight
-```
+TTS rollover 在线入口已暂停；历史 6.7.11 绑定已从上游移除，当前 6.7.2 库未经 TTS 供应方验证。保留的历史 verifier/driver 不能证明新 SDK 兼容，切勿用当前 profile 运行 `run-tts-rollover.sh --preflight`、seed、observe 或 resume。
 
 使用本机既有 `config/test-environments/tts-7x24.local.env`；只读 preflight 不订阅循环行情，不确认结算，不报撤单。验证器要求当前 pin、TTS SDK 版本及两库已登记 SHA256、完整 query terminal、实际 Trader day、独立账户无有效持仓/冻结/活动单/当日订单成交及非零持仓明细。输出仅聚合事实；原始事件/账户/订单身份、私有 flow files 留本机。没有预设 TTS 的日切时间，不以循环 MD 时间戳替代 Trader day。
 

@@ -1402,3 +1402,9 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 `ctp_livenode` 的 TOML 统一使用 `主机:端口` 填写 `md_fronts` 和 `trader_front`。示例在交给现有 Adapter 配置前补齐 `tcp://`，兼容带前缀的旧配置。CTP 和 OpenCTP 定向夹具均通过 10 案，确认无前缀地址以 TCP 格式注册到两个原生 API，主行情失败后切换到备用；旧配置可登录，非 TCP 和补全后重复的行情地址在构造 SDK 前拒绝。无 SDK 示例与仓库布局检查通过。未访问柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-endpoint-syntax-20261219`。
 
 正式柜台示例的 `investor_id` 和 `native_account_id` 分别在缺省或留空时使用 `user_id`，`account_id` 缺省或留空时生成 `CTP-<user_id>`，其中大写前缀来自 Adapter 的 Nautilus venue。显式填写的值优先，原生账户绑定校验照常执行。CTP 与 OpenCTP 的 `--read-only-example` 各通过 13 案，新增覆盖缺省投资者、空资金账号、两项组合缺省，以及缺省和空串生成同一内部账户 ID。夹具匹配实际请求中的原生账号，Core 缓存确认生成的 `CTP-fixture` 账户。无 SDK 示例编译与仓库布局检查通过。未连接柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-account-defaults-20261219`。
+
+### ctp2rs 0.2.0 升级 — 定向离线验证
+
+按用户授权将 ctp2rs pin 更新到 `c116be6813aded017e155e36daf77d3dda84b33a`（0.2.0）。OpenCTP 改用上游支持的 6.7.2 binding；原厂 CTP 继续使用 6.7.13。采集器 `OrderMemo` 专项限定为 6.7.13。移除版 TTS 6.7.11 binding 已从当前入口标为历史。`test_data/local/sdk/tts/6.7.2` 内的标准 CTP SDK 仅完成版本探测和离线构建验证，不是供应方核验的 TTS SDK，未连接 TTS 前置，ABI/业务兼容性仍未验证。历史 SimNow SDK 恢复脚本仍固定使用旧版 `f5d1e32` 的已核验头文件；新版 6.7.13 库哈希相同但头文件哈希不同，文档已明确其历史范围。
+
+本地离线测试：无 SDK、CTP 和 OpenCTP 主工程测试均通过；两套 SDK 各 527 passed / 0 failed / 21 ignored。采集器 OpenCTP 6.7.2 为 11 passed，SimNow CTP 6.7.13 为 23 passed。market-replay 与 core-consumers 独立项目 `cargo check --locked --offline --all-targets` 通过；更新后的 Python 回归定向测试 18/18 通过；布局检查通过。`cargo fmt --all -- --check` 因仓库中多处未格式化文件失败；双 feature Clippy 因现有多个未修复 lint 失败，诊断不在本次修改文件中。提交后仍需执行 `bash test.sh --full`；该项结果及最终可复现证据待补。
