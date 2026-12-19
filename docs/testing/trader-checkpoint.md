@@ -1372,3 +1372,11 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `b05b570`。修复前的 CTP SDK 夹具先送达原生撤单回报，暂缓 Core 应用它，随后从独立成交查询收到一笔执行时间晚于撤单一秒的成交。Core 仍为 `Accepted` 时，旧实现错误返回了这笔成交。已知原生撤单的执行截止时间和累计成交量现在即刻约束该订单的新增独立查询成交。
 
 锁定依赖离线执行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --runtime-canceled-fill`，双 SDK 各 8/8 PASS。新增三案验证 Core 仍为 `Accepted` 时拒绝晚于撤单及超过撤单累计量的成交；同秒成交符合累计量时可正常补记，随后应用已排队的撤单，订单保留一手成交及 `Canceled` 状态。重查不增加成交、持仓或手续费。既有五案和每案的 SDK Release、零原生报撤调用检查均通过。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/queued-cancel-query-itPhYa`。
+
+### Adapter 上线审查与统一离线回归（2026-12-19）
+
+候选提交 `e2e706f`。退役订单的晚到成交在标准报告入队后更新累计交付量，重复成交不增加数量。恢复可平量前须取得同会话、同原生委托的终态快照，累计量与已交付成交一致。独立查询和私有回报共享已验证的成交时间见证，拒绝早于已见成交的撤单。统一回归纳入两套 SDK 的启动范围、启动及运行期迟到成交、周期双向与零仓对账，以及行情与历史重叠专项。
+
+在干净候选上离线执行 `bash test.sh --full --release`，退出码 0。顶层实际运行 14 项均成功。执行与账户 29 项成功、18 项旧恢复场景延期。CTP 与 OpenCTP 库测试各 527 通过、0 失败、21 忽略。两套 SDK 的 Redis 跨进程恢复、行情恢复及 Provider 夹具均通过。Release 多合约回放、行情和日历基准、三项持续运行、CtpBar 存储往返均通过或完成采样。兼容 mimalloc 配对基线缺失，配对性能延期。根清单 125 份文件 SHA-256 全部核验成功，证据目录 `test_data/local/evidence/validation/project.ykOSFv`。
+
+生产报撤单、缺少真实柜台身份的启动双向持仓恢复、真实账户经济事实、交易日切换及宿主集成仍按 [上线清单](production-readiness.md) 跟踪。
