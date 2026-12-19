@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compile the loopback-only CTP SDK fixture and run focused native tests."""
 import argparse
+from datetime import datetime, timedelta
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -12,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +54,110 @@ def resolve_headers(family, override=None):
                          f"in {cache} (found {len(matches)}). Fetch locked Cargo dependencies "
                          "or pass --headers with the correct SDK directory.")
     return matches.pop()
+
+
+def run_read_only_example(family, env, directory, library):
+    """Run the public example against the same isolated MD and Trader SDK."""
+    build = subprocess.run(
+        ["cargo", "build", "--locked", "--offline", "--no-default-features", "--features", family,
+         "--example", "read_only_livenode", "--message-format=json-render-diagnostics"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
+    )
+    executable = next(
+        message["executable"] for line in build.stdout.splitlines()
+        if (message := json.loads(line)).get("reason") == "compiler-artifact"
+        and message["target"]["name"] == "read_only_livenode" and message["executable"]
+    )
+
+    opening = int(time.time()) + 12
+    closing = opening + 7
+    zone = ZoneInfo("Asia/Shanghai")
+    start = datetime.fromtimestamp(opening, zone)
+    end = datetime.fromtimestamp(closing, zone)
+    auction = start - timedelta(seconds=2)
+    if auction.date() != end.date():
+        raise RuntimeError("Example fixture requires a session contained within one Shanghai civil date")
+    dates = (start.date() - timedelta(days=1), start.date(), start.date() + timedelta(days=1))
+    calendar = directory / "calendar"
+    exchange = calendar / "SHFE"
+    exchange.mkdir(parents=True)
+    for year in sorted({day.year for day in dates}):
+        year_days = [day for day in dates if day.year == year]
+        entries = ", ".join(f"{{ date = {day} }}" for day in year_days)
+        (exchange / f"{year}.toml").write_text(
+            f'schema_version = 1\nexchange = "SHFE"\ncoverage_start = {year_days[0]}\n'
+            f'coverage_end = {year_days[-1]}\ndays = [{entries}]\n'
+        )
+    (exchange / "schedule.toml").write_text(
+        'schema_version = 1\nexchange = "SHFE"\ntimezone = "Asia/Shanghai"\n'
+        '[schedules.FIXTURE]\n'
+        f'day = [{{ start = {auction.time()}, end = {start.time()}, phase = "auction_matching" }}, '
+        f'{{ start = {start.time()}, end = {end.time()}, phase = "continuous" }}]\n'
+        '[[assignments]]\nschedule = "FIXTURE"\nproducts = ["RB", "HC"]\n'
+        f'valid_from = {start.date()}\nvalid_until = {dates[-1]}\n'
+    )
+    day = start.strftime("%Y%m%d")
+    (directory / "schedule").write_text(f"{day} {opening}\n")
+    # Release the existing MD fixture's callback barrier. The SDK still waits
+    # for both subscriptions before emitting its synthetic session.
+    (directory / "requests").touch()
+
+    history_start, history_end = opening - 72, opening - 12
+    bar_type = "rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL"
+    stamps = [seconds * 10**9 for seconds in (history_start, history_end)]
+    history = directory / "history.json"
+    history.write_text(json.dumps([{
+        "bar_type": bar_type, "source": "isolated read-only example fixture",
+        "start": stamps[0], "end": stamps[-1],
+        "rows": [{"kind": "standard", "data": {
+            "bar_type": bar_type, "open": "3000", "high": "3000", "low": "3000", "close": "3000",
+            "volume": "1", "ts_event": stamp, "ts_init": stamp,
+        }} for stamp in stamps],
+    }]))
+    config = directory / "node.toml"
+    config.write_text(
+        f'md_library = {json.dumps(str(library))}\ntrader_library = {json.dumps(str(library))}\n'
+        'md_front = "tcp://127.0.0.1:1"\ntrader_front = "tcp://127.0.0.1:1"\n'
+        'broker_id = "0000"\nuser_id = "fixture"\napp_id = "fixture"\n'
+        'account_id = "CTP-TEST"\ninvestor_id = "investor"\nnative_account_id = "funds"\n'
+        f'calendar = {json.dumps(str(calendar))}\nhistory = {json.dumps(str(history))}\n'
+        'instruments = ["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"]\n'
+        f'bar_type = "{bar_type}"\nhistory_start_unix_secs = {history_start}\n'
+        f'history_end_unix_secs = {history_end}\nexpected_history_bars = 2\nobservation_secs = 28\n'
+    )
+    child_env = dict(env, CTP_PASSWORD="fixture", CTP_AUTH_CODE="fixture",
+                     CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
+                     CTP_FIXTURE_SEND_SCENARIO="read-only-example")
+
+    def run_example():
+        result = subprocess.run(
+            [executable, "--config", str(config)], cwd=ROOT, env=child_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50, check=False,
+        )
+        print(result.stdout, flush=True)
+        assert result.stdout.count("Fixture Trader entered ReqQryInstrument") == 2
+        assert result.stdout.count("Fixture Trader released") == 2
+        assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
+        assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
+        assert "Fixture Trader entered ReqOrderAction" not in result.stdout
+        return result
+
+    result = run_example()
+    assert result.returncode == 0
+    stages = ["Startup reconciliation completed", "Account CTP-TEST ready, balance 1000000.00 CNY",
+              "Warmup complete, 2 bars",
+              f"Live bar {bar_type} close=3100 volume=2", "Read-only LiveNode finished"]
+    offsets = [result.stdout.index(stage) for stage in stages]
+    assert offsets == sorted(offsets)
+
+    config.write_text(config.read_text().replace("expected_history_bars = 2", "expected_history_bars = 3"))
+    rejected = run_example()
+    assert rejected.returncode != 0
+    assert "Expected 3 historical bars, received 2" in rejected.stdout
+    assert "Warmup complete" not in rejected.stdout and "Live bar " not in rejected.stdout
+    print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
+    print("Read-only LiveNode example: PASS", flush=True)
+
 
 def run_persistence(args, env, directory, recovery_scenario):
     """Actual first-node execution and second-node load_cache, with isolated Redis."""
@@ -203,6 +310,8 @@ def main():
                        help="verify recovery when the venue explicitly reports both sides as zero")
     modes.add_argument("--md-history-overlap", action="store_true",
                        help="verify two native MD streams during LiveNode history requests")
+    modes.add_argument("--read-only-example", action="store_true",
+                       help="run the public LiveNode example using offline SDK fixtures")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -218,6 +327,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.read_only_example:
+            run_read_only_example(args.family, env, Path(directory), library)
+            return
         if args.periodic_canceled_fill or args.periodic_gross_position or args.periodic_zero_position:
             day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
             mode = ("periodic-zero" if args.periodic_zero_position

@@ -1380,3 +1380,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 在干净候选上离线执行 `bash test.sh --full --release`，退出码 0。顶层实际运行 14 项均成功。执行与账户 29 项成功、18 项旧恢复场景延期。CTP 与 OpenCTP 库测试各 527 通过、0 失败、21 忽略。两套 SDK 的 Redis 跨进程恢复、行情恢复及 Provider 夹具均通过。Release 多合约回放、行情和日历基准、三项持续运行、CtpBar 存储往返均通过或完成采样。兼容 mimalloc 配对基线缺失，配对性能延期。根清单 125 份文件 SHA-256 全部核验成功，证据目录 `test_data/local/evidence/validation/project.ykOSFv`。
 
 生产报撤单、缺少真实柜台身份的启动双向持仓恢复、真实账户经济事实、交易日切换及宿主集成仍按 [上线清单](production-readiness.md) 跟踪。
+
+### Adapter 只读端到端示例（2026-12-19）
+
+从基线 `fc2efa0` 新增 `examples/read_only_livenode.rs`。同一标准 LiveNode 通过 Adapter 的公开 factory 加载合约、完成只读账户对账，DataActor 读取 Core 账户与合约缓存，使用 Nautilus `update_subscriptions` 请求并应用已批准的标准历史 Bar，再消费第一根晚于历史截止时间的实时 Bar 并正常停止。示例无报撤单入口。
+
+`python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --read-only-example` 在锁定依赖下各通过两案。两套 SDK 都确认两份合约定义、一份 1,000,000 CNY 的账户报告、启动对账完成、两根历史 Bar，以及 `rb2701-XSGE.CTP` 的一根实时 Bar（收盘 3100，成交量 2 手）。要求三根历史但只收到两根时，示例退出非零且没有消费实时 Bar。两案均验证 MD 和 Trader 释放、零原生报撤调用。另通过无 SDK 示例编译和仓库布局检查。未运行全量回归或连接柜台，Capitus 未修改。证据目录 `test_data/local/evidence/validation/read-only-livenode-20261219`。
