@@ -23,7 +23,25 @@
 ## 离线验收与运行配置
 
 - 一次统一回归使用 `bash test.sh --full --release`，两个 SDK 分开构建。证据记录在 `test_data/local/evidence/validation`。配对性能只有处于同一依赖和测量契约的基线才可比较。
+- 先完成 Adapter 自身的离线验收，再使用同一 Adapter 在目标环境验证柜台和账户。完成这两层验收后进入 Capitus 集成。
+- `execution-account` 同时执行两套 SDK 的只读端到端示例、隔离报撤单及成交、标准对账和 Redis 恢复。只读示例覆盖合约加载、账户对账、历史预热、实时行情、预热不足退出和 SDK 释放。`md-recovery`、Provider 与数据专项记录独立的行情故障恢复、合约发现、回放与存储证据。
 - CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: false`、`reconciliation_lookback_mins: None`、有限的启动对账超时。运行期 open check 如启用，使用无 lookback 请求。多 Adapter 宿主须核对全局合成订单策略及其影响。
 - 如启用周期持仓检查，把 `reconciliation_startup_delay_secs` 设为至少覆盖 `position_check_lookback_mins * 60` 秒。以本次成功完成的启动对账为起点，先由私有回报处理同代活动。在完整窗口可用后，由周期检查补查可验证成交。超出本会话的窗口是查询失败，宿主应保留未完成对账状态和明确的告警。发生断线或重启时重建相同的覆盖边界。
+
+## 旧恢复场景与当前离线证据
+
+回归中的 18 条 `DEFERRED_STANDARD_RECONCILIATION` 对应两个 SDK 各九条旧入口。下表说明现有标准流程覆盖的行为及仍需验收的边界。实际运行结果以当前候选的逐项退出码为准。
+
+| 旧入口 | 当前标准流程 | 待验边界 |
+| --- | --- | --- |
+| `trader-fills` | `public-mass` 在六个市场夹具验证启动成交、后续私有成交和原生身份。 | 目标柜台历史覆盖及原始身份、费用。 |
+| `trader-fills-overnight` | `r4-rollover` 验证两进程恢复、跨日身份复用及平昨；Trader lifecycle 验证隔离会话退休。 | 实际交易日切换、隔夜仓与结算。 |
+| `trader-fills-multi` | `startup-scope`、`periodic-gross-position` 和 `periodic-zero-position` 验证多合约启动范围、运行期双向持仓和显式零仓。 | 缺少原生仓位身份的双向持仓启动；真实账户多品种覆盖。 |
+| `trader-fills-detail-mismatch` | `r3-physical-refresh` 验证冻结不一致时停用可平量，并按独立原生快照恢复；标准执行使用委托、成交和持仓报告。 | 柜台的真实冻结、今昨仓和缺行语义。 |
+| `trader-fills-private-live` | `public-mass` 和 `public-rates` 验证运行期私有成交及 Core 入账。 | 柜台私有回报及查询窗口覆盖。 |
+| `trader-fills-command-replies` | `native-commands` 验证隔离报撤、拒绝、结果不明、迟到回报与重试。 | 目标账户的实际命令准入及协议行为。 |
+| `trader-fills-stop-during-recovery` | `startup-stop`、`startup-hosted-stop` 和 `startup-timeout` 验证启动对账等待中的信号、停止与期限；`runtime-stop` 验证运行期停机。 | 目标柜台慢查询时的停机和恢复。 |
+| `trader-fills-new-order` | `runtime-private-stop` 和 `runtime-timeout-recovery` 验证原生报告查询未完时仍交付私有委托。 | 目标柜台启动快照与新增私有委托交错时的覆盖。 |
+| `trader-fills-private-trade` | `receipt-fill` 验证报告收取与私有成交交错、重复抑制和旧报告失效。 | 真实迟到窗口、跨会话覆盖和回收边界。 |
 
 正式柜台和 SimNow 访问按 [环境与授权约定](../development/test-environments.md) 执行。 [执行专项记录](trader-checkpoint.md) · [行情验收](data-acceptance.md) · [宿主集成与历史范围](system-integration-review-20261214.md)

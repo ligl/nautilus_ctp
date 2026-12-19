@@ -56,7 +56,7 @@ run() {
     fi
     state="EXIT_$rc"
     case "$name" in
-        *-unit|*-build|*-native-commands|*-core-persistence|*-startup-scope|*-canceled-fill-recovery|*-runtime-canceled-fill|*-periodic-*-position|*-periodic-canceled-fill)
+        *-unit|*-build|*-native-commands|*-core-persistence|*-read-only-example|*-startup-scope|*-canceled-fill-recovery|*-runtime-canceled-fill|*-periodic-*-position|*-periodic-canceled-fill)
             # Catch Cargo/build-script/C++ diagnostics outside rustc lint
             # control. Keep actual command exit unchanged in status.tsv.
             if grep -E '^warning(:|\[)|: warning:' "$out/$name.log" > "$out/$name.warnings"; then
@@ -81,6 +81,8 @@ for family in ctp openctp; do
     headers="$ctp"
     [[ "$family" != openctp ]] || headers="$openctp"
     run "$family-unit" cargo test --locked --no-default-features --features "$family"
+    run "$family-read-only-example" env NAUTILUS_LOG='stdout=Info;is_colored=false' \
+        python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --read-only-example
     run "$family-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family"
     for suite in startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
         run "$family-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" "--$suite"
@@ -101,8 +103,8 @@ for family in ctp openctp; do
     else
         printf '%s-%s\tDEFERRED_REDIS_UNAVAILABLE\t-\n' "$family" core-persistence >> "$out/status.tsv"
     fi
-    # Historical legacy recovery cases are not executed after baseline removal.
-    # A transport reconnect is not a successful execution recovery.
+    # These entries describe the retired recovery protocol. Standard consumer
+    # coverage is recorded under the native, reconciliation and persistence suites above.
     for case in trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do
         printf '%s-%s\tDEFERRED_STANDARD_RECONCILIATION\t-\n' "$family" "$case" >> "$out/status.tsv"
     done
