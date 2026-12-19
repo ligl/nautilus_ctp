@@ -60,13 +60,13 @@ def run_read_only_example(family, env, directory, library):
     """Run the public example against the same isolated MD and Trader SDK."""
     build = subprocess.run(
         ["cargo", "build", "--locked", "--offline", "--no-default-features", "--features", family,
-         "--example", "read_only_livenode", "--message-format=json-render-diagnostics"],
+         "--example", "ctp_livenode", "--message-format=json-render-diagnostics"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
     )
     executable = next(
         message["executable"] for line in build.stdout.splitlines()
         if (message := json.loads(line)).get("reason") == "compiler-artifact"
-        and message["target"]["name"] == "read_only_livenode" and message["executable"]
+        and message["target"]["name"] == "ctp_livenode" and message["executable"]
     )
 
     opening = int(time.time()) + 12
@@ -115,47 +115,77 @@ def run_read_only_example(family, env, directory, library):
         }} for stamp in stamps],
     }]))
     config = directory / "node.toml"
-    config.write_text(
-        f'md_library = {json.dumps(str(library))}\ntrader_library = {json.dumps(str(library))}\n'
-        'md_front = "tcp://127.0.0.1:1"\ntrader_front = "tcp://127.0.0.1:1"\n'
-        'broker_id = "0000"\nuser_id = "fixture"\napp_id = "fixture"\n'
-        'account_id = "CTP-TEST"\ninvestor_id = "investor"\nnative_account_id = "funds"\n'
-        f'calendar = {json.dumps(str(calendar))}\nhistory = {json.dumps(str(history))}\n'
-        'instruments = ["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"]\n'
-        f'bar_type = "{bar_type}"\nhistory_start_unix_secs = {history_start}\n'
-        f'history_end_unix_secs = {history_end}\nexpected_history_bars = 2\nobservation_secs = 28\n'
+    template = ROOT / "config/test-environments/ctp-production.example.toml"
+    production_config = tomllib.loads(template.read_text())
+    production_config.update(
+        md_library=str(library), trader_library=str(library),
+        md_front="tcp://127.0.0.1:1", trader_front="tcp://127.0.0.1:1",
+        broker_id="0000", user_id="fixture", password="local-fixture-password",
+        app_id="fixture", auth_code="fixture-auth",
+        account_id="CTP-TEST", investor_id="investor", native_account_id="funds",
+        calendar=str(calendar), history=str(history), instruments=["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"],
+        bar_type=bar_type, history_start_unix_secs=history_start, history_end_unix_secs=history_end,
+        expected_history_bars=2, observation_secs=28,
     )
-    child_env = dict(env, CTP_PASSWORD="fixture", CTP_AUTH_CODE="fixture",
-                     CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
+    child_env = dict(env, CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
                      CTP_FIXTURE_SEND_SCENARIO="read-only-example")
 
-    def run_example():
+    def run_example(values):
+        config.write_text("".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+                                  for key, value in values.items()))
         result = subprocess.run(
             [executable, "--config", str(config)], cwd=ROOT, env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50, check=False,
         )
         print(result.stdout, flush=True)
-        assert result.stdout.count("Fixture Trader entered ReqQryInstrument") == 2
-        assert result.stdout.count("Fixture Trader released") == 2
-        assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
+        assert "local-fixture-password" not in result.stdout
+        assert "fixture-auth" not in result.stdout
         assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
         assert "Fixture Trader entered ReqOrderAction" not in result.stdout
         return result
 
-    result = run_example()
+    def verify_session(result, production_mode):
+        assert result.stdout.count("Fixture Trader entered ReqQryInstrument") == 2
+        assert result.stdout.count("Fixture Trader released") == 2
+        assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
+        assert result.stdout.count(f"Fixture Trader production_mode={production_mode}") == 2
+        assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == 1
+
+    for field in ("production_mode", "password", "auth_code"):
+        incomplete = production_config.copy()
+        del incomplete[field]
+        rejected = run_example(incomplete)
+        expected = ("Set both app_id and auth_code" if field == "auth_code"
+                    else "Invalid read-only LiveNode TOML")
+        assert rejected.returncode != 0 and expected in rejected.stdout, field
+        assert "Fixture Trader production_mode=" not in rejected.stdout
+        assert "Fixture MD production_mode=" not in rejected.stdout
+
+    malformed = run_example(dict(production_config, password=["local-fixture-password"]))
+    assert malformed.returncode != 0 and "Invalid read-only LiveNode TOML" in malformed.stdout
+    assert "Fixture Trader production_mode=" not in malformed.stdout
+    assert "Fixture MD production_mode=" not in malformed.stdout
+
+    result = run_example(production_config)
     assert result.returncode == 0
-    stages = ["Startup reconciliation completed", "Account CTP-TEST ready, balance 1000000.00 CNY",
-              "Warmup complete, 2 bars",
+    verify_session(result, "true")
+    # The async Core logger and the example's stdout can interleave.
+    assert "Startup reconciliation completed" in result.stdout
+    stages = ["Account CTP-TEST ready, balance 1000000.00 CNY", "Warmup complete, 2 bars",
               f"Live bar {bar_type} close=3100 volume=2", "Read-only LiveNode finished"]
     offsets = [result.stdout.index(stage) for stage in stages]
     assert offsets == sorted(offsets)
 
-    config.write_text(config.read_text().replace("expected_history_bars = 2", "expected_history_bars = 3"))
-    rejected = run_example()
+    assessment_config = dict(production_config, environment="Sandbox", production_mode=False,
+                             expected_history_bars=3)
+    rejected = run_example(assessment_config)
     assert rejected.returncode != 0
+    verify_session(rejected, "false")
     assert "Expected 3 historical bars, received 2" in rejected.stdout
     assert "Warmup complete" not in rejected.stdout and "Live bar " not in rejected.stdout
     print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
+    print("Read-only LiveNode SDK mode configuration: PASS", flush=True)
+    print("Read-only LiveNode TOML credentials: PASS", flush=True)
     print("Read-only LiveNode example: PASS", flush=True)
 
 

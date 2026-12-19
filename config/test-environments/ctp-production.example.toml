@@ -1,0 +1,31 @@
+# Copy to ctp-production.local.toml and fill in the broker's values.
+# Paths are relative to the directory from which the example is launched.
+environment = "Live"
+# Confirm the mode for both native APIs with the broker.
+production_mode = true
+md_library = "test_data/local/sdk/broker/libthostmduserapi_se.so"
+trader_library = "test_data/local/sdk/broker/libthosttraderapi_se.so"
+md_front = ""
+trader_front = ""
+
+broker_id = ""
+user_id = ""
+password = ""
+# Set both fields if the broker requires CTP authentication.
+# app_id = ""
+# auth_code = ""
+account_id = "CTP-ACCOUNT"
+investor_id = ""
+native_account_id = ""
+
+# Supply a calendar covering the instruments and trading dates you will use.
+calendar = "config/calendar"
+instruments = ["rb2701-XSGE.CTP"]
+history = "test_data/local/approved-ctp-history.json"
+bar_type = "rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL"
+# Replace both bounds with Unix seconds from the approved manifest's window range.
+history_start_unix_secs = 0
+history_end_unix_secs = 0
+expected_history_bars = 2
+# Allow enough time to receive the first completed live bar.
+observation_secs = 120

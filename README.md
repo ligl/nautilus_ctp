@@ -142,7 +142,7 @@ let builder = builder.add_data_client_with_routing(
 )?;
 ```
 
-只读端到端示例用 `LiveNode` 加载期货合约和账户，完成启动对账，由 `DataActor` 请求已批准的历史 Bar，再消费第一根晚于历史截止时间的实时 Bar 并正常退出。历史与实时交接使用 Nautilus 的 `update_subscriptions`。 [read_only_livenode.rs](examples/read_only_livenode.rs)
+只读端到端示例用 `LiveNode` 加载期货合约和账户，完成启动对账，由 `DataActor` 请求已批准的历史 Bar，再消费第一根晚于历史截止时间的实时 Bar 并正常退出。历史与实时交接使用 Nautilus 的 `update_subscriptions`。 [ctp_livenode.rs](examples/ctp_livenode.rs)
 
 以下命令分别用本地 SDK 夹具运行同一个示例。夹具生成临时配置、交易日历及历史输入。
 
@@ -151,7 +151,16 @@ python3 tests/regression/run-native-command-fixture.py --family ctp --read-only-
 python3 tests/regression/run-native-command-fixture.py --family openctp --read-only-example
 ```
 
-示例入口为 `cargo run --locked --example read_only_livenode -- --config <local.toml>`。OpenCTP 加上 `--no-default-features --features openctp`。配置字段包括 `md_library`、`trader_library`、`md_front`、`trader_front`、`broker_id`、`user_id`、可选的 `app_id`、`account_id`、`investor_id` 和 `native_account_id`。口令从 `CTP_PASSWORD` 读取，使用 `app_id` 时还需 `CTP_AUTH_CODE`。填写 `calendar`、`instruments`、`history`、`bar_type`、`history_start_unix_secs`、`history_end_unix_secs`、`expected_history_bars` 和 `observation_secs`。历史输入采用 `CtpHistorySeries` 的 JSON 数组，`bar_type` 使用已配置合约的一分钟外部 LAST Bar，起止时间使用 Unix 秒。可运行的配置与历史构造见夹具入口。 [run-native-command-fixture.py](tests/regression/run-native-command-fixture.py)
+正式柜台只读接入使用默认的 `ctp` feature。以模板创建私有的 `config/test-environments/ctp-production.local.toml`，填入期货公司认可的 SDK 路径、MD/Trader 前置、账户与认证参数。模板预填 `environment = "Live"` 和 `production_mode = true`。`environment` 交给 Nautilus，`production_mode` 交给两种原生 API 的构造器，后者按期货公司提供的接入参数填写。 [正式柜台配置模板](config/test-environments/ctp-production.example.toml)
+
+将登录 `password` 和认证 `auth_code` 一并填入私有 TOML。`app_id` 与 `auth_code` 成对填写，文件权限设为 `0600`。使用覆盖目标合约和交易日的日历，以及 `CtpHistorySeries` JSON 格式的已批准历史。预热目标使用一分钟外部 LAST Bar，历史窗口起止时间填写 Unix 秒。取得正式柜台只读连接授权后，从仓库根目录运行：
+
+```bash
+cargo run --locked --example ctp_livenode -- \
+  --config config/test-environments/ctp-production.local.toml
+```
+
+OpenCTP 兼容构建使用 `--no-default-features --features openctp`，并填对应环境的 SDK 和连接参数。示例接收预热后的第一根实时 Bar 即关闭，生产报撤单继续由 Adapter 的执行门禁控制。 [本地夹具的配置与历史示例](tests/regression/run-native-command-fixture.py)
 
 行情、盘口和订阅诊断另见 [node_data_tester.rs](examples/node_data_tester.rs)。
 

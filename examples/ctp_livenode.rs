@@ -1,4 +1,4 @@
-//! Read-only CTP host using the public Nautilus DataActor and LiveNode APIs.
+//! CTP host example using the public Nautilus DataActor and LiveNode APIs in read-only mode.
 
 #[cfg(not(any(feature = "ctp", feature = "openctp")))]
 fn main() -> anyhow::Result<()> {
@@ -14,11 +14,11 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 mod read_only {
     use std::{
-        cell::RefCell, env, fs::File, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc,
+        cell::RefCell, fs::File, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc,
         time::Duration,
     };
 
-    use anyhow::{Context, Result, ensure};
+    use anyhow::{Context, Result, bail, ensure};
     use clap::Parser;
     use jiff::Timestamp;
     use nautilus_common::{
@@ -27,7 +27,7 @@ mod read_only {
         messages::data::DataResponseEnvelope,
         nautilus_actor,
     };
-    use nautilus_core::{Params, UUID4, UnixNanos};
+    use nautilus_core::{Params, UUID4, UnixNanos, string::secret::SecretString};
     use nautilus_ctp::{
         calendar::TradingCalendar,
         common::enums::split_future_id,
@@ -62,13 +62,17 @@ mod read_only {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Config {
+        environment: Environment,
+        production_mode: bool,
         md_library: PathBuf,
         trader_library: PathBuf,
         md_front: String,
         trader_front: String,
         broker_id: String,
         user_id: String,
+        password: SecretString,
         app_id: Option<String>,
+        auth_code: Option<SecretString>,
         account_id: AccountId,
         investor_id: String,
         native_account_id: String,
@@ -201,7 +205,23 @@ mod read_only {
 
     pub(super) async fn run() -> Result<()> {
         let args = Args::parse();
-        let config: Config = toml::from_str(&std::fs::read_to_string(&args.config)?)?;
+        let config: Config = {
+            let source = SecretString::from(std::fs::read_to_string(&args.config)?);
+            let source = source.expose_secret();
+            // TOML's error display can include the source line and its credentials.
+            toml::from_str(source).map_err(|error: toml::de::Error| {
+                let offset = error.span().map_or(0, |span| span.start.min(source.len()));
+                let line = 1 + source.as_bytes()[..offset]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count();
+                anyhow::anyhow!("Invalid read-only LiveNode TOML at line {line}")
+            })?
+        };
+        ensure!(
+            matches!(config.environment, Environment::Sandbox | Environment::Live),
+            "Set environment to Sandbox or Live"
+        );
         ensure!(
             config
                 .instruments
@@ -229,24 +249,26 @@ mod read_only {
         let front = |library, address| CtpFrontConfig {
             library,
             addresses: vec![address],
-            production_mode: false,
+            production_mode: config.production_mode,
         };
         let credentials = CtpCredentials {
             broker_id: config.broker_id,
             user_id: config.user_id,
-            password: env::var("CTP_PASSWORD").context("Set CTP_PASSWORD")?.into(),
+            password: config.password,
         };
-        let authentication = config
-            .app_id
-            .map(|app_id| -> Result<CtpAuthentication> {
-                Ok(CtpAuthentication {
-                    app_id,
-                    auth_code: env::var("CTP_AUTH_CODE")
-                        .context("Set CTP_AUTH_CODE")?
-                        .into(),
-                })
-            })
-            .transpose()?;
+        ensure!(
+            !credentials.password.expose_secret().is_empty(),
+            "Set password in the TOML file"
+        );
+        let authentication = match (config.app_id, config.auth_code) {
+            (None, None) => None,
+            (Some(app_id), Some(auth_code))
+                if !app_id.is_empty() && !auth_code.expose_secret().is_empty() =>
+            {
+                Some(CtpAuthentication { app_id, auth_code })
+            }
+            _ => bail!("Set both app_id and auth_code in the TOML file, or omit both"),
+        };
         let trader = CtpTraderConfig {
             front: front(config.trader_library, config.trader_front),
             credentials: credentials.clone(),
@@ -278,7 +300,7 @@ mod read_only {
         };
         let data_routing = data.routing();
         let execution_routing = execution.routing();
-        let mut node = LiveNode::builder("CTPDEMO-001".into(), Environment::Sandbox)?
+        let mut node = LiveNode::builder("CTPDEMO-001".into(), config.environment)?
             .with_delay_post_stop_secs(0)
             .with_timeout_reconciliation_secs(10)
             .with_exec_engine_config(LiveExecutionEngineConfig {

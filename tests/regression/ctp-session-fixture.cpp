@@ -25,6 +25,11 @@
 #include <unistd.h>
 
 namespace {
+bool is_read_only_example() {
+    const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+    return scenario && std::strcmp(scenario, "read-only-example") == 0;
+}
+
 enum class RecoveryFault { None, NewOrder, PrivateTrade, PendingDetail };
 
 struct OpeningTrade {
@@ -253,7 +258,8 @@ public:
         }
         delete this;
     }
-    int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
+    int ReqUserLogin(CThostFtdcReqUserLoginField* request, int id) override {
+        if (is_read_only_example() && std::strcmp(request->Password, "local-fixture-password") != 0) return -1;
         if (suppress_login_) {
             std::puts("Fixture MD login request accepted without reply");
             std::fflush(stdout);
@@ -523,7 +529,8 @@ public:
         std::fflush(stdout);
         delete this;
     }
-    int ReqAuthenticate(CThostFtdcReqAuthenticateField*, int id) override {
+    int ReqAuthenticate(CThostFtdcReqAuthenticateField* request, int id) override {
+        if (is_read_only_example() && std::strcmp(request->AuthCode, "fixture-auth") != 0) return -1;
         authenticated_ = true;
         CThostFtdcRspAuthenticateField response{};
         std::strcpy(response.BrokerID, "0000");
@@ -534,7 +541,8 @@ public:
         std::fflush(stdout);
         return 0;
     }
-    int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
+    int ReqUserLogin(CThostFtdcReqUserLoginField* request, int id) override {
+        if (is_read_only_example() && std::strcmp(request->Password, "local-fixture-password") != 0) return -1;
         if (!authenticated_) return -1;
         CThostFtdcRspUserLoginField response{};
         std::strcpy(response.BrokerID, "0000");
@@ -2036,13 +2044,22 @@ private:
     int receipt_queries_ = 0;
     std::jthread worker_;
 };
+
+void report_read_only_sdk_mode(const char* api, bool production_mode) {
+    if (is_read_only_example()) {
+        std::printf("Fixture %s production_mode=%s\n", api, production_mode ? "true" : "false");
+        std::fflush(stdout);
+    }
+}
 }
 
-CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool production_mode) {
+    report_read_only_sdk_mode("Trader", production_mode);
     return new FixtureTrader;
 }
 
-CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool) {
+CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool production_mode) {
+    report_read_only_sdk_mode("MD", production_mode);
     return new FixtureMd;
 }
 
