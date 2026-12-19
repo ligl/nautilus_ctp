@@ -63,13 +63,21 @@ mod read_only {
     }
 
     #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MdFronts {
+        Multiple(Vec<String>),
+        Single(String),
+    }
+
+    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Config {
         environment: Environment,
         production_mode: bool,
         md_library: PathBuf,
         trader_library: PathBuf,
-        md_front: String,
+        #[serde(alias = "md_front")]
+        md_fronts: MdFronts,
         trader_front: String,
         broker_id: String,
         user_id: String,
@@ -255,9 +263,9 @@ mod read_only {
         exchanges.sort_unstable_by_key(|exchange| exchange.as_str());
         exchanges.dedup();
 
-        let front = |library, address| CtpFrontConfig {
+        let front = |library, addresses| CtpFrontConfig {
             library,
-            addresses: vec![address],
+            addresses,
             production_mode: config.production_mode,
         };
         let credentials = CtpCredentials {
@@ -279,7 +287,7 @@ mod read_only {
             _ => bail!("Set both app_id and auth_code in the TOML file, or omit both"),
         };
         let trader = CtpTraderConfig {
-            front: front(config.trader_library, config.trader_front),
+            front: front(config.trader_library, vec![config.trader_front]),
             credentials: credentials.clone(),
             authentication,
         };
@@ -293,8 +301,12 @@ mod read_only {
             rate_instruments: Vec::new(),
             account_refresh_interval: None,
         };
+        let md_fronts = match config.md_fronts {
+            MdFronts::Multiple(addresses) => addresses,
+            MdFronts::Single(address) => vec![address],
+        };
         let data = CtpDataClientConfig {
-            front: front(config.md_library, config.md_front),
+            front: front(config.md_library, md_fronts),
             credentials,
             instrument_query: Some(trader),
             instrument_ids: config.instruments.clone(),
@@ -307,10 +319,16 @@ mod read_only {
             connect_timeout: Duration::from_secs(5),
             market_data_mode: CtpMarketDataMode::Live,
         };
+        let connection_timeout_secs = 60_u64.saturating_add(
+            data.connect_timeout
+                .as_secs()
+                .saturating_mul(u64::try_from(data.front.addresses.len().saturating_sub(1))?),
+        );
         let data_routing = data.routing();
         let execution_routing = execution.routing();
         let mut node = LiveNode::builder("CTPDEMO-001".into(), config.environment)?
             .with_delay_post_stop_secs(0)
+            .with_timeout_connection_secs(connection_timeout_secs)
             .with_timeout_reconciliation_secs(10)
             .with_exec_engine_config(LiveExecutionEngineConfig {
                 reconciliation: true,

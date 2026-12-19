@@ -153,6 +153,8 @@ python3 tests/regression/run-native-command-fixture.py --family openctp --read-o
 
 正式柜台只读接入使用默认的 `ctp` feature。首次配置时，从模板复制一份私有的 `config/test-environments/ctp-production.local.toml`，再填入期货公司认可的 SDK 路径、MD/Trader 前置、账户与认证参数。模板预填 `environment = "Live"` 和 `production_mode = true`。`environment` 交给 Nautilus，`production_mode` 交给两种原生 API 的构造器，后者按期货公司提供的接入参数填写。 [正式柜台配置模板](config/test-environments/ctp-production.example.toml)
 
+在 `md_fronts` 中按优先顺序列出同一行情服务的主备前置，Adapter 会在连接失败或会话可恢复地失效后尝试备用地址。旧的 `md_front` 单地址配置仍可读取。`trader_front` 填一个交易前置，多前置自动切换列为待实现。 [Adapter 上线清单](docs/testing/production-readiness.md)
+
 ```bash
 (umask 077; set -C; cat config/test-environments/ctp-production.example.toml \
   > config/test-environments/ctp-production.local.toml)

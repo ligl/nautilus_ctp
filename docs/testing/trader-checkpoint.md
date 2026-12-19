@@ -1394,3 +1394,7 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 锁定依赖运行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --read-only-example`，两套各通过六案。使用正式模板和本地夹具前置时，MD 与 Trader 构造器均收到 `true`，完成账户对账、历史预热、实时 Bar 消费及关闭。测评配置中两个构造器均收到 `false`，历史不足时正常释放原生会话并退出非零。夹具验证 MD、Trader 登录及认证请求使用 TOML 中的凭据。省略 SDK 模式、登录密码、配对认证码或传入错误类型的密码均在构造 SDK 前失败，诊断中无凭据。两套均无原生报撤调用。无 SDK 示例编译、仓库布局和日志 SHA-256 核验通过。未访问柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-production-20261219`。
 
 后续修正配置入口。`ctp_livenode` 默认读取 `config/test-environments/ctp-production.local.toml`，可通过 `--config` 显式指定其他私有配置。`.example.toml` 用于初始化本地配置，示例程序和回归夹具各自读取私有 TOML。夹具在临时工作目录生成独立的本地配置，并验证缺少默认文件时在加载 SDK 前报错。上述锁定命令双 SDK 各通过七案。无 SDK 示例编译、仓库布局和日志 SHA-256 核验通过。仅生成权限为 `0600` 的本机空白配置副本，未写入真实凭据或连接柜台。证据目录 `test_data/local/evidence/validation/ctp-production-local-20261219`。
+
+`ctp_livenode` 将 TOML 中有序的 `md_fronts` 列表交给现有行情前置选择逻辑，每个额外候选计入 LiveNode 连接期限。兼容旧的 `md_front` 单地址。交易会话按现有契约使用单个 `trader_front`。双 SDK 定向夹具均确认主行情前置登录超时后切到第二个地址，完成账户对账、预热、实时行情和停机。测评负例使用旧单地址配置，同样完成原生会话释放。两个 SDK 各七案通过，无 SDK 示例编译和仓库布局检查通过。未连接柜台，统一回归仍暂停。证据目录 `test_data/local/evidence/validation/ctp-production-fronts-20261219`。
+
+Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo build --locked --offline --release --example ctp_livenode` 和 Release 程序 `--help` 均通过。正式柜台独立只读验收继续使用单 `trader_front`，等待认可的 MD/Trader 动态库、已填写的本地配置以及连接授权。

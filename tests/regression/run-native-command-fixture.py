@@ -69,7 +69,7 @@ def run_read_only_example(family, env, directory, library):
         and message["target"]["name"] == "ctp_livenode" and message["executable"]
     )
 
-    opening = int(time.time()) + 12
+    opening = int(time.time()) + 20
     closing = opening + 7
     zone = ZoneInfo("Asia/Shanghai")
     start = datetime.fromtimestamp(opening, zone)
@@ -102,7 +102,7 @@ def run_read_only_example(family, env, directory, library):
     # for both subscriptions before emitting its synthetic session.
     (directory / "requests").touch()
 
-    history_start, history_end = opening - 72, opening - 12
+    history_start, history_end = opening - 80, opening - 20
     bar_type = "rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL"
     stamps = [seconds * 10**9 for seconds in (history_start, history_end)]
     history = directory / "history.json"
@@ -119,15 +119,16 @@ def run_read_only_example(family, env, directory, library):
     production_config = dict(
         environment="Live", production_mode=True,
         md_library=str(library), trader_library=str(library),
-        md_front="tcp://127.0.0.1:1", trader_front="tcp://127.0.0.1:1",
+        md_fronts=["tcp://127.0.0.1:2", "tcp://127.0.0.1:1"], trader_front="tcp://127.0.0.1:1",
         broker_id="0000", user_id="fixture", password="local-fixture-password",
         app_id="fixture", auth_code="fixture-auth",
         account_id="CTP-TEST", investor_id="investor", native_account_id="funds",
         calendar=str(calendar), history=str(history), instruments=["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"],
         bar_type=bar_type, history_start_unix_secs=history_start, history_end_unix_secs=history_end,
-        expected_history_bars=2, observation_secs=28,
+        expected_history_bars=2, observation_secs=38,
     )
     child_env = dict(env, CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
+                     CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:2",
                      CTP_FIXTURE_SEND_SCENARIO="read-only-example")
 
     def run_example(values=None):
@@ -145,12 +146,12 @@ def run_read_only_example(family, env, directory, library):
         assert "Fixture Trader entered ReqOrderAction" not in result.stdout
         return result
 
-    def verify_session(result, production_mode):
+    def verify_session(result, production_mode, md_attempts):
         assert result.stdout.count("Fixture Trader entered ReqQryInstrument") == 2
         assert result.stdout.count("Fixture Trader released") == 2
         assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
         assert result.stdout.count(f"Fixture Trader production_mode={production_mode}") == 2
-        assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == 1
+        assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == md_attempts
 
     missing = run_example()
     assert missing.returncode != 0
@@ -175,7 +176,13 @@ def run_read_only_example(family, env, directory, library):
 
     result = run_example(production_config)
     assert result.returncode == 0
-    verify_session(result, "true")
+    verify_session(result, "true", 2)
+    front_stages = ["CTP MD front attempt for CTP: front_index=0",
+                    "CTP MD connection failed for CTP: front_index=0",
+                    "CTP MD front attempt for CTP: front_index=1",
+                    "CTP MD login confirmed for CTP: front_index=1"]
+    offsets = [result.stdout.index(stage) for stage in front_stages]
+    assert offsets == sorted(offsets)
     # The async Core logger and the example's stdout can interleave.
     assert "Startup reconciliation completed" in result.stdout
     stages = ["Account CTP-TEST ready, balance 1000000.00 CNY", "Warmup complete, 2 bars",
@@ -184,15 +191,17 @@ def run_read_only_example(family, env, directory, library):
     assert offsets == sorted(offsets)
 
     assessment_config = dict(production_config, environment="Sandbox", production_mode=False,
-                             expected_history_bars=3)
+                             expected_history_bars=3, md_front="tcp://127.0.0.1:1")
+    del assessment_config["md_fronts"]
     rejected = run_example(assessment_config)
     assert rejected.returncode != 0
-    verify_session(rejected, "false")
+    verify_session(rejected, "false", 1)
     assert "Expected 3 historical bars, received 2" in rejected.stdout
     assert "Warmup complete" not in rejected.stdout and "Live bar " not in rejected.stdout
     print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
     print("Read-only LiveNode SDK mode configuration: PASS", flush=True)
     print("Read-only LiveNode TOML credentials: PASS", flush=True)
+    print("Read-only LiveNode MD front failover: PASS", flush=True)
     print("Read-only LiveNode example: PASS", flush=True)
 
 
