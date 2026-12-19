@@ -78,6 +78,7 @@ struct Tracked {
     // Count only successfully enqueued typed fills for the per-order bound.
     fill_count: usize,
     filled: i64,
+    latest_fill_at: Option<UnixNanos>,
     canceled: Option<(i32, UnixNanos)>,
     cancel_emitted: bool,
     rejected: bool,
@@ -262,7 +263,7 @@ impl TraderWorker {
                 context, offset, native_quantity, instrument, local,
                 insert: Some(request), cancel: None, first_cancel_reserved: true, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
-                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+                fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,
             });
             Ok(())
         });
@@ -902,6 +903,8 @@ impl Tracked {
 
     fn observe_cancel(&mut self, physical: &mut PhysicalAvailability, traded: i32, at: UnixNanos) -> Result<()> {
         let fact = (traded, at);
+        ensure!(self.latest_fill_at.is_none_or(|fill_at| fill_at <= at),
+            "CTP cancellation timestamp precedes retained fill");
         ensure!(!self.rejected && i64::from(traded) >= self.filled && traded <= self.native_quantity,
             "CTP terminal quantity conflicts with native fills");
         if let Some(prior) = self.canceled {
@@ -1039,6 +1042,7 @@ impl Tracked {
         ))?;
         self.filled = total;
         self.fill_count += 1;
+        self.latest_fill_at = self.latest_fill_at.max(Some(at));
         Ok(())
     }
 }
@@ -1108,7 +1112,7 @@ mod tests {
                 context, offset: Offset::Open, native_quantity: 1, instrument: instrument.clone(),
                 local, insert: None, cancel: None, first_cancel_reserved: false, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
-                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: true,
+                fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: true,
             });
             // Leave half the admitted orders awaiting retirement.
             if i % 2 == 0 { worker.retire(owner)?; }
@@ -1163,7 +1167,7 @@ mod tests {
                 context, offset: Offset::Open, native_quantity: 1, instrument,
                 local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
-                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+                fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,
             });
             let native = OrderSnapshot {
                 local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
@@ -1259,7 +1263,7 @@ mod tests {
             context, offset: Offset::Open, native_quantity: 1, instrument,
             local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
-            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
+            fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false,
             rejected: false,
         });
         let conflicting = OrderSnapshot { local, ..native };
@@ -1426,12 +1430,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::before_cancel("09:01:59", true)]
-    #[case::at_cancel("09:02:00", true)]
-    #[case::after_cancel("09:02:01", false)]
+    #[case::before_cancel("09:01:59", true, false)]
+    #[case::at_cancel("09:02:00", true, false)]
+    #[case::after_cancel("09:02:01", false, false)]
+    #[case::fill_first_before_cancel("09:01:59", true, true)]
+    #[case::fill_first_at_cancel("09:02:00", true, true)]
+    #[case::fill_first_conflict("09:02:01", false, true)]
     fn pending_local_fill_respects_native_cancel_time(
         #[case] executed: &str,
         #[case] allowed: bool,
+        #[case] fill_first: bool,
     ) -> Result<()> {
         use crate::{ctp_api::{OrderState, TraderSessionEvidence}, execution::commands::tests::contract};
         use nautilus_common::messages::ExecutionEvent;
@@ -1463,24 +1471,25 @@ mod tests {
             native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
         let mut worker = test_worker(emitter, Some(rates), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
+        let quantity = if fill_first { 3 } else { 2 };
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
-            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(2),
+            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(quantity),
             Price::from("3100"), TimeInForce::Day, None, false, false, false,
             None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), observed,
         )));
         let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
         worker.local_orders.by_local.insert(local.clone(), owner);
         worker.local_orders.orders.insert(owner, Tracked {
-            context, offset: Offset::Open, native_quantity: 2, instrument,
+            context, offset: Offset::Open, native_quantity: quantity, instrument,
             local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
-            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+            fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,
         });
         let mut native = OrderSnapshot {
             local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-            is_speculative_limit_day: true, quantity: 2, traded: 0, remaining: 2,
+            is_speculative_limit_day: true, quantity, traded: 0, remaining: quantity,
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
@@ -1490,14 +1499,10 @@ mod tests {
         assert!(matches!(events.try_recv()?, ExecutionEvent::Order(OrderEventAny::Accepted(_))));
         native.state = Some(OrderState::Canceled);
         native.order_status = b'5' as i8;
-        native.traded = 1;
+        native.traded = quantity - 1;
         native.remaining = 1;
         native.cancel_time = "09:02:00".into();
-        worker.observe_private(1, day, order_event(native))?;
-        assert_eq!(worker.local_orders.orders[&owner].canceled, Some((1, canceled_at)));
-        assert_eq!(worker.local_orders.orders[&owner].filled, 0);
-        assert!(events.try_recv().is_err());
-
+        let cancel_event = order_event(native);
         let available = |worker: &TraderWorker| worker.native_close_available(id, day, CtpOrderSide::Sell, Offset::CloseToday);
         assert_eq!(available(&worker)?, Quantity::from(0));
         let row = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
@@ -1508,6 +1513,48 @@ mod tests {
         }, "test", "investor"));
         let trade_id = native_facts::trade_id(id, day, &row.trade_id)?;
         let event = TraderPrivateEvent::Trade(observed, Arc::clone(&row));
+        if fill_first {
+            worker.observe_private(1, day, event.clone())?;
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected the local fill before cancellation");
+            };
+            assert_eq!(fill.trade_id, trade_id);
+            assert_eq!(fill.ts_event, native_facts::event_time(day, executed)?);
+            let earlier = TradeSnapshot { trade_id: "76".into(), time: "09:01:58".into(), ..row.trade().clone() };
+            let earlier_id = native_facts::trade_id(id, day, &earlier.trade_id)?;
+            worker.observe_private(1, day, TraderPrivateEvent::Trade(observed,
+                Arc::new(InvestorRow::trade_for_test(earlier, "test", "investor"))))?;
+            let ExecutionEvent::Order(OrderEventAny::Filled(earlier)) = events.try_recv()? else {
+                anyhow::bail!("Expected the earlier execution to be delivered");
+            };
+            assert_eq!(earlier.trade_id, earlier_id);
+            assert_eq!(available(&worker)?, Quantity::from(2));
+            let result = worker.observe_private(1, day, cancel_event.clone());
+            if allowed {
+                result?;
+                let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = events.try_recv()? else {
+                    anyhow::bail!("Expected cancellation after the fill");
+                };
+                assert_eq!((canceled.client_order_id, canceled.ts_event), (owner, canceled_at));
+                assert_eq!(worker.local_orders.terminal[&owner].filled, 2);
+                worker.observe_private(1, day, cancel_event)?;
+                worker.observe_private(1, day, event)?;
+                assert_eq!(available(&worker)?, Quantity::from(2));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("CTP cancellation timestamp precedes retained fill"), "{error:#}");
+                let order = &worker.local_orders.orders[&owner];
+                assert_eq!((order.filled, order.canceled, order.cancel_emitted), (2, None, false));
+                assert!(!worker.local_orders.terminal.contains_key(&owner));
+                assert!(available(&worker).is_err());
+            }
+            assert!(events.try_recv().is_err());
+            return Ok(());
+        }
+        worker.observe_private(1, day, cancel_event)?;
+        assert_eq!(worker.local_orders.orders[&owner].canceled, Some((1, canceled_at)));
+        assert_eq!(worker.local_orders.orders[&owner].filled, 0);
+        assert!(events.try_recv().is_err());
         if allowed {
             worker.observe_private(1, day, event.clone())?;
             let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = events.try_recv()? else {
@@ -1590,7 +1637,7 @@ mod tests {
             context, offset: Offset::Open, native_quantity: 1, instrument,
             local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
-            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
+            fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false,
             rejected: false,
         });
         let row = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {

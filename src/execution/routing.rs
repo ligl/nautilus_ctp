@@ -4,14 +4,14 @@
 //! The shared handoff retains definitions, proven Core attribution and native
 //! witnesses, not a second order/position state or Core apply acknowledgement.
 
-use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}};
+use std::{collections::{HashMap, hash_map::Entry}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::CancelOrder}};
 use nautilus_core::UnixNanos;
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide},
+    enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{OrderEventAny, OrderFilled},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -84,6 +84,7 @@ struct NativeOrderWitness {
     // Report delivery maintains this witness; local delivery uses its own
     // cumulative-fill/cancellation progress (never a second timestamp).
     canceled: Option<(i32, UnixNanos)>,
+    latest_fill_at: Option<UnixNanos>,
 }
 
 struct ActiveExecutionRoutes {
@@ -160,8 +161,9 @@ impl ExecutionRoutes {
             let report = fills.get(&trade).context("Missing covered private fill report")?;
             ensure!(report.venue_order_id == native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?,
                 "CTP covered trade identity conflict");
-            ensure!(routes.native_orders.contains_key(&report.venue_order_id),
-                "CTP covered report trade has no native order witness");
+            let order = routes.native_orders.get_mut(&report.venue_order_id)
+                .context("CTP covered report trade has no native order witness")?;
+            order.latest_fill_at = order.latest_fill_at.max(Some(report.ts_event));
             ensure!(routes.trades.len() < MAX_TRADE_WITNESSES
                 && routes.trades.insert(trade, TradeWitness { native: Arc::new(native.clone()), venue: report.venue_order_id,
                     commission: Some(report.commission), coverage: TradeCoverage::Startup }).is_none(),
@@ -632,7 +634,9 @@ impl ExecutionRoutes {
         let id = routes.resolve_native(&row.instrument, &row.exchange)?;
         ensure!(native_facts::order_id(id, &row.trading_day, &row.system_id)? == venue,
             "CTP local native venue selector mismatch");
-        routes.native_orders.insert(venue, NativeOrderWitness { native, route: OrderRoute::Local(owner), canceled: None });
+        routes.native_orders.insert(venue, NativeOrderWitness {
+            native, route: OrderRoute::Local(owner), canceled: None, latest_fill_at: None,
+        });
         Ok(())
     }
 
@@ -854,6 +858,9 @@ impl ExecutionRoutes {
         });
         emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)))?;
         witness.coverage = TradeCoverage::ReportEnqueued;
+        if let Some(order) = routes.native_orders.get_mut(&venue).filter(|order| order.route == OrderRoute::Report) {
+            order.latest_fill_at = order.latest_fill_at.max(Some(ts_event));
+        }
         if was_held {
             // Checked above before enqueue. Preserve the remaining FIFO suffix.
             routes.remove_pending(venue, trade);
@@ -893,8 +900,12 @@ impl ActiveExecutionRoutes {
             .context("Missing definition for CTP private order")?;
         let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
         self.check_order_witness(venue, observation)?;
-        let canceled = self.native_orders.get(&venue).and_then(|prior| prior.canceled);
+        let prior = self.native_orders.get(&venue);
+        let canceled = prior.and_then(|order| order.canceled);
         let mut report = reports::order_report_for_venue(row, account, at, definition, venue, canceled)?;
+        ensure!(report.order_status != OrderStatus::Canceled
+            || prior.and_then(|order| order.latest_fill_at).is_none_or(|fill_at| fill_at <= report.ts_last),
+            "CTP cancellation timestamp precedes retained fill");
         if let Some(context) = self.core_attributions.get(&report.venue_order_id) {
             reports::check_report_terms(context, &report)?;
             report.client_order_id = Some(context.identity.client_order_id);
@@ -989,10 +1000,18 @@ impl ActiveExecutionRoutes {
 
     fn retain_report_order(&mut self, venue: VenueOrderId,
         native: Arc<InvestorRow<OrderSnapshot>>, canceled: Option<(i32, UnixNanos)>) {
-        if self.native_orders.insert(venue, NativeOrderWitness {
-            native, route: OrderRoute::Report, canceled,
-        }).is_none() {
-            self.report_order_count += 1;
+        match self.native_orders.entry(venue) {
+            Entry::Occupied(mut entry) => {
+                let witness = entry.get_mut();
+                witness.native = native;
+                witness.canceled = canceled;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(NativeOrderWitness {
+                    native, route: OrderRoute::Report, canceled, latest_fill_at: None,
+                });
+                self.report_order_count += 1;
+            }
         }
     }
 
@@ -1490,12 +1509,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::before_cancel("09:01:59", true)]
-    #[case::at_cancel("09:02:00", true)]
-    #[case::after_cancel("09:02:01", false)]
+    #[case::before_cancel("09:01:59", true, false)]
+    #[case::at_cancel("09:02:00", true, false)]
+    #[case::after_cancel("09:02:01", false, false)]
+    #[case::fill_first_before_cancel("09:01:59", true, true)]
+    #[case::fill_first_at_cancel("09:02:00", true, true)]
+    #[case::fill_first_conflict("09:02:01", false, true)]
     fn private_report_fill_respects_native_cancel_time(
         #[case] executed: &str,
         #[case] allowed: bool,
+        #[case] fill_first: bool,
     ) -> Result<()> {
         use nautilus_model::enums::AccountType;
 
@@ -1513,22 +1536,18 @@ mod tests {
             TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
+        let quantity = if fill_first { 3 } else { 2 };
         let native = OrderSnapshot {
             local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() },
             order_status: b'5' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
-            is_speculative_limit_day: true, quantity: 2, traded: 1, remaining: 1,
+            is_speculative_limit_day: true, quantity, traded: quantity - 1, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: "09:02:00".into(), trading_day: day.into(),
         };
-        let order = Arc::new(InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"));
-        routes.deliver(1, day, &emitter, TraderPrivateEvent::Order(observed, order))?;
-        let ExecutionEvent::Report(ExecutionReport::Order(canceled)) = events.try_recv()? else {
-            anyhow::bail!("Expected the native canceled order report");
-        };
-        assert_eq!(canceled.order_status, OrderStatus::Canceled);
-        assert_eq!(canceled.ts_last, native_facts::event_time(day, "09:02:00")?);
+        let order_event = |row| TraderPrivateEvent::Order(observed, Arc::new(
+            InvestorRow::order_for_test(row, "test", "investor", "funds", "     42")));
         let row = TradeSnapshot {
             order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
@@ -1536,8 +1555,66 @@ mod tests {
             date: day.into(), time: executed.into(), trading_day: day.into(),
         };
         let trade = native_facts::trade_id(id, day, &row.trade_id)?;
-        let event = TraderPrivateEvent::Trade(observed, Arc::new(InvestorRow::trade_for_test(row, "test", "investor")));
+        let trade_event = |row| TraderPrivateEvent::Trade(observed, Arc::new(
+            InvestorRow::trade_for_test(row, "test", "investor")));
+        let event = trade_event(row.clone());
         let fee = Money::from("2 CNY");
+        let canceled_at = native_facts::event_time(day, "09:02:00")?;
+        if fill_first {
+            let resting = OrderSnapshot {
+                order_status: b'3' as i8, state: Some(OrderState::Resting),
+                traded: 0, remaining: quantity, cancel_time: String::new(), ..native.clone()
+            };
+            routes.deliver(1, day, &emitter, order_event(resting))?;
+            assert!(matches!(events.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
+            routes.deliver_with_fee(1, day, &emitter, event.clone(), |_, _| Some(fee), None)?;
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected the fill before cancellation");
+            };
+            assert_eq!(fill.trade_id, trade);
+            assert_eq!(fill.ts_event, native_facts::event_time(day, executed)?);
+            // The last arrival is not the latest execution.
+            let earlier = TradeSnapshot { trade_id: "76".into(), time: "09:01:58".into(), ..row };
+            let earlier_id = native_facts::trade_id(id, day, &earlier.trade_id)?;
+            routes.deliver_with_fee(1, day, &emitter, trade_event(earlier), |_, _| Some(fee), None)?;
+            let ExecutionEvent::Report(ExecutionReport::Fill(earlier)) = events.try_recv()? else {
+                anyhow::bail!("Expected the earlier execution to be delivered");
+            };
+            assert_eq!(earlier.trade_id, earlier_id);
+            let partial = OrderSnapshot {
+                order_status: b'1' as i8, state: Some(OrderState::Partial), cancel_time: String::new(), ..native.clone()
+            };
+            routes.deliver(1, day, &emitter, order_event(partial))?;
+            let ExecutionEvent::Report(ExecutionReport::Order(partial)) = events.try_recv()? else {
+                anyhow::bail!("Expected the native partial status");
+            };
+            assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+            let cancellation = order_event(native);
+            let result = routes.deliver(1, day, &emitter, cancellation.clone());
+            if allowed {
+                result?;
+                for replay in [false, true] {
+                    if replay { routes.deliver(1, day, &emitter, cancellation.clone())?; }
+                    let ExecutionEvent::Report(ExecutionReport::Order(report)) = events.try_recv()? else {
+                        anyhow::bail!("Expected the native cancellation");
+                    };
+                    assert_eq!((report.order_status, report.ts_last), (OrderStatus::Canceled, canceled_at));
+                }
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("CTP cancellation timestamp precedes retained fill"), "{error:#}");
+                assert_eq!(routes.queried_fill_cancellation(1, account, fill.venue_order_id)?, None);
+            }
+            routes.deliver(1, day, &emitter, event)?;
+            assert!(events.try_recv().is_err());
+            return Ok(());
+        }
+        routes.deliver(1, day, &emitter, order_event(native))?;
+        let ExecutionEvent::Report(ExecutionReport::Order(canceled)) = events.try_recv()? else {
+            anyhow::bail!("Expected the native canceled order report");
+        };
+        assert_eq!(canceled.order_status, OrderStatus::Canceled);
+        assert_eq!(canceled.ts_last, canceled_at);
         let result = routes.deliver_with_fee(1, day, &emitter, event.clone(), |_, _| Some(fee), None);
         if allowed {
             result?;
