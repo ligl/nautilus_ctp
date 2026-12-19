@@ -1400,3 +1400,5 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo build --locked --offline --release --example ctp_livenode` 和 Release 程序 `--help` 均通过。正式柜台独立只读验收继续使用单 `trader_front`，等待认可的 MD/Trader 动态库、已填写的本地配置以及连接授权。
 
 `ctp_livenode` 的 TOML 统一使用 `主机:端口` 填写 `md_fronts` 和 `trader_front`。示例在交给现有 Adapter 配置前补齐 `tcp://`，兼容带前缀的旧配置。CTP 和 OpenCTP 定向夹具均通过 10 案，确认无前缀地址以 TCP 格式注册到两个原生 API，主行情失败后切换到备用；旧配置可登录，非 TCP 和补全后重复的行情地址在构造 SDK 前拒绝。无 SDK 示例与仓库布局检查通过。未访问柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-endpoint-syntax-20261219`。
+
+正式柜台示例的 `investor_id` 和 `native_account_id` 分别在缺省或留空时使用 `user_id`，`account_id` 缺省或留空时生成 `CTP-<user_id>`，其中大写前缀来自 Adapter 的 Nautilus venue。显式填写的值优先，原生账户绑定校验照常执行。CTP 与 OpenCTP 的 `--read-only-example` 各通过 13 案，新增覆盖缺省投资者、空资金账号、两项组合缺省，以及缺省和空串生成同一内部账户 ID。夹具匹配实际请求中的原生账号，Core 缓存确认生成的 `CTP-fixture` 账户。无 SDK 示例编译与仓库布局检查通过。未连接柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-account-defaults-20261219`。

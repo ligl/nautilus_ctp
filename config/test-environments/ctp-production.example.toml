@@ -18,9 +18,10 @@ password = ""
 # Set both fields if the broker requires CTP authentication.
 # app_id = ""
 # auth_code = ""
-account_id = "CTP-ACCOUNT"
-investor_id = ""
-native_account_id = ""
+# Omit or leave empty to use the defaults derived from user_id.
+# account_id = "CTP-ACCOUNT"  # Default: CTP-<user_id>
+# investor_id = ""           # Default: user_id
+# native_account_id = ""     # Default: user_id
 
 # Supply a calendar covering the instruments and trading dates you will use.
 calendar = "config/calendar"

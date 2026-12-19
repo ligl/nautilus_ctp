@@ -160,7 +160,9 @@ python3 tests/regression/run-native-command-fixture.py --family openctp --read-o
   > config/test-environments/ctp-production.local.toml)
 ```
 
-将登录 `password` 和认证 `auth_code` 一并填入私有 TOML。`app_id` 与 `auth_code` 成对填写，文件权限设为 `0600`。使用覆盖目标合约和交易日的日历，以及 `CtpHistorySeries` JSON 格式的已批准历史。预热目标使用一分钟外部 LAST Bar，历史窗口起止时间填写 Unix 秒。取得正式柜台只读连接授权后，从仓库根目录运行：
+将登录 `password` 和认证 `auth_code` 一并填入私有 TOML。`app_id` 与 `auth_code` 成对填写，文件权限设为 `0600`。`investor_id` 和 `native_account_id` 各自缺省或留空时使用 `user_id`，`account_id` 缺省或留空时生成 `CTP-<user_id>`。如果柜台使用独立的投资者或资金账号，填写对应字段；已有 Nautilus 账户记录时可保留原 `account_id`。
+
+使用覆盖目标合约和交易日的日历，以及 `CtpHistorySeries` JSON 格式的已批准历史。预热目标使用一分钟外部 LAST Bar，历史窗口起止时间填写 Unix 秒。取得正式柜台只读连接授权后，从仓库根目录运行：
 
 ```bash
 cargo run --locked --example ctp_livenode

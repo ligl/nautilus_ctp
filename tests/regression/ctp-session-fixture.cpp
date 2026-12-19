@@ -30,6 +30,16 @@ bool is_read_only_example() {
     return scenario && std::strcmp(scenario, "read-only-example") == 0;
 }
 
+const char* fixture_investor_id() {
+    return is_read_only_example() && std::getenv("CTP_FIXTURE_DEFAULT_INVESTOR_ID")
+        ? "fixture" : "investor";
+}
+
+const char* fixture_funds_id() {
+    return is_read_only_example() && std::getenv("CTP_FIXTURE_DEFAULT_FUNDS_ID")
+        ? "fixture" : "funds";
+}
+
 enum class RecoveryFault { None, NewOrder, PrivateTrade, PendingDetail };
 
 struct OpeningTrade {
@@ -588,11 +598,11 @@ public:
     }
     int ReqQryTradingAccount(CThostFtdcQryTradingAccountField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
-            std::strcmp(request->InvestorID, "investor") != 0 ||
-            std::strcmp(request->AccountID, "funds") != 0) return -1;
+            std::strcmp(request->InvestorID, fixture_investor_id()) != 0 ||
+            std::strcmp(request->AccountID, fixture_funds_id()) != 0) return -1;
         CThostFtdcTradingAccountField account{};
         std::strcpy(account.BrokerID, "0000");
-        std::strcpy(account.AccountID, "funds");
+        std::strcpy(account.AccountID, fixture_funds_id());
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
         std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : ((new_day_recovery() || lifecycle_next_day()) ? "20261202" : "20261201"));
         std::strcpy(account.CurrencyID, "CNY");
@@ -765,7 +775,7 @@ public:
             return -98;
         }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
-            std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
         ++position_queries_;
         const auto runtime_recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
         const bool zero_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic-zero") == 0;
@@ -900,7 +910,7 @@ public:
     }
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
-            std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
         if (const char* recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::getenv("CTP_FIXTURE_QUERY_CANCEL_NOTICE")) {
                 auto order = private_order_row(false, false, "27", "   123");
@@ -1310,7 +1320,7 @@ public:
             std::fflush(stdout);
         }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
-            std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
         if (public_mass()) {
             if (const char* recovery = std::getenv("CTP_FIXTURE_CANCELED_RECOVERY");
                 recovery && std::strcmp(recovery, "missing-trade") == 0) {

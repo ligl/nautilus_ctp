@@ -30,7 +30,7 @@ mod read_only {
     use nautilus_core::{Params, UUID4, UnixNanos, string::secret::SecretString};
     use nautilus_ctp::{
         calendar::TradingCalendar,
-        common::enums::split_future_id,
+        common::enums::{ctp_venue, split_future_id},
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
             CtpFrontConfig, CtpMarketDataMode, CtpTraderConfig,
@@ -84,8 +84,11 @@ mod read_only {
         password: SecretString,
         app_id: Option<String>,
         auth_code: Option<SecretString>,
-        account_id: AccountId,
+        #[serde(default)]
+        account_id: String,
+        #[serde(default)]
         investor_id: String,
+        #[serde(default)]
         native_account_id: String,
         calendar: PathBuf,
         instruments: Vec<InstrumentId>,
@@ -283,6 +286,10 @@ mod read_only {
             password: config.password,
         };
         ensure!(
+            !credentials.user_id.is_empty(),
+            "Set user_id in the TOML file"
+        );
+        ensure!(
             !credentials.password.expose_secret().is_empty(),
             "Set password in the TOML file"
         );
@@ -300,12 +307,24 @@ mod read_only {
             credentials: credentials.clone(),
             authentication,
         };
+        let account_id = if config.account_id.is_empty() {
+            AccountId::new_checked(format!("{}-{}", ctp_venue(), credentials.user_id))?
+        } else {
+            AccountId::new_checked(config.account_id)?
+        };
+        let use_login_if_empty = |value: String| {
+            if value.is_empty() {
+                credentials.user_id.clone()
+            } else {
+                value
+            }
+        };
         let execution = CtpExecutionClientConfig {
             trader: trader.clone(),
             exchanges,
-            account_id: config.account_id,
-            investor_id: config.investor_id,
-            native_account_id: config.native_account_id,
+            account_id,
+            investor_id: use_login_if_empty(config.investor_id),
+            native_account_id: use_login_if_empty(config.native_account_id),
             connect_timeout: Duration::from_secs(10),
             rate_instruments: Vec::new(),
             account_refresh_interval: None,
@@ -370,7 +389,7 @@ mod read_only {
             }),
             handle: handle.clone(),
             outcome: outcome.clone(),
-            account_id: config.account_id,
+            account_id,
             subscriptions,
             bar_type: config.bar_type,
             start: Timestamp::from_second(config.history_start_unix_secs)?,

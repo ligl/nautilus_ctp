@@ -131,12 +131,17 @@ def run_read_only_example(family, env, directory, library):
                      CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:2",
                      CTP_FIXTURE_SEND_SCENARIO="read-only-example")
 
-    def run_example(values=None):
+    def run_example(values=None, *, default_investor=False, default_funds=False):
         if values is not None:
             config.write_text("".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
                                       for key, value in values.items()))
+        case_env = child_env.copy()
+        if default_investor:
+            case_env["CTP_FIXTURE_DEFAULT_INVESTOR_ID"] = "1"
+        if default_funds:
+            case_env["CTP_FIXTURE_DEFAULT_FUNDS_ID"] = "1"
         result = subprocess.run(
-            [executable], cwd=directory, env=child_env,
+            [executable], cwd=directory, env=case_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50, check=False,
         )
         print(result.stdout, flush=True)
@@ -212,7 +217,26 @@ def run_read_only_example(family, env, directory, library):
     verify_session(rejected, "false", 1)
     assert "Expected 3 historical bars, received 2" in rejected.stdout
     assert "Warmup complete" not in rejected.stdout and "Live bar " not in rejected.stdout
+
+    omitted = assessment_config.copy()
+    del omitted["account_id"]
+    del omitted["investor_id"]
+    empty = dict(assessment_config, account_id="", native_account_id="")
+    both = dict(omitted, native_account_id="")
+    for values, default_investor, default_funds in (
+        (omitted, True, False),
+        (empty, False, True),
+        (both, True, True),
+    ):
+        inferred = run_example(values, default_investor=default_investor, default_funds=default_funds)
+        assert inferred.returncode != 0
+        verify_session(inferred, "false", 1)
+        assert "Startup reconciliation completed" in inferred.stdout
+        assert "Account CTP-fixture ready, balance 1000000.00 CNY" in inferred.stdout
+        assert "Expected 3 historical bars, received 2" in inferred.stdout
+
     print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
+    print("Read-only LiveNode account defaults: PASS", flush=True)
     print("Read-only LiveNode SDK mode configuration: PASS", flush=True)
     print("Read-only LiveNode TOML credentials: PASS", flush=True)
     print("Read-only LiveNode front address syntax: PASS", flush=True)
