@@ -119,6 +119,10 @@ class FixtureMd final : public CThostFtdcMdApi {
 public:
     void RegisterSpi(CThostFtdcMdSpi* spi) override { spi_ = spi; }
     void RegisterFront(char* address) override {
+        if (is_read_only_example()) {
+            std::printf("Fixture MD registered %s\n", address);
+            std::fflush(stdout);
+        }
         if (const char* directory = std::getenv("CTP_FIXTURE_MD_HISTORY_DIR")) {
             history_dir_ = directory;
             std::ifstream frames(history_dir_ / "schedule");
@@ -367,6 +371,12 @@ private:
 class FixtureTrader final : public CThostFtdcTraderApi {
 public:
     void RegisterSpi(CThostFtdcTraderSpi* spi) override { spi_ = spi; }
+    void RegisterFront(char* address) override {
+        if (is_read_only_example()) {
+            std::printf("Fixture Trader registered %s\n", address);
+            std::fflush(stdout);
+        }
+    }
     void Init() override {
         const char* marker = std::getenv("CTP_FIXTURE_RECOVERY_FAULT_FILE");
         const char* fault = std::getenv("CTP_FIXTURE_RECOVERY_FAULT");

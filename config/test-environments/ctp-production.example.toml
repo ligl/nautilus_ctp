@@ -5,10 +5,11 @@ environment = "Live"
 production_mode = true
 md_library = "test_data/local/sdk/broker/libthostmduserapi_se.so"
 trader_library = "test_data/local/sdk/broker/libthosttraderapi_se.so"
-# Ordered addresses for the same MD service. The first address is preferred.
-# md_fronts = ["tcp://md-primary.example:12345", "tcp://md-backup.example:12345"]
+# Ordered host:port addresses for the same MD service. The first is preferred.
+# md_fronts = ["md-primary.example:12345", "md-backup.example:12345"]
 md_fronts = []
 # The adapter currently connects Trader to one front per session.
+# trader_front = "trader.example:12345"
 trader_front = ""
 
 broker_id = ""

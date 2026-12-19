@@ -1398,3 +1398,5 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 `ctp_livenode` 将 TOML 中有序的 `md_fronts` 列表交给现有行情前置选择逻辑，每个额外候选计入 LiveNode 连接期限。兼容旧的 `md_front` 单地址。交易会话按现有契约使用单个 `trader_front`。双 SDK 定向夹具均确认主行情前置登录超时后切到第二个地址，完成账户对账、预热、实时行情和停机。测评负例使用旧单地址配置，同样完成原生会话释放。两个 SDK 各七案通过，无 SDK 示例编译和仓库布局检查通过。未连接柜台，统一回归仍暂停。证据目录 `test_data/local/evidence/validation/ctp-production-fronts-20261219`。
 
 Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo build --locked --offline --release --example ctp_livenode` 和 Release 程序 `--help` 均通过。正式柜台独立只读验收继续使用单 `trader_front`，等待认可的 MD/Trader 动态库、已填写的本地配置以及连接授权。
+
+`ctp_livenode` 的 TOML 统一使用 `主机:端口` 填写 `md_fronts` 和 `trader_front`。示例在交给现有 Adapter 配置前补齐 `tcp://`，兼容带前缀的旧配置。CTP 和 OpenCTP 定向夹具均通过 10 案，确认无前缀地址以 TCP 格式注册到两个原生 API，主行情失败后切换到备用；旧配置可登录，非 TCP 和补全后重复的行情地址在构造 SDK 前拒绝。无 SDK 示例与仓库布局检查通过。未访问柜台，统一回归继续暂停。证据目录 `test_data/local/evidence/validation/ctp-endpoint-syntax-20261219`。

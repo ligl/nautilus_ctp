@@ -119,7 +119,7 @@ def run_read_only_example(family, env, directory, library):
     production_config = dict(
         environment="Live", production_mode=True,
         md_library=str(library), trader_library=str(library),
-        md_fronts=["tcp://127.0.0.1:2", "tcp://127.0.0.1:1"], trader_front="tcp://127.0.0.1:1",
+        md_fronts=["127.0.0.1:2", "127.0.0.1:1"], trader_front="127.0.0.1:1",
         broker_id="0000", user_id="fixture", password="local-fixture-password",
         app_id="fixture", auth_code="fixture-auth",
         account_id="CTP-TEST", investor_id="investor", native_account_id="funds",
@@ -152,6 +152,8 @@ def run_read_only_example(family, env, directory, library):
         assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
         assert result.stdout.count(f"Fixture Trader production_mode={production_mode}") == 2
         assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == md_attempts
+        assert result.stdout.count("Fixture Trader registered tcp://127.0.0.1:1") == 2
+        assert result.stdout.count("Fixture MD registered tcp://127.0.0.1:1") == 1
 
     missing = run_example()
     assert missing.returncode != 0
@@ -174,9 +176,20 @@ def run_read_only_example(family, env, directory, library):
     assert "Fixture Trader production_mode=" not in malformed.stdout
     assert "Fixture MD production_mode=" not in malformed.stdout
 
+    for overrides, expected in (
+        ({"md_fronts": ["udp://127.0.0.1:1"]}, "Invalid CTP front address"),
+        ({"trader_front": "udp://127.0.0.1:1"}, "Invalid CTP front address"),
+        ({"md_fronts": ["127.0.0.1:1", "tcp://127.0.0.1:1"]}, "Duplicate CTP front address"),
+    ):
+        rejected = run_example(dict(production_config, **overrides))
+        assert rejected.returncode != 0 and expected in rejected.stdout
+        assert "Fixture Trader production_mode=" not in rejected.stdout
+        assert "Fixture MD production_mode=" not in rejected.stdout
+
     result = run_example(production_config)
     assert result.returncode == 0
     verify_session(result, "true", 2)
+    assert result.stdout.count("Fixture MD registered tcp://127.0.0.1:2") == 1
     front_stages = ["CTP MD front attempt for CTP: front_index=0",
                     "CTP MD connection failed for CTP: front_index=0",
                     "CTP MD front attempt for CTP: front_index=1",
@@ -191,7 +204,8 @@ def run_read_only_example(family, env, directory, library):
     assert offsets == sorted(offsets)
 
     assessment_config = dict(production_config, environment="Sandbox", production_mode=False,
-                             expected_history_bars=3, md_front="tcp://127.0.0.1:1")
+                             expected_history_bars=3, md_front="tcp://127.0.0.1:1",
+                             trader_front="tcp://127.0.0.1:1")
     del assessment_config["md_fronts"]
     rejected = run_example(assessment_config)
     assert rejected.returncode != 0
@@ -201,6 +215,7 @@ def run_read_only_example(family, env, directory, library):
     print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
     print("Read-only LiveNode SDK mode configuration: PASS", flush=True)
     print("Read-only LiveNode TOML credentials: PASS", flush=True)
+    print("Read-only LiveNode front address syntax: PASS", flush=True)
     print("Read-only LiveNode MD front failover: PASS", flush=True)
     print("Read-only LiveNode example: PASS", flush=True)
 

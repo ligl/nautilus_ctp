@@ -263,9 +263,18 @@ mod read_only {
         exchanges.sort_unstable_by_key(|exchange| exchange.as_str());
         exchanges.dedup();
 
-        let front = |library, addresses| CtpFrontConfig {
+        let front = |library, addresses: Vec<String>| CtpFrontConfig {
             library,
-            addresses,
+            addresses: addresses
+                .into_iter()
+                .map(|address| {
+                    if address.contains("://") {
+                        address
+                    } else {
+                        format!("tcp://{address}")
+                    }
+                })
+                .collect(),
             production_mode: config.production_mode,
         };
         let credentials = CtpCredentials {
