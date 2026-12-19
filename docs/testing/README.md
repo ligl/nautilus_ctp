@@ -33,6 +33,8 @@ bash test.sh --full --release
 
 ## 当前阶段
 
+整体生产门槛及本批验收见 [CTP Adapter 上线清单](production-readiness.md)。下面保留各阶段历史总结。
+
 2026-12-14：`eb42ca2` 已完成双 SDK 各 479 PASS / 0 FAIL / 13 ignored，全量离线实际执行 12/12 EXIT_0，Data 六组配对 A/B。M5 局部 Hot Path 优化及证据审查已收尾：同 mimalloc 基线正式比较 60 组、Allocation 92 组、双 ABI Release hotpath-alloc 独立断言 4/4 PASS；保留尾延迟归因、native callback/queue、Core apply 与实际 SDK RTT 未验范围，不再重复基准或推测性优化。M4 补充离线专项 18/18、P5 跨日身份与历史活动订单专项 10/10（不同 commit 的独立测试，不是新全量回归）。P5 新场景已纳入默认命令及 Redis 持久化回归，最终全量待执行。当前主线以 SimNow 原厂 6.7.13 为准：SimNow 仿真环境 m2701 已于实际 Trader day 20261215 建立两手今多留样、原始明细匹配的只读同日观察已通过；下一真实 Trader day 后执行只读 observe，再按独立授权进入 M3 Resume/Finish，研究混仓物理分配、普通 Close 计费及最终结算。已有六所日内费率、单手冻结/撤单释放和非空 QUICK/RESTART 证据不重复。TTS 跨日 PositionDetail InvestUnitID 差异与 RESTART SIGSEGV 暂挂起，不修改生产投资单元范围。M4 未知历史费用、身份/覆盖、gross position 及 Core Hosted 启动取消/经济修正限制仍保留；原厂标准消费者在线验收未闭合。最近全量 9 项 deferred / 2 项 blocked 不自动改判，生产发送仍关闭。详细来源、命令、hash 与边界见 [Trader 阶段记录](trader-checkpoint.md)。
 
 - [Data 验收契约与剩余覆盖](data-acceptance.md)

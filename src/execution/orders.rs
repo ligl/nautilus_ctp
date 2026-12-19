@@ -52,9 +52,14 @@ impl LocalOrders {
         self.orders.len() + self.terminal.len() < MAX_LOCAL_ORDER_WITNESSES
     }
 
-    pub(super) fn query_cancellation(&self, id: ClientOrderId) -> Option<(i32, UnixNanos)> {
-        if let Some(order) = self.orders.get(&id) { order.canceled }
-        else { self.terminal.get(&id)?.canceled }
+    pub(super) fn query_cancellation(&self, id: ClientOrderId, row: &OrderSnapshot, observed: UnixNanos)
+        -> Result<(Option<(i32, UnixNanos)>, Option<UnixNanos>)> {
+        if let Some(order) = self.orders.get(&id) {
+            return Ok((order.canceled, order.latest_fill_at));
+        }
+        let Some(receipt) = self.terminal.get(&id) else { return Ok((None, None)); };
+        receipt.verify_order(row, observed)?;
+        Ok((receipt.canceled.map(|(_, at)| (row.traded, at)), None))
     }
 }
 
@@ -541,7 +546,7 @@ impl TraderWorker {
                     return Ok(());
                 }
                 if let Some(id) = owner.and_then(OrderRoute::local)
-                    && let Some(receipt) = self.local_orders.terminal.get(&id)
+                    && let Some(receipt) = self.local_orders.terminal.get_mut(&id)
                     && coverage != Some(TradeCoverage::LocalEnqueued)
                 {
                     ensure!(!coverage.is_some_and(TradeCoverage::is_local),
@@ -552,14 +557,17 @@ impl TraderWorker {
                         return Ok(());
                     }
                     let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
-                    let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
+                    let filled = receipt.filled.checked_add(i64::from(observation.quantity))
+                        .context("CTP recovered terminal fill quantity overflow")?;
+                    ensure!(filled <= i64::from(receipt.native_quantity),
+                        "CTP recovered terminal fills exceed order quantity");
+                    routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
                         observation, receipt.context, native.order(),
                         receipt.canceled.map(|(_, at)| at),
                         |_, _| None,
-                        self.rates.as_deref());
-                    let invalidated = self.suspend_inventory();
-                    result?;
-                    return invalidated;
+                        self.rates.as_deref())?;
+                    receipt.filled = filled;
+                    return self.suspend_inventory();
                 }
                 if coverage.is_some_and(TradeCoverage::is_local) {
                     ensure!(tracked, "CTP trade identity conflicts across routing paths");
@@ -846,15 +854,15 @@ impl TerminalReceipt {
             Some(crate::ctp_api::OrderState::Canceled) => {
                 let (quantity, at) = self.canceled.context("Missing terminal cancellation witness")?;
                 let inserted = native_facts::event_time(&row.insert_date, &row.insert_time)?;
-                let leaves = self.native_quantity - quantity;
-                ensure!(quantity == row.traded && leaves > 0
+                let leaves = self.native_quantity - row.traded;
+                ensure!(quantity <= row.traded && leaves > 0
                     && (row.remaining == 0 || row.remaining == leaves) && at <= observed
                     && native_facts::cancellation_time(&row.insert_date, &row.trading_day,
                         &row.cancel_time, inserted, at)? == at,
                     "CTP contradictory terminal cancellation");
             }
             Some(crate::ctp_api::OrderState::Filled) => {
-                ensure!(self.canceled.is_none() && row.traded == self.native_quantity && row.remaining == 0,
+                ensure!(row.traded == self.native_quantity && row.remaining == 0,
                     "CTP contradictory terminal fill status");
             }
             Some(crate::ctp_api::OrderState::Resting) => ensure!(row.traded == 0 && row.remaining == row.quantity,
@@ -1337,6 +1345,7 @@ mod tests {
         };
         let binding = Arc::new(InvestorRow::order_for_test(binding, "test", "investor", "funds", "     42"));
         routes.bind_local_order(1, venue, owner, Arc::clone(&binding))?;
+        worker.local_orders.by_local.insert(local.clone(), owner);
         worker.local_orders.terminal.insert(owner, TerminalReceipt {
             context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
             venue: Some((venue, binding)), filled: 0,
@@ -1390,17 +1399,24 @@ mod tests {
             assert_eq!(report.ts_event, native_facts::event_time(day, executed)?);
             assert!(closing(&worker).is_err());
 
-            // Install a fresh physical projection at the availability layer.
-            // This exercises replay handling independently of rebase admission.
             let zero = CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) };
-            worker.physical.as_mut().unwrap().rebase(&[CloseInventory {
+            let physical = [CloseInventory {
                 instrument_id: id,
                 side: PositionSide::Long,
                 position: ClosePosition::Dated {
                     today: CloseBucket { quantity: Quantity::from(1), ..zero },
                     yesterday: zero,
                 },
-            }])?;
+            }];
+            replay.remaining = 1;
+            let observed = |row| InvestorRow::order_for_test(row, "test", "investor", "funds", "     42");
+            assert!(worker.install_physical_refresh(day, &[observed(replay.clone())], &physical, at).is_err());
+            assert!(closing(&worker).is_err());
+            let corrected = OrderSnapshot {
+                order_status: b'0' as i8, state: Some(OrderState::Filled), traded: 1, remaining: 0,
+                cancel_time: String::new(), ..replay
+            };
+            worker.install_physical_refresh(day, &[observed(corrected)], &physical, at)?;
             worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&original)))?;
             assert_eq!(closing(&worker)?, Quantity::from(1));
             assert!(events.try_recv().is_err());

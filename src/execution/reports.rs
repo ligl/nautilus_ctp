@@ -1007,7 +1007,7 @@ mod tests {
         let routes = super::super::routing::ExecutionRoutes::default();
         routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderSessionEvidence::for_test(),
             &cache, &mass, &rows, &[], true).unwrap();
-        let times = routes.query_cancellations(1, [&row], None).unwrap();
+        let times = routes.query_cancellations(1, [&row], None, later).unwrap();
         let snapshot = routes.validate_repeat_snapshot(1, &rows, &[], &MassScope::default()).unwrap();
         assert_eq!(snapshot, times);
         let repeated = validate_order_trade_rows(&rows, &[], &cache, account, later, &snapshot).unwrap();
@@ -1016,10 +1016,10 @@ mod tests {
         stale[0].state = Some(OrderState::Resting);
         assert!(routes.validate_repeat_snapshot(1, &stale, &[], &MassScope::default()).is_err());
         assert!(routes.validate_repeat_snapshot(2, &rows, &[], &MassScope::default()).is_err());
-        assert!(routes.query_cancellations(2, [&row], None).is_err());
+        assert!(routes.query_cancellations(2, [&row], None, later).is_err());
         let mut foreign = row.clone();
         foreign.local.order_ref = "102".into();
-        assert!(routes.query_cancellations(1, [&foreign], None).is_err());
+        assert!(routes.query_cancellations(1, [&foreign], None, later).is_err());
         let targeted = |row: &OrderSnapshot, times: &CancelTimes| project_targeted_report(
             account, &instrument, venue, "20261202", std::slice::from_ref(row), times, later);
         assert!(targeted(&row, &CancelTimes::new()).is_err());

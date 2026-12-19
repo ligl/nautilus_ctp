@@ -56,7 +56,7 @@ run() {
     fi
     state="EXIT_$rc"
     case "$name" in
-        *-unit|*-build|*-native-commands|*-core-persistence)
+        *-unit|*-build|*-native-commands|*-core-persistence|*-startup-scope|*-canceled-fill-recovery|*-runtime-canceled-fill|*-periodic-*-position|*-periodic-canceled-fill)
             # Catch Cargo/build-script/C++ diagnostics outside rustc lint
             # control. Keep actual command exit unchanged in status.tsv.
             if grep -E '^warning(:|\[)|: warning:' "$out/$name.log" > "$out/$name.warnings"; then
@@ -82,6 +82,9 @@ for family in ctp openctp; do
     [[ "$family" != openctp ]] || headers="$openctp"
     run "$family-unit" cargo test --locked --no-default-features --features "$family"
     run "$family-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family"
+    for suite in startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
+        run "$family-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" "--$suite"
+    done
     if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
         for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
             run "$family-$case" python3 tests/regression/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"

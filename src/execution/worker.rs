@@ -381,7 +381,8 @@ impl TraderWorker {
         // Native query already checked the instrument and login trading day.
         let system = venue.as_str().rsplit(':').next().unwrap_or_default();
         let cancellations = self.execution_routes.query_cancellations(epoch,
-            rows.iter().filter(|row| row.system_id == system), Some(&self.local_orders))?;
+            rows.iter().filter(|row| row.system_id == system), Some(&self.local_orders),
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
         Ok(Observation { value: rows, cancellations })
     }
 
@@ -537,7 +538,7 @@ impl TraderWorker {
                                 }
                                 if include_cancellations && let ReportRows::Orders(rows) = &observation.value.rows {
                                     observation.cancellations = self.execution_routes.query_cancellations(epoch,
-                                        rows.iter().map(|row| row.order()), Some(&self.local_orders))?;
+                                        rows.iter().map(|row| row.order()), Some(&self.local_orders), observation.value.observed)?;
                                 }
                                 Ok(observation)
                             });

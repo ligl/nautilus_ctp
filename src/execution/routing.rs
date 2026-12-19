@@ -187,6 +187,7 @@ impl ExecutionRoutes {
     /// across generations or install a new route from a query response.
     pub(super) fn query_cancellations<'a>(&self, generation: u64,
         rows: impl IntoIterator<Item = &'a OrderSnapshot>, local_orders: Option<&super::orders::LocalOrders>,
+        observed: UnixNanos,
     ) -> Result<reports::CancelTimes> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let mut times = reports::CancelTimes::new();
@@ -197,16 +198,20 @@ impl ExecutionRoutes {
             let Ok(exchange) = row.exchange.as_ref() else { continue; };
             let Some(definition) = routes.definition(*exchange, &row.instrument) else { continue; };
             let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
-            let prior = routes.native_orders.get(&venue)
-                .and_then(|w| {
-                    let canceled = match w.route {
-                        OrderRoute::Local(id) => local_orders?.query_cancellation(id)?,
-                        OrderRoute::Report => w.canceled?,
-                    };
-                    Some((w.native.order(), canceled))
-                });
-            if let Some((native, canceled)) = prior {
-                native_facts::check_native_order_terms(row, native)?;
+            let Some(prior) = routes.native_orders.get(&venue) else { continue; };
+            let (canceled, latest_fill_at) = match prior.route {
+                OrderRoute::Local(id) => {
+                    let Some(local_orders) = local_orders else { continue; };
+                    local_orders.query_cancellation(id, row, observed)?
+                }
+                OrderRoute::Report => (prior.canceled, prior.latest_fill_at),
+            };
+            native_facts::check_native_order_terms(row, prior.native.order())?;
+            if let Some(fill_at) = latest_fill_at {
+                let report = reports::order_report_for_venue(row, routes.account, observed, definition, venue, canceled)?;
+                ensure!(fill_at <= report.ts_last, "CTP cancellation timestamp precedes retained fill");
+                times.insert(venue, (row.traded, report.ts_last));
+            } else if let Some(canceled) = canceled {
                 times.insert(venue, canceled);
             }
         }
@@ -394,6 +399,9 @@ impl ExecutionRoutes {
                     && prior.commission == Some(report.commission),
                     "CTP queried commission conflicts with retained evidence");
             } else if routes.public_report_scope {
+                let canceled_at = routes.native_orders.get(&venue).and_then(|order| order.canceled.map(|(_, at)| at));
+                ensure!(canceled_at.is_none_or(|at| report.ts_event <= at),
+                    "CTP queried trade timestamp follows retained cancellation");
                 additions.push((row, report));
             }
         }
@@ -404,6 +412,9 @@ impl ExecutionRoutes {
                 native: Arc::new(row.clone()), venue: report.venue_order_id, commission: Some(report.commission),
                 coverage: TradeCoverage::Query,
             });
+            if let Some(order) = routes.native_orders.get_mut(&report.venue_order_id) {
+                order.latest_fill_at = order.latest_fill_at.max(Some(report.ts_event));
+            }
         }
         Ok(())
     }
@@ -718,8 +729,6 @@ impl ExecutionRoutes {
             }
             let canceled = (observation.state == Some(OrderState::Canceled))
                 .then_some((observation.traded, report.ts_last));
-            emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
-            routes.retain_report_order(venue, observation, canceled);
             let mut held = Vec::new();
             for id in routes.held.get(&venue).into_iter().flatten() {
                 let trade = routes.trades.get(id).context("Missing held report trade witness")?;
@@ -727,8 +736,15 @@ impl ExecutionRoutes {
                     anyhow::bail!("CTP held report index conflicts with trade witness");
                 };
                 ensure!(trade.venue == venue, "CTP held report venue mismatch");
+                if let Some((_, canceled_at)) = canceled {
+                    let row = trade.native.trade();
+                    ensure!(native_facts::event_time(&row.date, &row.time)? <= canceled_at,
+                        "CTP cancellation timestamp precedes held fill");
+                }
                 held.push((received, Arc::clone(&trade.native)));
             }
+            emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+            routes.retain_report_order(venue, observation, canceled);
             held
         };
         for (received, native) in held {
@@ -1589,6 +1605,12 @@ mod tests {
                 anyhow::bail!("Expected the native partial status");
             };
             assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+            let query = routes.query_cancellations(1, [&native], None, observed);
+            if allowed {
+                assert_eq!(query?[&fill.venue_order_id], (quantity - 1, canceled_at));
+            } else {
+                assert!(query.unwrap_err().to_string().contains("CTP cancellation timestamp precedes retained fill"));
+            }
             let cancellation = order_event(native);
             let result = routes.deliver(1, day, &emitter, cancellation.clone());
             if allowed {

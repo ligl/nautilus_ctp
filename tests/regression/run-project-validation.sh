@@ -97,6 +97,7 @@ run md-recovery bash tests/regression/run-md-recovery-validation.sh "$ctp" "$ope
 for family in ctp openctp; do
     headers="$ctp"
     [[ "$family" != openctp ]] || headers="$openctp"
+    run "$family-md-history-overlap" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --md-history-overlap
     if run "$family-provider-build" cargo build --locked --example instrument_provider_fixture --no-default-features --features "$family"; then
         run "$family-provider-lifecycle" python3 tests/regression/test-instrument-provider-native.py "$out/$family-provider-lifecycle.native.log" --headers "$headers" --family "$family"
         run "$family-provider-discovery" python3 tests/regression/test-instrument-provider-native.py "$out/$family-provider-discovery.native.log" --headers "$headers" --family "$family" --discovery
