@@ -1366,3 +1366,9 @@ Owner 明确不发布 wheel。uv 非打包项目，直接运行 main.py，年度
 基线 `d8003f0`。修复前 CTP 两个反例确认，柜台撤单时间比已交付的原生成交执行时间早一秒时，本地订单和标准报告路由都接受了撤单。现在两条路径使用现有订单记录中的最晚已交付成交时间校验撤单，报告路由也从启动对账已覆盖的成交初始化该时间。普通状态更新保留这个时间，较早成交后来到达也不会使其倒退。
 
 锁定依赖离线运行 `execution::orders::tests::` 和 `execution::routing::tests::`，CTP 与 OpenCTP 各通过 14 项和 13 项，各有 1 项路由基准测试保持忽略。双向到达、同秒撤单、正常撤单重放和较早成交乱序到达均通过。矛盾撤单没有交付或形成撤单证据，原成交保持已交付。原生 `--canceled-fill-recovery` 双 SDK 各 5/5 PASS。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/cancel-after-fill-4y7XCq`。
+
+### Core 应用撤单前的运行期成交查询（2026-12-19）
+
+基线 `b05b570`。修复前的 CTP SDK 夹具先送达原生撤单回报，暂缓 Core 应用它，随后从独立成交查询收到一笔执行时间晚于撤单一秒的成交。Core 仍为 `Accepted` 时，旧实现错误返回了这笔成交。已知原生撤单的执行截止时间和累计成交量现在即刻约束该订单的新增独立查询成交。
+
+锁定依赖离线执行 `python3 tests/regression/run-native-command-fixture.py --family <ctp|openctp> --runtime-canceled-fill`，双 SDK 各 8/8 PASS。新增三案验证 Core 仍为 `Accepted` 时拒绝晚于撤单及超过撤单累计量的成交；同秒成交符合累计量时可正常补记，随后应用已排队的撤单，订单保留一手成交及 `Canceled` 状态。重查不增加成交、持仓或手续费。既有五案和每案的 SDK Release、零原生报撤调用检查均通过。全量回归继续暂停。证据目录 `test_data/local/evidence/validation/queued-cancel-query-itPhYa`。

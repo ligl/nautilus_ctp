@@ -376,6 +376,7 @@ public:
             const bool command_replies = std::getenv("CTP_FIXTURE_COMMAND_REPLIES") != nullptr;
             const char* order_trigger = std::getenv("CTP_FIXTURE_PRIVATE_ORDER_FILE");
             const char* cancel_trigger = std::getenv("CTP_FIXTURE_PRIVATE_CANCEL_FILE");
+            const char* query_cancel_trigger = std::getenv("CTP_FIXTURE_QUERY_CANCEL_NOTICE");
             const char* trade_trigger = std::getenv("CTP_FIXTURE_PRIVATE_TRADE_FILE");
             const char* send_scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             const bool mixed_fill = send_scenario && std::strcmp(send_scenario, "private-worker-fill") == 0;
@@ -431,6 +432,9 @@ public:
                 }
                 if (cancel_trigger && std::filesystem::remove(cancel_trigger, error)) {
                     emit_private_order(true);
+                }
+                if (query_cancel_trigger && std::filesystem::remove(query_cancel_trigger, error)) {
+                    emit_query_cancel_notice();
                 }
                 if (private_trigger && std::filesystem::remove(private_trigger, error)) {
                     if (command_replies) {
@@ -880,6 +884,16 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         if (const char* recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
+            if (std::getenv("CTP_FIXTURE_QUERY_CANCEL_NOTICE")) {
+                auto order = private_order_row(false, false, "27", "   123");
+                std::strcpy(order.TradingDay, std::getenv("CTP_FIXTURE_LOGIN_DAY"));
+                std::strcpy(order.InsertDate, order.TradingDay);
+                std::strcpy(order.InsertTime, "00:00:00");
+                order.VolumeTotalOriginal = 2;
+                order.VolumeTotal = 2;
+                spi_->OnRspQryOrder(&order, nullptr, id, true);
+                return 0;
+            }
             const bool after_cancel = std::strcmp(recovery, "trade-after-cancel") == 0;
             if (!after_cancel && std::strcmp(recovery, "over-cancel-quantity") != 0) {
                 spi_->OnRspQryOrder(nullptr, nullptr, id, true);
@@ -1211,11 +1225,12 @@ public:
             const bool gross = std::strcmp(recovery, "periodic-gross") == 0 ||
                 std::strcmp(recovery, "periodic-zero") == 0;
             const bool periodic = gross || std::strcmp(recovery, "periodic") == 0;
+            const bool queued_cancel = std::getenv("CTP_FIXTURE_QUERY_CANCEL_NOTICE") != nullptr;
             if (!runtime_canceled_fill_startup_queried_) {
                 runtime_canceled_fill_startup_queried_ = true;
                 // The first snapshot omits the fill. Its execution is
                 // already inside the later reconciliation request's window.
-                if (!periodic && queried_open_.TradeID[0] == '\0') {
+                if (!periodic && !queued_cancel && queried_open_.TradeID[0] == '\0') {
                     auto order = private_order_row(false, true, "27", "   123");
                     queried_open_ = private_trade_row();
                     stamp_current(order, queried_open_);
@@ -1247,6 +1262,7 @@ public:
                 }
                 return 0;
             }
+            if (queued_cancel && !query_cancel_ready_.load()) return -98;
             std::puts("Fixture Trader returned late fill through the independent query");
             std::fflush(stdout);
             spi_->OnRspQryTrade(&queried_open_, nullptr, id, true);
@@ -1621,6 +1637,7 @@ private:
     }
 
     CThostFtdcTradeField queried_open_{};
+    std::atomic_bool query_cancel_ready_{false};
     CThostFtdcTradeField periodic_close_trade_{};
     bool runtime_canceled_fill_startup_queried_ = false;
     bool multi_canceled_[3]{};
@@ -1941,6 +1958,27 @@ private:
         row.VolumeTraded = filled ? 1 : 0;
         row.VolumeTotal = filled ? 0 : 1;
         return row;
+    }
+
+    void emit_query_cancel_notice() {
+        const auto recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
+        if (!recovery) return;
+        auto order = private_order_row(true, false, "27", "   123");
+        queried_open_ = private_trade_row();
+        const bool after_cancel = std::strcmp(recovery, "queued-after-cancel") == 0;
+        const auto when = stamp_current(order, queried_open_) + 8 * 3600 - (after_cancel ? 1 : 0);
+        std::tm local{};
+        gmtime_r(&when, &local);
+        std::strftime(order.CancelTime, sizeof(order.CancelTime), "%H:%M:%S", &local);
+        std::strcpy(order.InsertDate, order.TradingDay);
+        std::strcpy(order.InsertTime, "00:00:00");
+        order.VolumeTotalOriginal = 2;
+        order.VolumeTraded = std::strcmp(recovery, "queued-over-cancel-quantity") == 0 ? 0 : 1;
+        order.VolumeTotal = 2 - order.VolumeTraded;
+        query_cancel_ready_.store(true);
+        std::puts("Fixture Trader sent the private cancellation before the fill query");
+        std::fflush(stdout);
+        spi_->OnRtnOrder(&order);
     }
 
     void emit_private_order(bool canceled, bool filled = false,

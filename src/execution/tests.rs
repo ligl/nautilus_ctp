@@ -980,7 +980,7 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
     use std::path::PathBuf;
 
     use nautilus_common::{clock::VirtualClock, live::runner::set_system_event_sender,
-        messages::{ExecutionEvent, SystemEvent, system::SocketState}};
+        messages::{ExecutionEvent, ExecutionReport, SystemEvent, system::SocketState}};
     use nautilus_core::UUID4;
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_model::{
@@ -997,12 +997,13 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
         "Isolated fixture required");
     let case = std::env::var("CTP_FIXTURE_RUNTIME_CANCELED_FILL")?;
     let expected_error = match case.as_str() {
-        "partial" | "full" => None,
+        "partial" | "full" | "queued-valid" => None,
         "missing-fee" => Some("no proven original commission"),
-        "trade-after-cancel" => Some("CTP queried trade timestamp follows retained cancellation"),
-        "over-cancel-quantity" => Some("CTP queried trades exceed retained cancellation quantity"),
+        "trade-after-cancel" | "queued-after-cancel" => Some("CTP queried trade timestamp follows retained cancellation"),
+        "over-cancel-quantity" | "queued-over-cancel-quantity" => Some("CTP queried trades exceed retained cancellation quantity"),
         _ => bail!("Unexpected runtime canceled fill fixture {case}"),
     };
+    let queued_cancel = case.starts_with("queued-");
     let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
     let (system_tx, mut systems) = mpsc::unbounded_channel::<SystemEvent>();
     set_system_event_sender(system_tx);
@@ -1029,9 +1030,11 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
         trader, strategy, id, owner, venue, account_id, UUID4::new(), at, at, false,
     )))?;
-    order.apply(OrderEventAny::Canceled(OrderCanceled::new(
-        trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account_id), None,
-    )))?;
+    if !queued_cancel {
+        order.apply(OrderEventAny::Canceled(OrderCanceled::new(
+            trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account_id), None,
+        )))?;
+    }
     {
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument)?;
@@ -1065,16 +1068,35 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
     let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing initial mass")?;
     assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
     assert_eq!(mass.order_reports().contains_key(&venue),
-        matches!(case.as_str(), "trade-after-cancel" | "over-cancel-quantity"));
+        queued_cancel || matches!(case.as_str(), "trade-after-cancel" | "over-cancel-quantity"));
     engine.reconcile_execution_mass_status(&mass);
     let assert_unfilled = || {
         let cache = cache.borrow();
         let order = cache.order(&owner).unwrap();
-        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.status(), if queued_cancel { OrderStatus::Accepted } else { OrderStatus::Canceled });
         assert!(order.filled_qty().is_zero() && order.trade_ids().is_empty());
         assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
     };
     assert_unfilled();
+    let queued_report = if queued_cancel {
+        let marker = PathBuf::from(std::env::var("CTP_FIXTURE_QUERY_CANCEL_NOTICE")?);
+        ensure!(!marker.exists(), "Private cancellation marker must start absent");
+        std::fs::write(marker, b"deliver the private cancellation")?;
+        let order = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.context("Missing private cancellation report")? {
+                    ExecutionEvent::Report(ExecutionReport::Order(order)) => return Ok(order),
+                    ExecutionEvent::Account(state) => assert_eq!(state.account_id, account_id),
+                    _ => bail!("Unexpected event while waiting for private cancellation"),
+                }
+            }
+        }).await??;
+        assert_eq!((order.venue_order_id, order.client_order_id, order.order_status),
+            (venue, Some(owner), OrderStatus::Canceled));
+        assert_eq!(order.filled_qty, Quantity::from(if case == "queued-over-cancel-quantity" { 0 } else { 1 }));
+        assert_unfilled();
+        Some(order)
+    } else { None };
     let query = |engine: &ExecutionEngine| {
         let end = get_atomic_clock_realtime().get_time_ns();
         let command = GenerateFillReports::new(UUID4::new(), end,
@@ -1100,6 +1122,11 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
         assert_eq!((fill.venue_order_id, fill.trade_id, fill.commission, fill.last_qty),
             (venue, trade, fee, Quantity::from(1)));
         engine.reconcile_fill_report(fill);
+        if let Some(order) = queued_report {
+            assert_eq!(fill.ts_event, order.ts_last);
+            assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::PartiallyFilled);
+            engine.reconcile_order_status_report(&order);
+        }
         let check = || {
             let cache = cache.borrow();
             let order = cache.order(&owner).unwrap();

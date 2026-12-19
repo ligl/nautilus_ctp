@@ -247,8 +247,12 @@ def main():
             return
         if args.runtime_canceled_fill:
             day = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
-            for case in ("partial", "full", "missing-fee", "trade-after-cancel", "over-cancel-quantity"):
+            for case in ("queued-after-cancel", "queued-over-cancel-quantity", "queued-valid",
+                         "partial", "full", "missing-fee", "trade-after-cancel", "over-cancel-quantity"):
                 child_env = dict(env, CTP_FIXTURE_RUNTIME_CANCELED_FILL=case, CTP_FIXTURE_LOGIN_DAY=day)
+                queued = case.startswith("queued-")
+                if queued:
+                    child_env["CTP_FIXTURE_QUERY_CANCEL_NOTICE"] = str(Path(directory) / f"notice-{case}")
                 if case != "missing-fee":
                     child_env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
                 result = subprocess.run(
@@ -261,7 +265,8 @@ def main():
                 print(result.stdout, flush=True)
                 assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, case
                 assert result.stdout.count("Fixture Trader released") == 1, case
-                queries = 2 if case in ("partial", "full") else 1
+                queries = 2 if case in ("partial", "full", "queued-valid") else 1
+                assert result.stdout.count("Fixture Trader sent the private cancellation before the fill query") == int(queued), case
                 assert result.stdout.count("Fixture Trader returned late fill through the independent query") == queries, case
                 assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, case
                 assert "Fixture Trader entered ReqOrderAction" not in result.stdout, case

@@ -289,6 +289,7 @@ pub(super) fn independent_fill_reports(
         FillScope::ValidatedMass { canceled_fill_deltas } => (None, None, None, Some(*canceled_fill_deltas)),
         FillScope::Query { instrument, venue, window } => (*instrument, *venue, window.as_ref(), None),
     };
+    let independent_query = canceled_fill_deltas.is_none();
     let scope = if let Some(venue) = venue_scope {
         let (instrument, target_day) = venue_scope_identity(venue, scope)?;
         ensure!(target_day == day, "CTP fill query outside login trading day");
@@ -344,15 +345,16 @@ pub(super) fn independent_fill_reports(
             let quantity = new_qty.entry(venue).or_default();
             *quantity = quantity.checked_add(Decimal::from(row.quantity)).context("CTP queried fill quantity overflow")?;
             let recovers_canceled = canceled_fill_deltas.is_some_and(|missing| missing.contains_key(&venue));
-            let queries_canceled = canceled_fill_deltas.is_none() && order.status() == OrderStatus::Canceled;
+            let queries_canceled = independent_query && order.status() == OrderStatus::Canceled;
             ensure!((!order.is_closed() || recovers_canceled || queries_canceled)
                 && *quantity <= order.leaves_qty().as_decimal()
                 && !order.trade_ids().contains(&&trade_id)
                 && order.price().is_some_and(|limit| match side {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP new queried trade conflicts with Core order");
-            // Only the native terminal witness establishes the venue cutoff.
-            if queries_canceled && let Some((routes, generation)) = routes
+            // The native cutoff applies as soon as it is witnessed, even
+            // while the cancellation report is waiting for Core to apply it.
+            if independent_query && let Some((routes, generation)) = routes
                 && let Some((traded, canceled_at)) = routes.queried_fill_cancellation(generation, account, venue)? {
                 ensure!(at <= canceled_at, "CTP queried trade timestamp follows retained cancellation");
                 ensure!(order.filled_qty().as_decimal() + *quantity <= Decimal::from(traded),
