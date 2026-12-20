@@ -1424,3 +1424,19 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 确认 `ctp-md-store` 为独立 Cargo crate，提供共用写盘 `lib` 和独立运行 `bin`，编译依赖单向指向 `nautilus_ctp`。策略宿主在构建单一 `LiveNode` 时把录制队列接到现有 CTP DataClient。具体接口及配置参数待实施阶段确定。本次同步设计文档，尚未开始编码。
 
 确认 Live 预热与 Backtest 通过相应 CTP Adapter 入口查询 store。store 复用 Nautilus 持久化，只维护一套当前 Parquet Catalog。已收线的有效 Bar 盘中落盘后即可查询。盘后对账修正同一份数据，按次记录可逆差异，可逆序恢复对账前的结果。验收包含当日查询、断线范围、对账中断恢复与标准策略消费。本次只同步文档，未运行新功能测试。
+
+### ctp-md-store 阶段 0：基线与接口验证
+
+基线 `4ac4efe`，Nautilus 锁定于 `930aa1a20ced4b7498718ba423657df951c94fa3`。已同步 [阶段 0–5 开发计划](../design/ctp-md-store.md#6-开发计划与阶段验收)。核对了 Nautilus Adapter Developer Guide、`DataActor::request_bars`、DataEngine 路由和失败响应，以及官方 Parquet streaming writer。阶段 0 完成，生产代码与依赖锁未修改。
+
+| 执行命令 | 结果 |
+| --- | --- |
+| `cargo test --locked --offline --no-default-features --features arrow --lib arrow_and_catalog_preserve_canonical_partitions` | 1 通过 |
+| `cargo test --locked --offline --lib actor_history_warmup_and_replay_share_native_cache_and_indicator_paths` | 原厂 CTP 1 通过 |
+| `cargo test --locked --offline --no-default-features --features openctp --lib actor_history_warmup_and_replay_share_native_cache_and_indicator_paths` | OpenCTP 1 通过 |
+
+无 SDK 快照探针复用官方 writer 和 Parquet Catalog。两次写入共四条 `CtpTick`，分为两个合约分区，其中两条快照内容完全相同且接收时间相同。再次读取确认保留了重数、来源字段、可空的交易所时间和接收序号，并可跨分区按序号还原。flush 后有 Feather 暂存，成功关闭后暂存已清理。探针使用临时 JSON Arrow 列包装原有快照，生产列布局、异常退出后的恢复和带部分 Bar 的失败响应仍需相应阶段的专项验收。
+
+探针源码、manifest、锁文件、原始输出和校验值保存在本机 `test_data/local/evidence/validation/ctp-md-store-stage0.9wL4n5/`。在仓库根目录重跑可使用 `CARGO_TARGET_DIR="$PWD/target" cargo run --locked --offline --manifest-path test_data/local/evidence/validation/ctp-md-store-stage0.9wL4n5/Cargo.toml --no-default-features --features arrow --bin stage0-recording-probe`。
+
+双 SDK 原生夹具验收仍受既有 OpenCTP 兼容问题阻塞。先前的 `project.izHzPk` 全量回归在 OpenCTP 6.7.2 头文件下因 session/provider C++ 夹具的构造签名不匹配而失败。当前源码还保留针对 TTS 6.7.11 的运行时版本检查。两项均未在本阶段修复；以上定向用例未加载该原生夹具。本轮未复跑全量回归、未连接柜台。
