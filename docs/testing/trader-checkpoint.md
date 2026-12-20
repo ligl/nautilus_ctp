@@ -1408,3 +1408,9 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 按用户授权将 ctp2rs pin 更新到 `c116be6813aded017e155e36daf77d3dda84b33a`（0.2.0）。OpenCTP 改用上游支持的 6.7.2 binding；原厂 CTP 继续使用 6.7.13。采集器 `OrderMemo` 专项限定为 6.7.13。移除版 TTS 6.7.11 binding 已从当前入口标为历史。`test_data/local/sdk/tts/6.7.2` 内的标准 CTP SDK 仅完成版本探测和离线构建验证，不是供应方核验的 TTS SDK，未连接 TTS 前置，ABI/业务兼容性仍未验证。历史 SimNow SDK 恢复脚本仍固定使用旧版 `f5d1e32` 的已核验头文件；新版 6.7.13 库哈希相同但头文件哈希不同，文档已明确其历史范围。
 
 本地离线测试：无 SDK、CTP 和 OpenCTP 主工程测试均通过；两套 SDK 各 527 passed / 0 failed / 21 ignored。采集器 OpenCTP 6.7.2 为 11 passed，SimNow CTP 6.7.13 为 23 passed。market-replay 与 core-consumers 独立项目 `cargo check --locked --offline --all-targets` 通过；更新后的 Python 回归定向测试 18/18 通过；布局检查通过。`cargo fmt --all -- --check` 因仓库中多处未格式化文件失败；双 feature Clippy 因现有多个未修复 lint 失败，诊断不在本次修改文件中。提交后仍需执行 `bash test.sh --full`；该项结果及最终可复现证据待补。
+
+### 退役 mock 工厂注册程序（2026-12-20）
+
+基线 `d4a50ea`。删除 `nautilus-ctp-compat-smoke` 二进制目标及实现。真实行情和执行工厂的注册与 LiveNode 构建由 `venue_routing` 集成测试覆盖。
+
+`cargo build --locked --offline` 通过，Cargo 产物记录包含 Adapter 库和 `ctp-calendar`。两套 SDK 的 `cargo test --locked --offline --test integration venue_routing` 各通过 5 项，OpenCTP 使用 `--no-default-features --features openctp`。无 SDK 回归 65 项通过、2 项忽略，Cargo 报告 `nautilus-live` 和 `tempfile` 未使用依赖警告。布局与 `git diff --check` 通过。本次执行定向离线验证，未重跑全量回归或连接柜台。
