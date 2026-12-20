@@ -9,7 +9,7 @@
 | Provider | [Provider 设计](ctp-instrument-provider-design.md)，阅读后续 I3/I4 裁定覆盖早期候选 | [src/provider.rs](../../src/provider.rs) |
 | Data | [总规范 §3](../architecture/ctp-refactoring-implementation.md)、[Data 验收计划](../testing/data-acceptance.md) | [src/data.rs](../../src/data.rs)、[src/data](../../src/data) |
 | Bar | [发布契约 §52](ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)、§53 遗留路径迁移 | [src/data/bars.rs](../../src/data/bars.rs) |
-| 行情数据仓库 | [ctp-md-store 设计与实施方案](ctp-md-store.md) | 待实施，复用 [历史读取器](../../src/market_data/history.rs) 与 [Goldminer 工具](../../tools/goldminer/README.md) |
+| 行情数据仓库 | [ctp-md-store 设计与实施方案](ctp-md-store.md) | 待实施，复用 Nautilus 持久化与 [Goldminer 工具](../../tools/goldminer/README.md) |
 | Execution | [总规范 §13](../architecture/ctp-refactoring-implementation.md) | [src/execution.rs](../../src/execution.rs)、[src/execution](../../src/execution) |
 
 [Bar 聚合早期规则与证据](ctp-bar-aggregation.md) 保留研究依据；与现行 §52/§53 冲突的早期规则不生效。Trader 目标设计暂保留于总规范 §13，避免另建重复的执行规范。正式交易仍关闭，见 [阶段门禁](../testing/trader-checkpoint.md)。
