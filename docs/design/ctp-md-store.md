@@ -59,10 +59,18 @@ flowchart LR
 
 ## 5. 拟定代码组织与使用方法
 
+### 5.1 Crate 边界和依赖
+
+`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 实现后台写盘、分段、缺口记录及恢复，供独立录制和策略随录共用。`bin` 使用同一 `lib` 启动独立录制，并提供盘后对账、发布和检查入口。
+
+编译依赖方向为 `ctp-md-store → nautilus_ctp`。独立录制复用 `nautilus_ctp` 的行情客户端，盘后作业复用其回放和 Bar 聚合。`nautilus_ctp` 可单独构建。构建 `ctp-md-store` 时，Cargo 构建或复用所需的 `nautilus_ctp`。录制队列的接入接口由 `nautilus_ctp` 提供，写盘端由 `ctp-md-store` 的 `lib` 实现。两库由策略宿主在构建 `LiveNode` 时连接，共用同一个 CTP DataClient 和同一套 CTP SDK feature。接入无需更改 Nautilus Core 或 ctp2rs。
+
 | 位置 | 职责 |
 | --- | --- |
+| `tools/ctp-md-store/src/lib.rs` | 后台录制和写盘能力的库入口，供 CLI 与策略宿主调用 |
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`inspect` 命令及配置读取 |
-| `tools/ctp-md-store/src/record.rs` | 独立模式订阅 `CtpTick`，两种模式共用后台分段写盘、覆盖状态与异常恢复 |
+| `tools/ctp-md-store/src/record.rs` | 独立模式订阅 `CtpTick`，接入共用录制写盘任务 |
+| `tools/ctp-md-store/src/writer.rs` | 两种模式共用的后台分段写盘、覆盖状态和异常恢复 |
 | [CTP 行情处理路径](../../src/data.rs) | 策略随录在 Core 入口前的非阻塞旁路 |
 | `tools/ctp-md-store/src/reconcile.rs` | 调用回放、独立对账、逐窗选择及多周期聚合 |
 | `tools/ctp-md-store/src/publish.rs` | 版本校验、发布和当前版本切换 |
@@ -70,7 +78,9 @@ flowchart LR
 | [Goldminer](../../tools/goldminer/README.md) | 盘后第三方下载、字段解析和验证依据 |
 | [历史请求模块](../../src/data/history.rs) | 扩展已发布 Bar 的 Nautilus 请求周期 |
 
-本地 TOML 指定只读行情配置、合约列表、周期、数据根目录及日历路径。盘后命令接收已取得的第三方文件，调度者按相应合约交易日运行。
+### 5.2 独立运行
+
+本地 TOML 提供只读行情配置、合约列表、周期、数据根目录及日历路径。盘后命令接收已取得的第三方文件，调度者按相应合约交易日运行。以下命令用于说明调用方式，选项名称和具体配置字段在实施时确定。
 
 ```bash
 ctp-md-store record --config config/ctp-md-store.local.toml
@@ -82,7 +92,15 @@ ctp-md-store reconcile --config config/ctp-md-store.local.toml \
 ctp-md-store inspect --config config/ctp-md-store.local.toml
 ```
 
-策略示例请求某个已配置合约最近 200 根已发布的 5 分钟 Bar，等待完整应答后启用依赖该指标的策略逻辑。`inspect` 展示当前版本、各合约各周期的覆盖、来源和未处理差异。
+`inspect` 展示当前版本、各合约各周期的覆盖、来源和未处理差异。
+
+### 5.3 策略宿主接入随录
+
+1. 策略宿主依赖 `nautilus_ctp` 和 `ctp-md-store` 的 `lib`，通过库启动后台写盘任务并持有其生命周期句柄。
+2. 构建 `LiveNode` 时，把录制队列的发送端接到现有 CTP DataClient。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
+3. 运行期间，Adapter 在 §2 所述边界非阻塞投递快照，后台任务消费并写盘。宿主停止时负责关闭录制入口和后台收尾。
+
+策略历史预热仍走 Nautilus `request_bars`。例如，请求某个配置合约最近 200 根已发布的 5 分钟 Bar，收到完整应答后启用依赖该指标的策略逻辑。Rust 接口签名、CLI 选项、配置字段、队列容量、分段大小和写盘批次等细节在实施阶段确定，录制性能参数以实际负载下的验收结果为依据。
 
 ## 6. 实施顺序与验收
 
