@@ -834,9 +834,13 @@ dependencies = [
  "anyhow",
  "arrow",
  "clap",
+ "jiff",
+ "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
  "nautilus-ctp",
+ "nautilus-data",
+ "nautilus-execution",
  "nautilus-live",
  "nautilus-model",
  "nautilus-persistence",
@@ -2569,6 +2573,37 @@ dependencies = [
  "nautilus-core",
  "nautilus-model",
  "rust_decimal",
+]
+
+[[package]]
+name = "nautilus-backtest"
+version = "0.71.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader.git?rev=930aa1a20ced4b7498718ba423657df951c94fa3#930aa1a20ced4b7498718ba423657df951c94fa3"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bon",
+ "indexmap",
+ "jiff",
+ "log",
+ "nautilus-analysis",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-portfolio",
+ "nautilus-risk",
+ "nautilus-system",
+ "nautilus-trading",
+ "parking_lot 0.13.0",
+ "ruint",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "ustr",
 ]
 
 [[package]]

@@ -28,4 +28,8 @@ tokio = { version = "1", features = ["macros", "time"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
+jiff = { version = "0.2.42", default-features = false, features = ["std"] }
+nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 tempfile = "3"

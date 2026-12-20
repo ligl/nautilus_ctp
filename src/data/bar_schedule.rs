@@ -34,6 +34,15 @@ pub(super) struct BarWindow {
 }
 
 impl BarDayPlan {
+    pub fn window_ends(&self, width: u64) -> impl Iterator<Item = u64> + '_ {
+        self.segments.iter().flat_map(move |segment| {
+            let end = segment.offset + (segment.session.end - segment.session.start);
+            (segment.offset / width + 1..=end / width)
+                .map(move |index| segment.session.start + (index * width - segment.offset))
+                .chain((end == self.duration && end % width != 0).then_some(segment.session.end))
+        })
+    }
+
     pub fn new(sessions: &[TradingSession]) -> Result<Self> {
         // A valid calendar can contain schedules unsupported by this Bar
         // profile. Do not silently drop an unmatched auction.

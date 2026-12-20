@@ -1,6 +1,6 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已实现阶段 1 的独立录制、分钟 Bar 落盘和库内查询。其余阶段见开发计划。
+状态：已实现独立录制、分钟 Bar 落盘，以及 Live 和 Backtest 的标准历史查询接入。其余阶段见开发计划。
 
 `ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源校对、补齐和修正。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
@@ -72,11 +72,13 @@ Catalog 文件名描述文件时间边界。store 查询时根据交易日历、
 
 ## 4. Live 预热和 Backtest
 
-**消费者沿用 Nautilus 和 CTP Adapter 的使用方式。** Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，并沿用 `update_subscriptions` 衔接实时订阅。Adapter 将查询交给 store，再按 Nautilus 的请求 ID 和响应契约返回。Backtest 通过相应的 CTP 回放适配入口复用同一历史查询能力，标准使用方式以锁定版真实回测消费者验收为准。策略及回测程序无需直接访问 Catalog、解析私有日志或传入 store 专用参数。
+Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 `update_subscriptions` 衔接预热和实时数据。Live 在后台读取 Catalog，并用原 ClientId 和请求 ID 交付响应。Backtest 通过 CTP 回放 DataClient 读取同一份 Catalog，按虚拟时钟交付响应。两种宿主都把历史源接到现有 CTP 路由，策略继续使用 Nautilus 标准接口。
 
-Adapter 已有的本地 JSON 历史入口用于现有调用方。store 接入验收后迁移标准 Bar 的生产历史来源，保留标准请求入口。现有回放和扩展 Bar 调用方按各自的消费契约验证迁移。
+宿主注入 `StoreHistory` 后，标准 `request_bars` 从 store 查询。现有 JSON 历史配置仍供原调用方和扩展 Bar 使用。store 首版提供标准外部 `1m LAST` Bar，单次最多返回 4096 根，其他周期在相应阶段接入。
 
-store 查询截至请求时已经可用的 Bar。对于明确指定的时间区间，只在该区间内返回实际可用记录，根据标准请求响应语义表达缺口或不足。`ts_event` 表示窗口结束，`ts_init` 表示记录的可见时刻。需要按当时可见数据重现回测时，由 store 使用差异日志恢复对应结果，盘后修正不得提前进入盘中回测。此过程不持久化第二套历史。
+明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有分钟收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。读取已落盘文件时，`ts_event` 决定窗口标签，`ts_init` 受请求时点约束。盘后修正的可见时刻将在对账阶段通过差异日志处理。
+
+锁定版 Nautilus Core 用响应的时间范围筛选 `ts_init`。若已选中的收线 Bar 在窗口结束后才发布，Adapter 将响应的上界调整到这些记录的实际发布时间。实际选取仍受原请求窗口和请求时点约束，Bar 的两个时间字段保持原值。
 
 ## 5. 拟定代码组织与使用方法
 
@@ -129,19 +131,41 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 
 `catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、标准 Bar 和按合约分区的原始快照。`staging/live/` 是原始快照提交前的暂存区。`runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 
-`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的分钟 Bar。库返回区间内实际记录，缺失的窗口保留为空。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个待查询的 Parquet 文件时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。阶段 2 将 store 查询接入标准历史请求，并按 Nautilus 响应契约表达覆盖状态。盘后命令的输入由调度者按合约交易日准备。
+`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的分钟 Bar。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个 Parquet 文件的时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。盘后命令的输入由调度者按合约交易日准备。
 
-### 5.3 策略宿主接入随录
+### 5.3 Live 与 Backtest 历史接入
+
+宿主将同一数据根目录和交易日历传给 `StoreHistory`。在 LiveNode 已有的 `add_data_client_with_routing` 调用中传入下列工厂。
+
+```rust
+let source = Arc::new(StoreHistory::new(store_dir, calendar.clone()));
+let factory = CtpDataClientFactory::with_history_source(source.clone());
+// 在现有 CTP 注册点使用 Box::new(factory)。
+```
+
+Backtest 在标准 DataEngine 注册已有回放客户端之前附上同一历史源。
+
+```rust
+let (client, feed) = CtpReplayDataClient::new(client_id, instruments, calendar, clock)?;
+let client = client.with_history_source(source);
+// 注册 client，并沿用原有回放入口驱动 feed。
+```
+
+回测宿主可从 `Store::bars` 读取回放期间的行情，并交给标准 `BacktestEngine::add_data`。预热仍由策略向已注册的 CTP 回放客户端发出历史请求。
+
+策略使用正常的 `request_bars`，可沿用既有 `update_subscriptions`。例如，指定截止时点并请求最近 200 根分钟 Bar，收到完成响应后按是否存在失败原因决定是否启用依赖预热的策略逻辑。
+
+### 5.4 策略宿主接入随录
 
 1. 策略宿主依赖 `nautilus_ctp` 和 `ctp-md-store` 的 `lib`，通过库启动后台写盘任务并持有其生命周期句柄。
 2. 构建 `LiveNode` 时，将 store 的历史查询入口接到现有 CTP DataClient。启用随录时再接入录制队列的发送端。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
 3. 运行期间，Adapter 在 §2 所述边界非阻塞投递快照，后台任务消费并写盘。宿主停止时负责关闭录制入口和后台收尾。
 
-策略历史预热仍走 Nautilus `request_bars`。例如，请求某个配置合约最近 200 根已发布的 5 分钟 Bar，收到完整应答后启用依赖该指标的策略逻辑。Rust 接口签名、CLI 选项、配置字段、队列容量、分段大小和写盘批次等细节在实施阶段确定，录制性能参数以实际负载下的验收结果为依据。
+随录的队列容量、分段大小和写盘批次以实际负载下的验收结果为依据。
 
 ## 6. 开发计划与阶段验收
 
-每阶段单独验证、记录并提交，完成后停在该阶段。实际结果见 [阶段 0 checkpoint](../testing/trader-checkpoint.md#ctp-md-store-阶段-0基线与接口验证)和 [阶段 1 checkpoint](../testing/trader-checkpoint.md#ctp-md-store-阶段-1独立录制和盘中分钟-bar)。
+每阶段单独验证、记录并提交，完成后停在该阶段。实际结果见 [阶段 0](../testing/trader-checkpoint.md#ctp-md-store-阶段-0基线与接口验证)、[阶段 1](../testing/trader-checkpoint.md#ctp-md-store-阶段-1独立录制和盘中分钟-bar)和 [阶段 2](../testing/trader-checkpoint.md#ctp-md-store-阶段-2live-预热和-backtest)的验证记录。
 
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
@@ -157,6 +181,6 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 - 原始快照的录制类型使用显式的合约分区标识。保留 `CtpTick` 的原始字段和接收时间，并在一次录制进程运行内另记接收序号供跨合约还原。现有策略订阅标识继续由 Adapter 管理。
 - 采用官方 Parquet streaming writer。配置提交成功后清理 Feather 暂存。进程异常终止后的可读边界取决于实际写入的批次，分段恢复和重复写入防护在阶段 1 做故障验证。
 - 标准历史请求由 Nautilus Core 按原 ClientId 路由。Adapter 保留请求 ID、参数和原区间，后台执行 store 查询。查询按 Bar 的 `ts_event` 核对窗口，按 `ts_init` 约束可见性。Catalog 的文件索引和查询时间边界基于 `ts_init`，store 需以此为读盘条件再应用窗口语义。
-- 锁定版 `DataRequestFailed` 支持携带部分 `DataResponse`。覆盖已确认时返回标准响应，覆盖有缺口时可携带区间内已有的 Bar 并报告失败，读取失败或不可用时报告失败。已有回放的虚拟时钟响应机制可供复用。部分响应仍需在阶段 2 端到端验证。
+- 锁定版 `DataRequestFailed` 支持携带部分 `DataResponse`。覆盖已确认时返回标准响应，覆盖有缺口时携带区间内已有的 Bar 并报告失败，读取失败或不可用时报告失败。回放沿用已有的虚拟时钟响应机制。
 
 先完成离线闭环。连接柜台及第三方在线下载按实际环境和已授权范围执行。真实行情容量、第三方补齐资格和日线最终性各自依据实际结果验收。

@@ -24,6 +24,7 @@ struct ReplayState {
 pub struct CtpReplayDataClient {
     client_id: ClientId,
     history: Option<Arc<crate::market_data::CtpBarHistory>>,
+    history_source: Option<Arc<dyn history_source::BarHistorySource>>,
     history_responses: history::ReplayResponses,
     state: Rc<RefCell<ReplayState>>,
     clock: Rc<RefCell<dyn Clock>>,
@@ -73,7 +74,7 @@ impl CtpReplayDataClient {
         let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false, retired_bars: BTreeMap::new() }));
         Ok((
             Self {
-                client_id, history: None, state: state.clone(), clock: clock.clone(),
+                client_id, history: None, history_source: None, state: state.clone(), clock: clock.clone(),
                 history_responses: history::ReplayResponses::new(client_id, clock.clone()),
             },
             CtpReplayFeed { state, clock },
@@ -84,6 +85,13 @@ impl CtpReplayDataClient {
     #[must_use]
     pub fn with_bar_history(mut self, history: Arc<crate::market_data::CtpBarHistory>) -> Self {
         self.history = Some(history);
+        self
+    }
+
+    /// Supplies standard Bar history for deterministic requests during replay.
+    #[must_use]
+    pub fn with_history_source(mut self, source: Arc<dyn history_source::BarHistorySource>) -> Self {
+        self.history_source = Some(source);
         self
     }
 
@@ -241,6 +249,12 @@ impl DataClient for CtpReplayDataClient {
 
     fn request_bars(&self, request: RequestBars) -> Result<()> {
         let now = self.clock.borrow().timestamp_ns();
+        if let Some(source) = &self.history_source {
+            return history::request_replay_source(
+                source.as_ref(), self.client_id, now, request, &self.history_responses,
+                |kind| self.validate_history_series(kind),
+            );
+        }
         history::request_bars(self.history.as_deref(), self.client_id,
             now, request, Some(&self.history_responses), |kind| self.validate_history_series(kind))
     }

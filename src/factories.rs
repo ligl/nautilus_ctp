@@ -1,6 +1,6 @@
 //! Nautilus client registration for CTP.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use anyhow::{Context, Result};
 use nautilus_common::{
@@ -15,11 +15,19 @@ use crate::{
     config::{CtpDataClientConfig, CtpExecutionClientConfig},
     data::CtpDataClient,
     execution::CtpExecutionClient,
+    history_source::BarHistorySource,
 };
 
 /// Constructs the configured read-only CTP data client.
 #[derive(Debug, Default)]
 pub struct CtpDataClientFactory;
+
+impl CtpDataClientFactory {
+    /// Attaches the host's standard Bar history source to the existing CTP route.
+    pub fn with_history_source(source: Arc<dyn BarHistorySource>) -> impl DataClientFactory {
+        HistoryFactory(source)
+    }
+}
 
 impl DataClientFactory for CtpDataClientFactory {
     fn create(
@@ -29,17 +37,7 @@ impl DataClientFactory for CtpDataClientFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<Box<dyn DataClient>> {
-        let client_id = ClientId::new_checked(name)?;
-        let config = config
-            .as_any()
-            .downcast_ref::<CtpDataClientConfig>()
-            .context("expected CtpDataClientConfig")?;
-        Ok(Box::new(CtpDataClient::new(
-            client_id,
-            cache,
-            config.clone(),
-            clock,
-        )?))
+        Ok(Box::new(data_client(name, config, cache, clock)?))
     }
 
     fn name(&self) -> &str {
@@ -49,6 +47,51 @@ impl DataClientFactory for CtpDataClientFactory {
     fn config_type(&self) -> &str {
         "CtpDataClientConfig"
     }
+}
+
+struct HistoryFactory(Arc<dyn BarHistorySource>);
+
+impl std::fmt::Debug for HistoryFactory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CtpDataClientFactory")
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataClientFactory for HistoryFactory {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> Result<Box<dyn DataClient>> {
+        let client = data_client(name, config, cache, clock)?.with_history_source(self.0.clone());
+        Ok(Box::new(client))
+    }
+
+    fn name(&self) -> &str {
+        CtpDataClientFactory.name()
+    }
+
+    fn config_type(&self) -> &str {
+        CtpDataClientFactory.config_type()
+    }
+}
+
+fn data_client(
+    name: &str,
+    config: &dyn ClientConfig,
+    cache: CacheView,
+    clock: Rc<RefCell<dyn Clock>>,
+) -> Result<CtpDataClient> {
+    let client_id = ClientId::new_checked(name)?;
+    let config = config
+        .as_any()
+        .downcast_ref::<CtpDataClientConfig>()
+        .context("expected CtpDataClientConfig")?;
+    CtpDataClient::new(client_id, cache, config.clone(), clock)
 }
 
 /// Constructs the read-only CTP execution bootstrap.

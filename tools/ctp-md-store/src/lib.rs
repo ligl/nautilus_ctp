@@ -4,8 +4,12 @@ mod snapshot;
 mod writer;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
+mod history;
+#[cfg(any(feature = "ctp", feature = "openctp"))]
 pub mod record;
 
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+pub use history::StoreHistory;
 pub use snapshot::RecordedTick;
 pub use writer::Recording;
 

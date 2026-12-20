@@ -1455,3 +1455,18 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 | 原厂 CTP 本地 SDK 夹具运行 `ctp-md-store record` | 2 个原生行情订阅，收到 Ctrl-C 前已有两份标准分钟 Bar 分区文件，退出后两份原始快照分区文件可用，Feather 暂存清理且录制正常封口。记录 socket 状态，零原生报撤单 |
 
 命令输出与夹具运行记录在本机 `test_data/local/evidence/validation/ctp-md-store-stage1/`。OpenCTP 原生验收仍受阶段 0 的兼容问题阻塞。本轮采用定向验证，未运行全仓回归、未连接柜台。阶段 2 接入 Live 预热和 Backtest，标准历史请求的覆盖响应在该阶段验收。
+
+### ctp-md-store 阶段 2：Live 预热和 Backtest
+
+基线 `63b46c9`。宿主通过 `CtpDataClientFactory::with_history_source` 或 `CtpReplayDataClient::with_history_source` 将 `StoreHistory` 交给现有 CTP 客户端。标准历史请求和策略参数沿用 Nautilus，已有 JSON 来源和扩展 Bar 继续走原有入口。Live 读盘有界并由后台任务执行，回测沿用虚拟时钟交付。
+
+实际消费者验证发现，锁定版 Core 用响应的 `ts_init` 范围裁剪 payload。现在由 store 按请求的窗口结束时间和可见时点选取 Bar，由 Adapter 将响应上界扩展到已选记录的实际发布时间。测试覆盖显式区间末端的晚发布 Bar、中间缺窗带部分结果、最近条数不足、请求完成后首根实时 Bar 及单次交付。
+
+| 定向验证 | 结果 |
+| --- | --- |
+| `backtest_actor_reads_partial_and_complete_store_history` | 1 通过。真实 BacktestEngine 通过标准历史请求接收完整和部分响应，并以同一 Catalog 的 Bar 作为回放行情 |
+| `live_and_backtest_read_the_same_store` | 1 通过。原厂 CTP 本地 SDK 夹具运行 LiveNode，再用同一 Catalog 执行 Backtest。两端验证 Bar、请求 ID、ClientId、响应完成状态与实时衔接 |
+| `cargo check --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features openctp --test history` | OpenCTP 定向编译通过 |
+| `cargo check --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --lib` | 无 SDK 库编译通过 |
+
+本机日志在 `test_data/local/evidence/validation/ctp-md-store-stage2/`。构建使用 `CARGO_BUILD_JOBS=1 cargo rustc --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --test history -- -C link-arg=-Wl,--strip-debug`，再直接执行上述两个定向用例。OpenCTP 原生夹具兼容问题仍待处理。本轮未运行全仓回归、未连接柜台。

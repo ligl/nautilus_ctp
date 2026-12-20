@@ -3,6 +3,7 @@
 mod bar_observation;
 mod bars;
 mod history;
+pub mod history_source;
 mod book;
 mod publication;
 mod observation;
@@ -83,6 +84,7 @@ use self::{
 pub(crate) struct CtpDataClient {
     client_id: ClientId,
     config: CtpDataClientConfig,
+    history: Option<history::LiveHistory>,
     provider: Option<CtpInstrumentProvider>,
     cache: CacheView,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
@@ -306,6 +308,7 @@ impl CtpDataClient {
         Ok(Self {
             client_id,
             config,
+            history: None,
             provider,
             cache,
             definitions: BTreeMap::new(),
@@ -318,6 +321,11 @@ impl CtpDataClient {
             shutdown_ack: None,
             dispatcher_correlation: None,
         })
+    }
+
+    pub(crate) fn with_history_source(mut self, source: Arc<dyn history_source::BarHistorySource>) -> Self {
+        self.history = Some(history::LiveHistory::new(source));
+        self
     }
 
     /// Resolve instrument metadata on the host, borrowing CacheView only
@@ -821,6 +829,12 @@ impl DataClient for CtpDataClient {
     }
 
     fn request_bars(&self, request: RequestBars) -> Result<()> {
+        if let Some(history) = &self.history {
+            return history.request(
+                &self.tasks, self.client_id,
+                self.clock.borrow().timestamp_ns(), request, |kind| self.validate_history_series(kind),
+            );
+        }
         history::request_bars(self.config.bar_history.as_deref(), self.client_id,
             self.clock.borrow().timestamp_ns(), request, None, |kind| self.validate_history_series(kind))
     }

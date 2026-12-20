@@ -11,6 +11,25 @@ use CalendarQueryError::{InvalidDateRange, OutOfCoverage, UnknownProduct};
 type Result<T> = std::result::Result<T, CalendarQueryError>;
 
 impl ExchangeCalendar {
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    pub(crate) fn trading_days_with_phases(
+        &self,
+        product: &str,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> Result<std::collections::BTreeSet<Date>> {
+        let product = self.product(product)?;
+        let mut days = std::collections::BTreeSet::new();
+        for index in self.timestamp_index(start)?..=self.timestamp_index(end)? {
+            for range in self.session_ranges_for_date(product, index)?.into_iter().flatten() {
+                days.extend(self.slice(range).iter()
+                    .filter(|phase| phase.start <= end && phase.end >= start)
+                    .map(|phase| phase.trading_day));
+            }
+        }
+        Ok(days)
+    }
+
     /// Return whether the exchange opens on a covered trading date.
     pub fn is_trading_day(&self, date: Date) -> Result<bool> {
         Ok(self.trading_day_index(date)? != CLOSED)
