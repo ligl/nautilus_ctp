@@ -1,0 +1,349 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    time::SystemTime,
+};
+
+use anyhow::{Context, Result, ensure};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_ctp::{
+    calendar::TradingCalendar,
+    common::enums::{CtpExchange, split_future_id},
+    market_data::CtpTick,
+};
+use nautilus_model::{
+    data::{Bar, BarType, NautilusDataType},
+    enums::{BarAggregation, PriceType},
+    identifiers::InstrumentId,
+    instruments::{Instrument, InstrumentAny},
+};
+use nautilus_persistence::{
+    backend::default_writer_factories,
+    catalog::factory::CatalogConnectConfig,
+    writer::{
+        factory::{WriterBackendType, WriterConnectConfig, create_writer},
+        feather::WriterClock,
+        traits::StreamingDataSink,
+    },
+};
+use serde::Serialize;
+
+use crate::{RecordedTick, Store, snapshot};
+
+/// Single-writer recording run. A host should drive this on its writer thread.
+pub struct Recording {
+    store: Store,
+    raw: StreamingDataSink,
+    calendar: Arc<TradingCalendar>,
+    products: BTreeMap<InstrumentId, (CtpExchange, String)>,
+    last_bar: BTreeMap<BarType, Bar>,
+    run_id: UUID4,
+    run_dir: PathBuf,
+    events: File,
+    sequence: u64,
+    // Release the store lock after the staging writer has dropped.
+    _lock: File,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum RunEvent<'a> {
+    Started { at: UnixNanos },
+    Instruments { ids: Vec<InstrumentId> },
+    Socket { at: UnixNanos, connected: bool },
+    Stopped { at: UnixNanos, clean: bool },
+    Recovered { at: UnixNanos, run: &'a str },
+}
+
+impl Recording {
+    pub fn start(root: &Path, calendar: Arc<TradingCalendar>) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("record.lock"))?;
+        lock.try_lock()
+            .context("Cannot acquire the store's recording lock")?;
+
+        fs::create_dir_all(root.join("catalog"))?;
+        let staging = root.join("staging/live");
+        let runs = root.join("runs");
+        fs::create_dir_all(&staging)?;
+        fs::create_dir_all(&runs)?;
+        let store = Store::open(root)?;
+        snapshot::register();
+        for entry in fs::read_dir(&runs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(run) = name.to_str() else { continue };
+            if !entry.file_type()?.is_dir() || UUID4::from_str(run).is_err() {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("closed").exists() || path.join("recovered").exists() {
+                continue;
+            }
+            // Reopen the same run so Nautilus can recover complete Feather
+            // batches and use its existing promotion retry identity.
+            let previous = staging.join(run);
+            if previous.is_dir() {
+                raw_writer(root, &previous, None)?.close()?;
+            }
+            let mut events = open_events(&path)?;
+            event(&mut events, RunEvent::Recovered { at: now()?, run })?;
+            marker(&path, "recovered")?;
+        }
+
+        let run_id = UUID4::new();
+        let run_dir = runs.join(run_id.to_string());
+        fs::create_dir(&run_dir)?;
+        let mut events = open_events(&run_dir)?;
+        event(&mut events, RunEvent::Started { at: now()? })?;
+        let raw = raw_writer(root, &staging.join(run_id.to_string()), Some(60_000))?;
+        Ok(Self {
+            _lock: lock,
+            store,
+            raw,
+            calendar,
+            products: BTreeMap::new(),
+            last_bar: BTreeMap::new(),
+            run_id,
+            run_dir,
+            events,
+            sequence: 0,
+        })
+    }
+
+    pub fn instruments(&mut self, definitions: Vec<InstrumentAny>) -> Result<()> {
+        let mut ids = Vec::with_capacity(definitions.len());
+        let mut updates = Vec::new();
+        for definition in definitions {
+            let id = definition.id();
+            let InstrumentAny::FuturesContract(futures) = &definition else {
+                anyhow::bail!("CTP store requires a futures definition for {id}");
+            };
+            let exchange = split_future_id(&id)?.1;
+            let product = futures.underlying.to_ascii_uppercase();
+            ensure!(
+                self.calendar
+                    .exchange(exchange)
+                    .is_some_and(|c| c.contains_product(&product)),
+                "No calendar product for {id}"
+            );
+            ids.push(id);
+            self.products.insert(id, (exchange, product));
+            let existing = self.store.catalog.query_instruments_filtered(
+                Some(&[id.to_string()]),
+                Some(definition.ts_init()),
+                Some(definition.ts_init()),
+            )?;
+            if let Some(same_time) = existing.first() {
+                ensure!(
+                    serde_json::to_value(same_time)? == serde_json::to_value(&definition)?,
+                    "Conflicting definitions for {id} at {}",
+                    definition.ts_init()
+                );
+            } else {
+                updates.push(definition);
+            }
+        }
+        self.store.catalog.write_instruments(updates)?;
+        event(&mut self.events, RunEvent::Instruments { ids })
+    }
+
+    pub fn snapshot(&mut self, tick: CtpTick) -> Result<()> {
+        let (exchange, product) = self
+            .products
+            .get(&tick.instrument_id)
+            .context("Missing recorded instrument definition")?;
+        let phase = tick.exchange_timestamp.and_then(|timestamp| {
+            self.calendar
+                .exchange(*exchange)?
+                .session_at(product, timestamp)
+                .ok()
+                .flatten()
+        });
+        let trading_day = phase.map_or_else(
+            || tick.trading_day.clone(),
+            |phase| phase.trading_day.to_string().replace('-', ""),
+        );
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .context("Snapshot sequence overflow")?;
+        self.raw.write_data(
+            RecordedTick {
+                run_id: self.run_id,
+                sequence,
+                trading_day,
+                phase_start: phase.map(|phase| phase.start),
+                tick,
+            }
+            .into_data(),
+        )?;
+        self.sequence = sequence;
+        Ok(())
+    }
+
+    /// Writes a finalized standard minute Bar from the existing CTP producer.
+    pub fn bar(&mut self, mut bar: Bar) -> Result<()> {
+        let kind = bar.bar_type;
+        let spec = kind.spec();
+        ensure!(
+            kind.is_standard()
+                && kind.is_externally_aggregated()
+                && spec.step.get() == 1
+                && spec.aggregation == BarAggregation::Minute
+                && spec.price_type == PriceType::Last
+                && self.products.contains_key(&kind.instrument_id())
+                && bar.ts_event <= bar.ts_init,
+            "Invalid recorded minute Bar {kind} at {}",
+            bar.ts_event
+        );
+        if !self.last_bar.contains_key(&kind) {
+            let identifier = kind.to_string();
+            let last_init = self
+                .store
+                .catalog
+                .query_last_timestamp(&NautilusDataType::Bar.into(), Some(&identifier))?;
+            if let Some(last_init) = last_init {
+                let last_init = UnixNanos::from(last_init);
+                let latest = self
+                    .store
+                    .catalog
+                    .query::<Bar>()
+                    .identifiers(vec![identifier])
+                    .start(last_init)
+                    .end(last_init)
+                    .execute()?;
+                let last = latest
+                    .into_iter()
+                    .max_by_key(|last| last.ts_event)
+                    .context("Catalog advertises a Bar range with no final row")?;
+                self.last_bar.insert(kind, last);
+            }
+        }
+        if let Some(last) = self.last_bar.get(&kind) {
+            if last.ts_event == bar.ts_event {
+                ensure!(
+                    last.open == bar.open
+                        && last.high == bar.high
+                        && last.low == bar.low
+                        && last.close == bar.close
+                        && last.volume == bar.volume,
+                    "Conflicting Bar {kind} at {}",
+                    bar.ts_event
+                );
+                return Ok(());
+            }
+            ensure!(
+                last.ts_event < bar.ts_event,
+                "Out-of-order Bar {kind} at {}",
+                bar.ts_event
+            );
+            // The producer can close several windows on the same clock tick.
+            // Individual Catalog files for a series need disjoint init bounds.
+            if bar.ts_init <= last.ts_init {
+                bar.ts_init = last
+                    .ts_init
+                    .as_u64()
+                    .checked_add(1)
+                    .context("Bar publication time overflow")?
+                    .into();
+            }
+        }
+        self.store
+            .catalog
+            .write_to_parquet(&[bar], None, None, None)?;
+        self.last_bar.insert(kind, bar);
+        Ok(())
+    }
+
+    /// Records when the host observed the native front's socket transition.
+    pub fn socket(&mut self, at: UnixNanos, connected: bool) -> Result<()> {
+        event(&mut self.events, RunEvent::Socket { at, connected })
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        self.raw.flush()
+    }
+
+    /// Finishes pending writes; unclean runs retain their coverage state.
+    pub fn finish(mut self, clean: bool) -> Result<()> {
+        self.raw.close()?;
+        event(&mut self.events, RunEvent::Stopped { at: now()?, clean })?;
+        if clean {
+            marker(&self.run_dir, "closed")?;
+        }
+        Ok(())
+    }
+}
+
+fn raw_writer(
+    root: &Path,
+    staging: &Path,
+    promotion_interval_ms: Option<u64>,
+) -> Result<StreamingDataSink> {
+    let catalog_path = root.join("catalog");
+    let catalog = CatalogConnectConfig::new(
+        catalog_path
+            .to_str()
+            .context("Catalog path must be UTF-8")?,
+        None,
+    );
+    let mut config = WriterConnectConfig::new(
+        staging.to_str().context("Staging path must be UTF-8")?,
+        Some(catalog),
+    );
+    config.delete_feather_after_promotion = true;
+    config.promotion_interval_ms = promotion_interval_ms;
+    create_writer(
+        &WriterBackendType::Parquet,
+        &config,
+        WriterClock::Live,
+        &default_writer_factories(),
+    )
+}
+
+fn open_events(root: &Path) -> Result<File> {
+    let path = root.join("events.jsonl");
+    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let previous = fs::read(path)?;
+    if previous.last().is_some_and(|last| *last != b'\n') {
+        // A stopped process may have written only part of its last event.
+        let complete = previous
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |i| i + 1);
+        file.set_len(u64::try_from(complete)?)?;
+    }
+    Ok(file)
+}
+
+fn event(file: &mut File, entry: RunEvent<'_>) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&entry)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn marker(root: &Path, name: &str) -> Result<()> {
+    File::create(root.join(name))?.sync_all()?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn now() -> Result<UnixNanos> {
+    Ok(u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos(),
+    )?
+    .into())
+}

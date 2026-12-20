@@ -1,6 +1,6 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已确定实施顺序，按阶段交付。命令示例尚未实现。
+状态：已实现阶段 1 的独立录制、分钟 Bar 落盘和库内查询。其余阶段见开发计划。
 
 `ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源校对、补齐和修正。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
@@ -39,9 +39,9 @@ flowchart LR
 
 策略随录在热路径上只向有界队列尝试一次非阻塞投递。序列化、压缩、写盘和校验在后台执行。队列满时按录制缺口处理，写盘失败时标记录制失败或停止该录制任务，策略行情继续按原路径处理。录制故障不得引入等待、重试或同步文件 I/O。
 
-两种模式均使用 Native 合约定义核对交易所、交割身份和生命周期。按合约、交易日和会话组织录制，夜盘归其业务交易日。快照保留源标签、接收时刻和原始顺序。断线、订阅失败、队列溢出、写盘失败和异常退出记录为已知缺口或未封口状态，供盘后作业判断。重启开启新分段，保留旧记录及其状态。原始分段按实际顺序读取，相同时间或内容的快照允许重复。录制文件存放于显式配置的持久目录，开发时可使用 Git 忽略的 `test_data/local/ctp-md-store/`。
+两种模式均使用 Native 合约定义核对交易所、交割身份和生命周期。数据按合约和交易日使用，夜盘归其业务交易日。落盘沿用 Nautilus 的合约分区和时间索引，快照保留交易日、源标签、接收时刻和原始顺序。行情连接的断线和重连记录在事件日志中，用于定位受影响的时间段。同一交易日内重连前后的数据仍按原合约和交易日读取。队列溢出、写盘失败和异常退出保留未封口状态，原生订阅拒绝沿用 Adapter 日志。
 
-后台任务优先复用 `nautilus-persistence` 的底层 streaming writer。实施时验证 `CtpTick` Arrow 编解码与 writer 恢复能保留源标签、接收时刻、记录顺序和重数。若采用 Feather 暂存，在确认 Catalog 提交成功后清理已提交的暂存文件，失败批次保留以便恢复。相同来源、合约及时段由配置选定一个录制方持久化，原始快照供盘后重放与快照级回测共用。策略随录保留 Adapter 侧非阻塞队列，底层 writer 由后台任务驱动。
+独立录制使用 `nautilus-persistence` 的底层 Parquet streaming writer。后台 writer 使用 Feather 暂存，按周期或退出时向 Catalog 提交，成功后清理暂存。录制编号标识一次进程运行，用于恢复它的暂存文件，并与接收序号一起复原同时间戳快照的顺序，内容相同的快照允许重复。异常退出时，下次启动先复用 Nautilus 恢复并提交旧暂存中可读的批次，再开启新录制。已恢复的批次保留原来的未封口状态。相同来源、合约及时段由配置选定一个录制方持久化，原始快照供盘后重放与快照级回测共用。
 
 已有效收线的 Bar 落盘后即进入历史查询，包括本交易日的 Bar。盘中产物遵循现有收线与数据校验规则，其生成和持久化不得给策略热路径增加一套重复聚合。断线只影响相应窗口，断线前已有的有效 Bar 与恢复后满足收线条件的 Bar 仍可查询。跨越缺口且证据不足的部分聚合不得作为完整 Bar 提供。
 
@@ -82,7 +82,7 @@ store 查询截至请求时已经可用的 Bar。对于明确指定的时间区�
 
 ### 5.1 Crate 边界和依赖
 
-`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 实现后台写盘、分段、缺口记录及恢复，供独立录制和策略随录共用。`bin` 使用同一 `lib` 启动独立录制，并提供盘后对账、发布和检查入口。
+`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 提供写盘、恢复和 Catalog 查询。`bin` 已提供 `record`，盘后对账和检查命令随相应阶段交付。
 
 编译依赖方向为 `ctp-md-store → nautilus_ctp`。独立录制复用 `nautilus_ctp` 的行情客户端，盘后作业复用其回放和 Bar 聚合。`nautilus_ctp` 可单独构建。构建 `ctp-md-store` 时，Cargo 构建或复用所需的 `nautilus_ctp`。录制队列的接入接口由 `nautilus_ctp` 提供，写盘端由 `ctp-md-store` 的 `lib` 实现。两库由策略宿主在构建 `LiveNode` 时连接，共用同一个 CTP DataClient 和同一套 CTP SDK feature。接入无需更改 Nautilus Core 或 ctp2rs。
 
@@ -91,6 +91,7 @@ store 查询截至请求时已经可用的 Bar。对于明确指定的时间区�
 | `tools/ctp-md-store/src/lib.rs` | 历史查询和后台录制的库入口，供 Adapter 接入和 CLI 使用 |
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`inspect` 命令及配置读取 |
 | `tools/ctp-md-store/src/record.rs` | 独立模式订阅 `CtpTick`，接入共用录制写盘任务 |
+| `tools/ctp-md-store/src/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
 | `tools/ctp-md-store/src/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
 | [CTP 行情处理路径](../../src/data.rs) | 策略随录在 Core 入口前的非阻塞旁路 |
 | `tools/ctp-md-store/src/reconcile.rs` | 调用回放、独立对账、逐窗选择及多周期聚合 |
@@ -100,19 +101,35 @@ store 查询截至请求时已经可用的 Bar。对于明确指定的时间区�
 
 ### 5.2 独立运行
 
-本地 TOML 提供只读行情配置、合约列表、周期、数据根目录及日历路径。盘后命令接收已取得的第三方文件，调度者按相应合约交易日运行。以下命令用于说明调用方式，选项名称和具体配置字段在实施时确定。
+独立录制通过一个只注册行情客户端的 LiveNode 运行。启动时复用 CTP Provider 只读查询合约定义，因此需要配置 Trader SDK 和查询前置。将下面的字段填入本机的 `test_data/local/ctp-md-store.local.toml`。路径相对于启动目录。 `instruments` 填写需要录制原始行情的 Nautilus 合约 ID，`minute_bars` 从中选择由现有 Adapter 支持生成分钟 Bar 的合约。仅录制快照时可省略 `minute_bars`。
 
-```bash
-ctp-md-store record --config config/ctp-md-store.local.toml
-
-ctp-md-store reconcile --config config/ctp-md-store.local.toml \
-  --trading-day "$TRADING_DAY" \
-  --reference-dir "$VENDOR_DATA_DIR"
-
-ctp-md-store inspect --config config/ctp-md-store.local.toml
+```toml
+environment = "Sandbox"
+production_mode = false
+md_library = ""
+md_fronts = []
+trader_library = ""
+trader_front = ""
+broker_id = ""
+user_id = ""
+password = ""
+# 如果前置要求认证，填写 app_id 与 auth_code。
+calendar = "config/calendar"
+store = "test_data/local/ctp-md-store"
+instruments = []
+minute_bars = []
 ```
 
-`inspect` 展示各合约各周期的数据范围、来源、已知缺口和对账结果。
+```bash
+cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
+  record --config test_data/local/ctp-md-store.local.toml
+```
+
+默认构建原厂 CTP。使用 OpenCTP 时在 `--` 前加 `--no-default-features --features openctp`，当前原生 ABI 验收状态见 checkpoint。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
+
+`catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、标准 Bar 和按合约分区的原始快照。`staging/live/` 是原始快照提交前的暂存区。`runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
+
+`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的分钟 Bar。库返回区间内实际记录，缺失的窗口保留为空。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个待查询的 Parquet 文件时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。阶段 2 将 store 查询接入标准历史请求，并按 Nautilus 响应契约表达覆盖状态。盘后命令的输入由调度者按合约交易日准备。
 
 ### 5.3 策略宿主接入随录
 
@@ -124,7 +141,7 @@ ctp-md-store inspect --config config/ctp-md-store.local.toml
 
 ## 6. 开发计划与阶段验收
 
-每阶段单独验证、记录并提交，完成后停在该阶段。实际结果见 [测试 checkpoint](../testing/trader-checkpoint.md#ctp-md-store-阶段-0基线与接口验证)。
+每阶段单独验证、记录并提交，完成后停在该阶段。实际结果见 [阶段 0 checkpoint](../testing/trader-checkpoint.md#ctp-md-store-阶段-0基线与接口验证)和 [阶段 1 checkpoint](../testing/trader-checkpoint.md#ctp-md-store-阶段-1独立录制和盘中分钟-bar)。
 
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
@@ -137,7 +154,7 @@ ctp-md-store inspect --config config/ctp-md-store.local.toml
 
 ### 6.1 锁定版接口结论
 
-- 原始快照的录制类型使用显式的合约分区标识。保留 `CtpTick` 的原始字段和接收时间，并在录制会话内另记接收序号供跨分区还原。同一接收时间内按序号复原顺序，保留内容相同的快照。现有策略订阅标识继续由 Adapter 管理。
+- 原始快照的录制类型使用显式的合约分区标识。保留 `CtpTick` 的原始字段和接收时间，并在一次录制进程运行内另记接收序号供跨合约还原。现有策略订阅标识继续由 Adapter 管理。
 - 采用官方 Parquet streaming writer。配置提交成功后清理 Feather 暂存。进程异常终止后的可读边界取决于实际写入的批次，分段恢复和重复写入防护在阶段 1 做故障验证。
 - 标准历史请求由 Nautilus Core 按原 ClientId 路由。Adapter 保留请求 ID、参数和原区间，后台执行 store 查询。查询按 Bar 的 `ts_event` 核对窗口，按 `ts_init` 约束可见性。Catalog 的文件索引和查询时间边界基于 `ts_init`，store 需以此为读盘条件再应用窗口语义。
 - 锁定版 `DataRequestFailed` 支持携带部分 `DataResponse`。覆盖已确认时返回标准响应，覆盖有缺口时可携带区间内已有的 Bar 并报告失败，读取失败或不可用时报告失败。已有回放的虚拟时钟响应机制可供复用。部分响应仍需在阶段 2 端到端验证。

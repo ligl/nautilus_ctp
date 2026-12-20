@@ -4,7 +4,10 @@ use std::{any::Any, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
 use nautilus_live::config::RoutingConfig;
-use nautilus_model::identifiers::{AccountId, InstrumentId};
+use nautilus_model::{
+    data::BarType,
+    identifiers::{AccountId, InstrumentId},
+};
 
 use crate::calendar::TradingCalendar;
 
@@ -95,6 +98,20 @@ impl ClientConfig for CtpDataClientConfig {
 }
 
 impl CtpDataClientConfig {
+    /// Validates the series selection before a host submits Live subscriptions.
+    pub fn validate_live_bar(&self, bar_type: BarType) -> anyhow::Result<()> {
+        let instrument = bar_type.instrument_id();
+        anyhow::ensure!(
+            self.instrument_ids.contains(&instrument),
+            "CTP instrument {instrument} is not configured"
+        );
+        anyhow::ensure!(
+            self.market_data_mode == CtpMarketDataMode::Live,
+            "CTP Bar subscriptions require live market data"
+        );
+        crate::data::validate_bar_type(bar_type)
+    }
+
     /// Registers standard Nautilus subscriptions for the CTP gateway venue.
     #[must_use]
     pub fn routing(&self) -> RoutingConfig {

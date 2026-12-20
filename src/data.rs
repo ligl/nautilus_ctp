@@ -103,6 +103,10 @@ type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 // Bound recovery's wait for the actual dispatcher acknowledgement.
 const DISPATCHER_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) fn validate_bar_type(bar_type: BarType) -> Result<()> {
+    bars::period(bar_type, bar_type.instrument_id()).map(drop)
+}
+
 #[derive(Clone, Default)]
 struct Subscriptions {
     quotes: Option<u64>,

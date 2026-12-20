@@ -1,0 +1,31 @@
+[package]
+name = "ctp-md-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["ctp"]
+ctp = ["nautilus-ctp/ctp", "dep:nautilus-live", "dep:tokio"]
+openctp = ["nautilus-ctp/openctp", "dep:nautilus-live", "dep:tokio"]
+
+[dependencies]
+anyhow = "1"
+arrow = { version = "60.2.0", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
+nautilus-ctp = { path = "../..", default-features = false }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", optional = true }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false }
+nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, features = ["arrow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "time"], optional = true }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile = "3"

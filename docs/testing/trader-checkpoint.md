@@ -1440,3 +1440,18 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 探针源码、manifest、锁文件、原始输出和校验值保存在本机 `test_data/local/evidence/validation/ctp-md-store-stage0.9wL4n5/`。在仓库根目录重跑可使用 `CARGO_TARGET_DIR="$PWD/target" cargo run --locked --offline --manifest-path test_data/local/evidence/validation/ctp-md-store-stage0.9wL4n5/Cargo.toml --no-default-features --features arrow --bin stage0-recording-probe`。
 
 双 SDK 原生夹具验收仍受既有 OpenCTP 兼容问题阻塞。先前的 `project.izHzPk` 全量回归在 OpenCTP 6.7.2 头文件下因 session/provider C++ 夹具的构造签名不匹配而失败。当前源码还保留针对 TTS 6.7.11 的运行时版本检查。两项均未在本阶段修复；以上定向用例未加载该原生夹具。本轮未复跑全量回归、未连接柜台。
+
+### ctp-md-store 阶段 1：独立录制和盘中分钟 Bar
+
+基线 `2e0682b`。新增独立的 [ctp-md-store crate](../../tools/ctp-md-store/Cargo.toml) 和 `record` 命令。行情侧复用只注册 CTP DataClient 的 LiveNode 和已有分钟 Bar 生成路径。后台把原始快照、标准分钟 Bar、合约定义写入同一套 Nautilus Catalog。进程运行期间可按窗口结束时间和 Bar 发布时间查询已落盘数据。
+
+录制按合约和交易日消费。夜盘使用业务交易日。断线和重连是录制事件日志证据，进程的录制编号和接收序号用于恢复暂存批次及复原快照顺序。二者均不作为历史查询分区。一次会话中断只会影响其相应窗口。
+
+| 定向验证 | 结果 |
+| --- | --- |
+| `cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml` | 原厂 CTP 3 通过。覆盖夜盘归属、同时间戳重复快照回读、进程异常退出后恢复完整批次、重启不重复导入、盘中查询和 Adapter 回放断线前后的收线。有 1 个用于注入异常退出的子进程入口，实际由恢复测试调用 |
+| `cargo check --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features openctp --all-targets` | OpenCTP 编译通过 |
+| `cargo check --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --all-targets` | 无 SDK 编译通过 |
+| 原厂 CTP 本地 SDK 夹具运行 `ctp-md-store record` | 2 个原生行情订阅，收到 Ctrl-C 前已有两份标准分钟 Bar 分区文件，退出后两份原始快照分区文件可用，Feather 暂存清理且录制正常封口。记录 socket 状态，零原生报撤单 |
+
+命令输出与夹具运行记录在本机 `test_data/local/evidence/validation/ctp-md-store-stage1/`。OpenCTP 原生验收仍受阶段 0 的兼容问题阻塞。本轮采用定向验证，未运行全仓回归、未连接柜台。阶段 2 接入 Live 预热和 Backtest，标准历史请求的覆盖响应在该阶段验收。
