@@ -1423,4 +1423,4 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 
 确认 `ctp-md-store` 为独立 Cargo crate，提供共用写盘 `lib` 和独立运行 `bin`，编译依赖单向指向 `nautilus_ctp`。策略宿主在构建单一 `LiveNode` 时把录制队列接到现有 CTP DataClient。具体接口及配置参数待实施阶段确定。本次同步设计文档，尚未开始编码。
 
-已确定 Live 预热与 Backtest 共用同一份 Nautilus Parquet Catalog，沿用各自的标准配置和调用。store 复用 Nautilus 持久化，在发布前处理对账、已知缺口、修订可见时间和版本切换。私有元数据只供发布与运维使用。新增验收要求为使用同一批 Parquet 完成 LiveNode 预热与 BacktestNode 回测。本次只同步文档，未运行新功能测试。
+确认 Live 预热与 Backtest 通过相应 CTP Adapter 入口查询 store。store 复用 Nautilus 持久化，只维护一套当前 Parquet Catalog。已收线的有效 Bar 盘中落盘后即可查询。盘后对账修正同一份数据，按次记录可逆差异，可逆序恢复对账前的结果。验收包含当日查询、断线范围、对账中断恢复与标准策略消费。本次只同步文档，未运行新功能测试。

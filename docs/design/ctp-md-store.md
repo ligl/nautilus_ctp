@@ -2,7 +2,7 @@
 
 状态：设计已整理，等待编码授权。本页描述目标、拟定接口和验收条件。命令示例尚未实现。
 
-`ctp-md-store` 盘中录制 CTP 行情，盘后使用独立来源校对并发布多周期 Bar。Live 和 Backtest 使用同一份 Nautilus Catalog，策略沿用 Nautilus 的标准历史请求、预热和实时订阅。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
+`ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源校对、补齐和修正。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
 ## 1. 数据流和职责
 
@@ -13,18 +13,22 @@ flowchart LR
     Standalone --> Record[后台录制任务]
     Adapter -->|已订阅快照，Core 入口前旁路| Record
     Record --> Raw[原始快照和覆盖记录]
+    Raw --> Intraday[盘中收线与落盘]
+    Intraday --> Catalog[唯一的 Nautilus Catalog]
     Raw --> Replay[盘后原生回放]
     Replay --> Reconcile[逐窗对账]
     Vendor[GM 等独立历史来源] --> Reconcile
-    Reconcile --> Bars[多周期 Bar 和来源记录]
-    Bars --> Store[同一份已发布 Nautilus Catalog]
-    Store --> Request[Nautilus 历史 Bar 请求]
-    Request --> Strategy[策略预热与实时衔接]
-    Store --> Backtest[Nautilus BacktestNode]
+    Reconcile -->|补齐或修正受影响记录| Catalog
+    Reconcile --> Diffs[可逆对账差异]
+    Strategy[Live 策略] -->|标准历史请求| Adapter
+    Backtest[Nautilus Backtest] --> ReplayAdapter[CTP 回放适配入口]
+    Adapter -->|委托历史查询| History[store 历史查询接口]
+    ReplayAdapter --> History
+    History --> Catalog
     Adapter --> Strategy
 ```
 
-两种录制模式复用现有 CTP `DataClient` 和同一套后台录制任务。盘后作业读取已封口的录制分段和第三方原始下载，向 Nautilus Catalog 发布标准 Bar 和回测所需的合约定义。第三方 SDK 只出现在盘后数据准备入口。Native MD 的投影规则、交易日历的解释和策略缓存继续由现有组件负责。第三方字段与时间对照依据见 [历史行情研究](ctp-historical-market-data.md)。
+两种录制模式复用现有 CTP `DataClient` 和同一套后台录制任务。store 维护历史 Bar 和合约定义，并提供历史查询接口。CTP Adapter 负责 Nautilus 的标准请求和响应，Nautilus Catalog 是 store 内部的持久化实现。第三方 SDK 只出现在盘后数据准备入口。Native MD 的投影规则、交易日历的解释和策略缓存继续由现有组件负责。第三方字段与时间对照依据见 [历史行情研究](ctp-historical-market-data.md)。
 
 ## 2. 盘中录制
 
@@ -39,28 +43,40 @@ flowchart LR
 
 后台任务优先复用 `nautilus-persistence` 的底层 streaming writer。实施时验证 `CtpTick` Arrow 编解码与 writer 恢复能保留源标签、接收时刻、记录顺序和重数。若采用 Feather 暂存，在确认 Catalog 提交成功后清理已提交的暂存文件，失败批次保留以便恢复。相同来源、合约及时段由配置选定一个录制方持久化，原始快照供盘后重放与快照级回测共用。策略随录保留 Adapter 侧非阻塞队列，底层 writer 由后台任务驱动。
 
+已有效收线的 Bar 落盘后即进入历史查询，包括本交易日的 Bar。盘中产物遵循现有收线与数据校验规则，其生成和持久化不得给策略热路径增加一套重复聚合。断线只影响相应窗口，断线前已有的有效 Bar 与恢复后满足收线条件的 Bar 仍可查询。跨越缺口且证据不足的部分聚合不得作为完整 Bar 提供。
+
 ## 3. 盘后对账和多周期 Bar
 
-盘后作业按交易日读取封口分段、合约定义、交易日历和第三方历史文件。利用现有回放路径重建原生分钟 Bar，保留已知录制异常。将第三方的合约、单位、阶段和窗口标签校对后逐窗比较 OHLCV。保留对账异常、补齐所用的来源记录及校验信息。空窗须有未成交覆盖的证据，缺记录或两侧都无记录只表示覆盖未证实。第三方额外快照不用于构造原生 Tick 或接收时间。
+盘后对账按交易日核验已经落盘的 Bar。作业读取录制分段、合约定义、交易日历和第三方历史文件，必要时用现有回放路径复核原生分钟 Bar。按合约、单位、阶段和窗口标签逐窗比较 OHLCV。对账未完成或第三方未响应时，已有有效 Bar 继续可查。空窗须有未成交覆盖的证据，缺记录或两侧都无记录只表示覆盖未证实。第三方额外快照不用于构造原生 Tick 或接收时间。
 
-首版发布规则如下。
+首版对账和聚合规则如下。
 
-- 原生窗口有足够覆盖且对照一致时采用原生 Bar。
-- GM 等来源有而原生缺失时保留补齐候选。只有该来源在相应市场、合约和阶段的字段、标签、覆盖和可见时刻满足已验发布策略，才可作为历史 Bar 纳入，以第三方来源标记。
-- 冲突或缺口标记受影响的窗口。缺少依据的窗口及依赖它的上级周期不发布。
+- 对照一致时保留原记录。发现差异时记录来源和原因，有可靠证据才补齐或修正。尚未解决的差异不否定其他已有的有效 Bar。
+- GM 等来源有而原生缺失时保留补齐候选。来源在相应市场、合约和阶段的字段、标签、覆盖和可见时刻满足已验策略后，才将历史 Bar 写入 Catalog，并标记其第三方来源。
+- 记录已知缺口及影响的窗口。缺少依据的窗口及依赖它的上级周期不作为完整 Bar 写入。
 - 使用交易日历和已验证的窗口规则，从合格分钟数据生成配置所需的日内周期。首批验收 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。日线需独立核对日终统计和最终性，周线只使用已最终确认且覆盖完整交易周的日线。更高周期按配置和相同覆盖约束生成。
 
-标准 `Bar` 与合约定义使用官方 `ParquetDataCatalog` 写入，Live 和 Backtest 共用同一批 Parquet 文件。复用 Nautilus 的编解码、分区和区间查询。不另存策略专用的 `history.json` 或第二份标准 Bar。若后续发布持仓量等扩展字段，只单独保存新增字段和关联标识，设计时验证标准消费者可以独立读取 `Bar`。
+标准 `Bar` 与合约定义使用官方 `ParquetDataCatalog` 写入，Live 和 Backtest 共用同一套 Parquet 文件。每个 `BarType` 和窗口结束时间只对应一条当前正式 Bar。盘中写入和盘后修正作用于同一份数据。若后续持久化持仓量等扩展字段，只单独保存新增字段和关联标识，保证标准消费者可以独立读取 `Bar`。
 
-Catalog 的文件时间范围描述已写文件的边界，无法证明范围内部每个计划窗口都有有效数据。store 在发布前用交易日历、录制异常和对账结果核验拟发布范围。已知缺口保留在发布范围之外，避免写出横跨未核验缺口的文件区间。若原生 Catalog 无法可靠表达受影响范围，就暂缓发布该范围。store 私有元数据只记录来源、已知录制或对账异常及发布决定，供盘后处理和运维使用。文件索引由 Nautilus 管理，正常窗口无需再写一份覆盖索引。
+Catalog 文件名描述文件时间边界。store 查询时根据交易日历、已有记录和录制异常判断所请求的覆盖。文件索引由 Nautilus 管理，store 私有元数据记录来源和已知异常，供查询、盘后处理和运维使用。
 
-批次验证通过后原子切换当前版本指针。失败或中途中断保留上一版本。修订生成新版本，未改动的 Parquet 分区由版本共享，只写受影响的分区。相同输入和策略重复运行应得到相同 Bar 和发布决定。盘后新版本供之后的查询使用，已交付的实时 Bar 保持原状。
+每次对账记录结果及本次可逆差异。日志记录 `BarType`、窗口结束时间、来源、实际生效时刻以及反向操作所需的数据。
+
+| 操作 | 对账差异 | 恢复方式 |
+| --- | --- | --- |
+| 修改 | 变动字段的旧值和新值，包括实际变动的时间字段 | 恢复旧值 |
+| 补齐 | 新增记录的标识和完整值 | 移除此条新增记录 |
+| 移除错误记录 | 被移除记录的标识和完整旧值 | 恢复该记录 |
+
+修正只原子替换受影响的 Parquet 分区。差异日志与目录更新使用可恢复的提交过程，重启后能判断批次是否生效并安全重试，避免已更新数据缺少对应差异，或一次修正被重复应用。从当前数据逆序撤销后来已生效的差异，即可恢复指定对账前的数据。持久化保留一套当前 Catalog 和差异日志。策略查询无需选择版本，已交付的实时 Bar 保持原状。
 
 ## 4. Live 预热和 Backtest
 
-**消费者沿用 Nautilus 的使用方式。** Live 宿主通过 `LiveNodeConfig.catalogs` 配置已发布 Catalog，策略继续使用 `request_bars`，沿用 `update_subscriptions` 衔接实时订阅。Backtest 使用 `BacktestDataConfig` 指向同一份 Catalog，以标准 `BarType` 选择合约和周期。策略及回测程序无需解析 store 私有清单、调用 store 接口或传入 store 专用参数。选择启用随录的宿主仍按 §5.3 接入录制队列，历史消费者不需要启用随录。相关原生配置见 [锁定版 Nautilus Catalog 文档](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/docs/concepts/data/catalog.md)。
+**消费者沿用 Nautilus 和 CTP Adapter 的使用方式。** Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，并沿用 `update_subscriptions` 衔接实时订阅。Adapter 将查询交给 store，再按 Nautilus 的请求 ID 和响应契约返回。Backtest 通过相应的 CTP 回放适配入口复用同一历史查询能力，标准使用方式以锁定版真实回测消费者验收为准。策略及回测程序无需直接访问 Catalog、解析私有日志或传入 store 专用参数。
 
-`ts_event` 表示窗口结束，`ts_init` 表示记录可供策略消费的时刻。盘后修订保留其可见时间，按当时可见数据回测时不能提前消费修订值。回测固定所用的已发布 Catalog 版本。首版使用已发布的历史版本，当日已收线 Bar 的盘中发布需单独验证覆盖和可见性。
+Adapter 已有的本地 JSON 历史入口用于现有调用方。store 接入验收后迁移标准 Bar 的生产历史来源，保留标准请求入口。现有回放和扩展 Bar 调用方按各自的消费契约验证迁移。
+
+store 查询截至请求时已经可用的 Bar。对于明确指定的时间区间，只在该区间内返回实际可用记录，根据标准请求响应语义表达缺口或不足。`ts_event` 表示窗口结束，`ts_init` 表示记录的可见时刻。需要按当时可见数据重现回测时，由 store 使用差异日志恢复对应结果，盘后修正不得提前进入盘中回测。此过程不持久化第二套历史。
 
 ## 5. 拟定代码组织与使用方法
 
@@ -72,14 +88,14 @@ Catalog 的文件时间范围描述已写文件的边界，无法证明范围内
 
 | 位置 | 职责 |
 | --- | --- |
-| `tools/ctp-md-store/src/lib.rs` | 后台录制和写盘能力的库入口，供 CLI 与策略宿主调用 |
+| `tools/ctp-md-store/src/lib.rs` | 历史查询和后台录制的库入口，供 Adapter 接入和 CLI 使用 |
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`inspect` 命令及配置读取 |
 | `tools/ctp-md-store/src/record.rs` | 独立模式订阅 `CtpTick`，接入共用录制写盘任务 |
 | `tools/ctp-md-store/src/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
 | [CTP 行情处理路径](../../src/data.rs) | 策略随录在 Core 入口前的非阻塞旁路 |
 | `tools/ctp-md-store/src/reconcile.rs` | 调用回放、独立对账、逐窗选择及多周期聚合 |
-| `tools/ctp-md-store/src/publish.rs` | 发布范围校验、Nautilus Catalog 写入和当前版本切换 |
-| `tools/ctp-md-store/tests/` | 多合约录制、缺口、盘后重跑及同一 Catalog 的 Live 预热与 Backtest 验证 |
+| `tools/ctp-md-store/src/publish.rs` | Nautilus Catalog 写入、对账差异提交和异常恢复 |
+| `tools/ctp-md-store/tests/` | 多合约录制、盘中查询、缺口、对账差异恢复和标准 Adapter 消费验证 |
 | [Goldminer](../../tools/goldminer/README.md) | 盘后第三方下载、字段解析和验证依据 |
 
 ### 5.2 独立运行
@@ -96,12 +112,12 @@ ctp-md-store reconcile --config config/ctp-md-store.local.toml \
 ctp-md-store inspect --config config/ctp-md-store.local.toml
 ```
 
-`inspect` 展示当前版本、各合约各周期的覆盖、来源和未处理差异。
+`inspect` 展示各合约各周期的数据范围、来源、已知缺口和对账结果。
 
 ### 5.3 策略宿主接入随录
 
 1. 策略宿主依赖 `nautilus_ctp` 和 `ctp-md-store` 的 `lib`，通过库启动后台写盘任务并持有其生命周期句柄。
-2. 构建 `LiveNode` 时，把录制队列的发送端接到现有 CTP DataClient。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
+2. 构建 `LiveNode` 时，将 store 的历史查询入口接到现有 CTP DataClient。启用随录时再接入录制队列的发送端。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
 3. 运行期间，Adapter 在 §2 所述边界非阻塞投递快照，后台任务消费并写盘。宿主停止时负责关闭录制入口和后台收尾。
 
 策略历史预热仍走 Nautilus `request_bars`。例如，请求某个配置合约最近 200 根已发布的 5 分钟 Bar，收到完整应答后启用依赖该指标的策略逻辑。Rust 接口签名、CLI 选项、配置字段、队列容量、分段大小和写盘批次等细节在实施阶段确定，录制性能参数以实际负载下的验收结果为依据。
@@ -109,8 +125,8 @@ ctp-md-store inspect --config config/ctp-md-store.local.toml
 ## 6. 实施顺序与验收
 
 1. **独立录制与恢复。** 使用双 SDK 本地夹具和至少两个测试合约。验证跨自然日的夜盘分组、快照顺序、封口、断线缺口和崩溃后的分段恢复。人工构造的测试合约和真实合约样本都只作为输入。
-2. **对账与发布。** 用已留存的独立行情对照及合成反例验证分钟匹配、重复、缺口、跨阶段及多周期边界；核对 OHLCV 和成交量守恒。验证重复执行、发布中断和失败重跑只在完整批次后切换版本。日线和周线的真实验收以日终证据为准。
-3. **同一 Catalog 的标准消费。** 使用同一批 Parquet 文件，以 Nautilus 原有配置完成一次 LiveNode 多周期预热和一次 BacktestNode 回测。验证历史不足、已知内部缺口、盘后修订的可见时刻、预热后的首根实时 Bar 及无重复交付。验收中无需二次导出行情文件，消费者使用标准 Nautilus 配置和调用。分别记录本地夹具和真实来源的结果。
+2. **盘中查询与盘后对账。** 验证当日有效 Bar 收线后可查、断线不影响其他可用窗口。用独立对照和合成反例验证分钟匹配、缺口、跨阶段及多周期边界。覆盖修改、补齐和移除，验证逆序撤销能恢复对账前的数据，并注入中断验证目录和差异可一起恢复、重试不重复应用。日线和周线的真实验收以日终证据为准。
+3. **同一 Catalog 的标准消费。** 通过相应 CTP Adapter 入口，以同一份 Catalog 完成 LiveNode 多周期预热和 Nautilus 回测。验证历史不足、指定区间缺口、当时可见数据、预热后的首根实时 Bar 和无重复交付。消费者使用标准 Nautilus 调用，验收无需二次导出行情文件。分别记录本地夹具和真实来源的结果。
 4. **策略随录的性能与故障隔离。** 固定行情输入、订阅范围和策略配置，在同一负载下对比录制开关前后的策略收件延迟与尾延迟。确认原有聚合只执行一次，策略接收的行情和 Bar 无漏发、重复或乱序。注入队列饱和、慢盘和写盘失败，确认策略行情继续处理、录制缺口可核查。记录实际对照结果，验收通过后启用策略随录。
 
 先完成离线闭环。连接柜台及第三方在线下载按实际环境和已授权范围执行。实盘录制容量、真实行情覆盖、第三方补齐发布资格和日线最终性仍需取得对应证据。
