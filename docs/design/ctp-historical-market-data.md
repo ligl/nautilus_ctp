@@ -5,6 +5,8 @@
 账户、订单持久化或现有 Bar publication/receipt 契约。Goldminer 为独立历史行情
 来源，不是 CTP 柜台能力，也不需要成为 Adapter 的运行时依赖。
 
+持续录制、盘后对账与多周期发布、策略预热的实施入口见 [ctp-md-store 设计](ctp-md-store.md)。本页保留第三方字段、时间和历史覆盖的研究依据，以及既有本地历史消费契约。
+
 ## 1. 事实基线与适用边界
 
 Owner 本机证据：
