@@ -16,6 +16,7 @@ use crate::{
     data::CtpDataClient,
     execution::CtpExecutionClient,
     history_source::BarHistorySource,
+    recording::RecordingSender,
 };
 
 /// Constructs the configured read-only CTP data client.
@@ -24,8 +25,19 @@ pub struct CtpDataClientFactory;
 
 impl CtpDataClientFactory {
     /// Attaches the host's standard Bar history source to the existing CTP route.
-    pub fn with_history_source(source: Arc<dyn BarHistorySource>) -> impl DataClientFactory {
-        HistoryFactory(source)
+    pub fn with_history_source(source: Arc<dyn BarHistorySource>) -> CtpDataClientOptions {
+        CtpDataClientOptions {
+            history: Some(source),
+            recording: None,
+        }
+    }
+
+    /// Attach a bounded recording queue without adding to the native subscriptions.
+    pub fn with_recording(recording: RecordingSender) -> CtpDataClientOptions {
+        CtpDataClientOptions {
+            history: None,
+            recording: Some(recording),
+        }
     }
 }
 
@@ -49,9 +61,20 @@ impl DataClientFactory for CtpDataClientFactory {
     }
 }
 
-struct HistoryFactory(Arc<dyn BarHistorySource>);
+/// Optional host facilities for the standard CTP factory.
+pub struct CtpDataClientOptions {
+    history: Option<Arc<dyn BarHistorySource>>,
+    recording: Option<RecordingSender>,
+}
 
-impl std::fmt::Debug for HistoryFactory {
+impl CtpDataClientOptions {
+    pub fn with_recording(mut self, recording: RecordingSender) -> Self {
+        self.recording = Some(recording);
+        self
+    }
+}
+
+impl std::fmt::Debug for CtpDataClientOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CtpDataClientFactory")
@@ -59,7 +82,7 @@ impl std::fmt::Debug for HistoryFactory {
     }
 }
 
-impl DataClientFactory for HistoryFactory {
+impl DataClientFactory for CtpDataClientOptions {
     fn create(
         &self,
         name: &str,
@@ -67,7 +90,13 @@ impl DataClientFactory for HistoryFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<Box<dyn DataClient>> {
-        let client = data_client(name, config, cache, clock)?.with_history_source(self.0.clone());
+        let mut client = data_client(name, config, cache, clock)?;
+        if let Some(history) = &self.history {
+            client = client.with_history_source(history.clone());
+        }
+        if let Some(recording) = &self.recording {
+            client = client.with_recording(recording.clone());
+        }
         Ok(Box::new(client))
     }
 

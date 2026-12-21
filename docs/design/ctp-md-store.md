@@ -1,6 +1,6 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已实现独立录制、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生 Bar 重算。store 接受 Adapter 生成的 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。实样对照资格和日线最终性按验收证据判定。
+状态：已实现独立录制、可选的策略随录、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生 Bar 重算。store 接受 Adapter 生成的 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。实样对照资格和日线最终性按验收证据判定。
 
 `ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源核对 Tick，有差异时用 Adapter 重算受影响的 Bar。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
@@ -38,7 +38,7 @@ flowchart LR
 - **独立录制。** `ctp-md-store record` 以只读行情进程运行，使用自己的会话，覆盖配置范围内柜台可订阅的全市场合约。录制进程订阅 `CtpTick`，复用现有 Adapter 的连接、订阅和恢复机制，可独立于策略启动和停止。
 - **策略随录。** 复用策略的行情会话，范围限定为策略实际订阅并收到的行情。复用该会话的快照，在进入 Nautilus Core 前旁路投递给后台写盘任务。录制不发起额外订阅，不经过 Core 的逐帧录制 Actor 回调。Bar 聚合由现有路径执行一次。策略节点可显式启用此模式，启用前须通过延迟和故障隔离验收。
 
-策略随录在热路径上只向有界队列尝试一次非阻塞投递。序列化、压缩、写盘和校验在后台执行。队列满时按录制缺口处理，写盘失败时标记录制失败或停止该录制任务，策略行情继续按原路径处理。录制故障不得引入等待、重试或同步文件 I/O。
+策略随录对每个已接纳的原生快照和已发布的标准 Bar 至多尝试一次非阻塞投递。策略订阅 `CtpTick` 时共用已有快照，其他订阅使用原生字段在后台构造持久化快照。队列首次溢出时记录缺口并关闭随录入口，写完已接纳的前缀。写盘失败会结束 recorder，宿主可在收尾时取得错误。失败的运行不封口，策略行情继续沿原路径交付。
 
 两种模式均使用 Native 合约定义核对交易所、交割身份和生命周期。数据按合约和交易日使用，夜盘归其业务交易日。落盘沿用 Nautilus 的合约分区和时间索引，快照保留交易日、源标签、接收时刻和原始顺序。行情连接的断线和重连记录在事件日志中，用于定位受影响的时间段。同一交易日内重连前后的数据仍按原合约和交易日读取。队列溢出、写盘失败和异常退出保留未封口状态，原生订阅拒绝沿用 Adapter 日志。
 
@@ -177,11 +177,18 @@ let client = client.with_history_source(source);
 
 ### 5.5 策略宿主接入随录
 
-1. 策略宿主依赖 `nautilus_ctp` 和 `ctp-md-store` 的 `lib`，通过库启动后台写盘任务并持有其生命周期句柄。
-2. 构建 `LiveNode` 时，将 store 的历史查询入口接到现有 CTP DataClient。启用随录时再接入录制队列的发送端。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
-3. 运行期间，Adapter 在 §2 所述边界非阻塞投递快照，后台任务消费并写盘。宿主停止时负责关闭录制入口和后台收尾。
+宿主通过 `ctp_md_store::record::StrategyRecording` 启动后台 writer，指定数据目录、交易日历和非零队列容量。把它的发送端交给原有 CTP factory，需要历史预热时可同时配置 `StoreHistory`。
 
-随录的队列容量、分段大小和写盘批次以实际负载下的验收结果为依据。
+```rust
+let recording = StrategyRecording::start(&store_dir, calendar, queue_capacity)?;
+let factory = CtpDataClientFactory::with_history_source(history)
+    .with_recording(recording.sender());
+// 将 factory 用于 LiveNode 现有的 add_data_client_with_routing 调用。
+let result = node.run().await;
+let recording_result = recording.finish(result.is_ok());
+```
+
+只随录时用 `CtpDataClientFactory::with_recording(recording.sender())`。每个录制句柄接到一个行情客户端。宿主在节点停止后调用 `finish` 并处理录制结果。录制缺口保存在 `runs/<录制编号>/events.jsonl`，写失败在日志仍可写时记入同一文件。策略请求扩展 Bar 时，store 仍只保存其支持周期的标准 Bar 核心字段。
 
 ## 6. 开发计划与阶段验收
 

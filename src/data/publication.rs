@@ -11,9 +11,10 @@ use nautilus_common::{
     messages::{DataEvent, data::DataResponseEnvelope},
     msgbus::{self, TypedHandler},
 };
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::data::Data;
 use tokio::sync::Notify;
+use super::recording::{RecordingEvent, RecordingSender};
 
 const BATCH_SIZE: usize = 256;
 
@@ -31,6 +32,7 @@ pub(super) struct DataPublisher {
     correlation: UUID4,
     receipt: Arc<DispatcherAck>,
     batch_size: usize,
+    pub(super) recording: Option<RecordingSender>,
 }
 
 impl DataPublisher {
@@ -43,6 +45,7 @@ impl DataPublisher {
             correlation,
             receipt,
             batch_size: 0,
+            recording: None,
         })
     }
 
@@ -54,11 +57,21 @@ impl DataPublisher {
         if self.batch_size == BATCH_SIZE && !self.send_marker()? {
             return Ok(false);
         }
+        if let (Some(recording), Data::Bar(bar)) = (&self.recording, &data) {
+            recording.offer(bar.ts_init, RecordingEvent::Bar(*bar));
+        }
         if self.sender.send(DataEvent::Data(data)).is_err() {
             return Ok(false);
         }
         self.batch_size += 1;
         Ok(true)
+    }
+
+    pub(super) fn record_socket(&self, connected: bool) {
+        if let Some(recording) = &self.recording {
+            let at = get_atomic_clock_realtime().get_time_ns();
+            recording.offer(at, RecordingEvent::Socket { at, connected });
+        }
     }
 
     fn send_marker(&mut self) -> Result<bool> {

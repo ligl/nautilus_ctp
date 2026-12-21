@@ -21,6 +21,8 @@ pub use data::replay;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub use data::history_source;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
+pub use data::recording;
+#[cfg(any(feature = "openctp", feature = "ctp"))]
 mod execution;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub mod factories;

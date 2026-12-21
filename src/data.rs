@@ -9,6 +9,7 @@ mod publication;
 mod observation;
 mod periods;
 pub mod replay;
+pub mod recording;
 mod bar_schedule;
 mod trade_ticks;
 
@@ -76,6 +77,7 @@ use self::{
     bars::{BarPeriod, BarSeries},
     book::{BookSnapshots, ValidatedBook},
     publication::DataPublisher,
+    recording::{RecordingEvent, RecordingSender, RecordingSnapshot},
     bar_observation::BarObservationState,
     observation::{CounterIssue, MarketObservationState, auction_trade},
     trade_ticks::TradeTicks,
@@ -85,6 +87,7 @@ pub(crate) struct CtpDataClient {
     client_id: ClientId,
     config: CtpDataClientConfig,
     history: Option<history::LiveHistory>,
+    recording: Option<RecordingSender>,
     provider: Option<CtpInstrumentProvider>,
     cache: CacheView,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
@@ -309,6 +312,7 @@ impl CtpDataClient {
             client_id,
             config,
             history: None,
+            recording: None,
             provider,
             cache,
             definitions: BTreeMap::new(),
@@ -325,6 +329,11 @@ impl CtpDataClient {
 
     pub(crate) fn with_history_source(mut self, source: Arc<dyn history_source::BarHistorySource>) -> Self {
         self.history = Some(history::LiveHistory::new(source));
+        self
+    }
+
+    pub(crate) fn with_recording(mut self, recording: RecordingSender) -> Self {
+        self.recording = Some(recording);
         self
     }
 
@@ -673,7 +682,15 @@ impl DataClient for CtpDataClient {
                     ))
                     .map_err(|_| anyhow::anyhow!("Nautilus instrument receiver closed"))?;
             }
-            DataPublisher::new(sender)
+            let mut publisher = DataPublisher::new(sender)?;
+            publisher.recording = self.recording.clone();
+            if let Some(recording) = &publisher.recording && recording.is_active() {
+                recording.offer(
+                    get_atomic_clock_realtime().get_time_ns(),
+                    RecordingEvent::Definitions(definitions.values().cloned().collect()),
+                );
+            }
+            Ok(publisher)
         })();
         let publisher = match bootstrap {
             Ok(publisher) => publisher,
@@ -879,6 +896,7 @@ struct InstrumentData<'a, Admission = std::time::Instant> {
     instrument: FuturesContract,
     product: String,
     raw_type: DataType,
+    recording: Option<RecordingSender>,
     desired: Subscriptions,
     admitted_after: BTreeMap<u64, Admission>,
     last_quote: Option<QuoteTick>,
@@ -904,6 +922,7 @@ impl<'a, Admission: Copy + Ord> InstrumentData<'a, Admission> {
             instrument,
             product,
             raw_type,
+            recording: None,
             desired: Subscriptions::default(),
             admitted_after: BTreeMap::new(),
             last_quote: None,
@@ -1092,14 +1111,15 @@ async fn run_md(
     for instrument in definitions.into_values() {
         let exchange = split_future_id(&instrument.id)?.1;
         let exchange_calendar = calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
-        markets.insert(
-            instrument.raw_symbol.to_string(),
-            InstrumentData::new(instrument, MarketCalendar::Borrowed(exchange_calendar)),
-        );
+        let symbol = instrument.raw_symbol.to_string();
+        let mut market = InstrumentData::new(instrument, MarketCalendar::Borrowed(exchange_calendar));
+        market.recording = publisher.recording.clone();
+        markets.insert(symbol, market);
     }
     tokio::pin!(shutdown);
     loop {
         status.update(true);
+        publisher.record_socket(true);
         // Reset only after a stable logged-in interval, including idle markets.
         // A subscription ACK alone cannot establish durable recovery.
         let session_started = std::time::Instant::now();
@@ -1115,6 +1135,7 @@ async fn run_md(
         let session_uptime = session_ended.duration_since(session_started);
         connected.store(false, Ordering::Release);
         status.update(false);
+        publisher.record_socket(false);
         for market in markets.values_mut() {
             market.disconnected();
         }
@@ -1346,7 +1367,9 @@ impl InstrumentData<'_> {
         input: RawMarketData,
         publisher: &mut DataPublisher,
     ) -> Result<bool> {
-        self.process_frame(input, |data| publisher.publish(data))
+        self.process_frame_with_recording(input, Some(RecordingSnapshot::native), |data| {
+            publisher.publish(data)
+        })
     }
 }
 
@@ -1357,7 +1380,16 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
     // Market observations and projections are shared.
     fn process_frame(
         &mut self,
+        input: RawMarketData<Admission>,
+        publish: impl FnMut(Data) -> Result<bool>,
+    ) -> Result<bool> {
+        self.process_frame_with_recording(input, None, publish)
+    }
+
+    fn process_frame_with_recording(
+        &mut self,
         mut input: RawMarketData<Admission>,
+        native_snapshot: Option<fn(RawMarketData<Admission>, InstrumentId, Option<UnixNanos>) -> RecordingSnapshot>,
         mut publish: impl FnMut(Data) -> Result<bool>,
     ) -> Result<bool> {
         // A frame already being copied at adoption must not become a new
@@ -1374,8 +1406,13 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
         let needs_bar = !self.bars.is_empty();
         let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
         let needs_day_extrema = self.desired.needs_day_extrema(|instance| admitted(Some(instance)));
+        let recording = self.recording.as_ref().filter(|recording| native_snapshot.is_some()
+            && recording.is_active()
+            && (publish_raw || needs_book || admitted(self.desired.quotes)
+                || admitted(self.desired.trade_ticks)
+                || self.desired.bars.values().any(|bar| admitted(Some(bar.instance)))));
         let mut raw = match MarketSnapshot::from_raw(
-            &mut input, instrument, publish_raw, needs_book, needs_trade, needs_day_extrema,
+            &mut input, instrument, publish_raw || recording.is_some(), needs_book, needs_trade, needs_day_extrema,
         ) {
             Ok(raw) => raw,
             Err(error) => {
@@ -1390,11 +1427,21 @@ impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
         let timed = TimedSnapshot::new(&raw, instrument);
         if publish_raw {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
-            let custom = input.into_tick(instrument.id, timestamp);
-            let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
+            let custom = Arc::new(input.into_tick(instrument.id, timestamp));
+            if let Some(recording) = recording {
+                recording.offer(custom.ts_init, RecordingEvent::Snapshot(
+                    RecordingSnapshot::shared(Arc::clone(&custom))
+                ));
+            }
+            let event = CustomData::new(custom, self.raw_type.clone());
             if !publish(Data::Custom(event))? {
                 return Ok(false);
             }
+        } else if let Some(recording) = recording && let Some(native_snapshot) = native_snapshot {
+            let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
+            recording.offer(input.ts_init, RecordingEvent::Snapshot(
+                native_snapshot(input, instrument.id, timestamp)
+            ));
         }
         let snapshot = match timed {
             Ok(snapshot) => snapshot,

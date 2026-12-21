@@ -1503,3 +1503,18 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 OpenCTP 原生 LiveNode 夹具受既有 SDK 兼容问题阻塞。全仓回归、新下载和柜台连接未执行。
 
 证据工具的离线回归中，Goldminer 发现 97 项，96 项通过、1 项跳过，日统计检查器 11 项通过。store 格式、布局及差异空白检查通过。
+
+### ctp-md-store 阶段 5：策略随录（2026-12-21）
+
+基线 `d3fd3b4`。宿主可把 `StrategyRecording` 的有界队列接到现有 CTP DataClient factory。MD worker 仅留存处于现有订阅准入范围的快照和同一生产路径收出的标准 Bar。队列首次溢出后关闭录制入口，后台提交已接纳的前缀并记录首个缺口。落盘失败由录制句柄返回，运行保留未封口。入口及停机顺序见 [ctp-md-store 设计](../design/ctp-md-store.md#55-策略宿主接入随录)。
+
+| 锁定依赖离线验证 | 实际结果 |
+| --- | --- |
+| Native LiveNode 与 Backtest | CTP、OpenCTP 各通过关闭随录、正常写入、消费者暂停至队列饱和、磁盘写入失败四案。每案策略收到三条原始快照及同一根收盘价 3100、成交量 2 手的 Bar。正常录制另核对两个合约各三条落盘快照和一根与策略完全相同的 Bar。写失败有日志，运行未封口 |
+| Adapter 准入、投影及分配 | 双 SDK 各通过准入和溢出 1 项、固定输入测量 1 项。未接纳的首帧未进入队列，溢出后策略继续收到全部已接纳投影。每个开关组合使用 2,048 个相同输入。仅 Quote 场景两侧均为零分配，含 CtpTick 场景两侧每组均为 24,576 次、2,224,128 字节，未发生重新分配 |
+| Writer 与历史 | 双 SDK 的缺口日志和未封口断言各通过 1 项，标准 Backtest 历史请求各通过 1 项 |
+| 无 SDK | store 集成测试 2 项通过，异常退出子进程入口由恢复用例调用，`cargo check --locked --offline --all-targets` 通过 |
+
+固定输入的 Debug 投影测量含分配计数器，不含 Core dispatcher 和实际磁盘。原厂 CTP 的开启前后 p99 分别为 Quote 39.731 → 43.256 微秒、含 CtpTick 64.053 → 64.080 微秒。OpenCTP 分别为 49.980 → 58.482 微秒、81.436 → 100.174 微秒。双 SDK 本地 LiveNode 每案只有三条策略 CtpTick 的接收延迟样本，可复核交付，样本量不足以估计生产尾延迟。
+
+OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测试构造签名并返回带 `stage5-fixture` 后缀的测试版本串。结果证明覆盖的 Adapter 路径，真实 TTS SDK、现有通用 C++ 夹具和柜台兼容性仍须独立验证。本机源码、构建及运行证据在 `test_data/local/evidence/validation/ctp-md-store-stage5/`。全仓回归、正式负载和柜台连接未执行。

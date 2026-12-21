@@ -9,7 +9,8 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -33,6 +34,7 @@ use nautilus_ctp::{
     },
     factories::CtpDataClientFactory,
     market_data::CtpTick,
+    recording::{RecordingEvent, RecordingSender, recording_channel},
 };
 use nautilus_live::{
     config::LiveExecutionEngineConfig,
@@ -48,6 +50,75 @@ use serde::Deserialize;
 use crate::{Recording, validate_bar_type};
 
 const CLIENT: &str = "CTP";
+
+/// Host-owned writer for a single strategy data client.
+/// Explicitly finish after the live node has stopped to seal a clean run.
+pub struct StrategyRecording {
+    sender: RecordingSender,
+    clean: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl StrategyRecording {
+    pub fn start(
+        root: &Path,
+        calendar: Arc<TradingCalendar>,
+        capacity: NonZeroUsize,
+    ) -> Result<Self> {
+        let root = root.to_owned();
+        let (sender, receiver) = recording_channel(capacity);
+        let clean = Arc::new(AtomicBool::new(false));
+        let worker_clean = clean.clone();
+        let (ready, started) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("ctp-md-store-strategy".into())
+            .spawn(move || {
+                let recording = Recording::start(&root, calendar)?;
+                ready
+                    .send(())
+                    .context("Strategy recording host stopped during startup")?;
+                write_events(recording, |timeout| {
+                    if receiver.is_stopped() {
+                        return Ok(match receiver.try_recv() {
+                            Ok(input) => Input::Adapter(input),
+                            Err(_) => Input::Finish {
+                                clean: worker_clean.load(Ordering::Acquire),
+                                dropped_at: receiver.first_dropped_at(),
+                            },
+                        });
+                    }
+                    receiver.recv_timeout(timeout).map(Input::Adapter)
+                })
+            })?;
+        if started.recv().is_err() {
+            join_worker(worker)?;
+            anyhow::bail!("Strategy recording writer exited during startup");
+        }
+        Ok(Self {
+            sender,
+            clean,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn sender(&self) -> RecordingSender {
+        self.sender.clone()
+    }
+
+    /// Drains the accepted queue and returns any background writer failure.
+    /// On a queue overflow this reports the first dropped observation.
+    pub fn finish(mut self, clean: bool) -> Result<()> {
+        self.clean.store(clean, Ordering::Release);
+        self.sender.stop();
+        join_worker(self.worker.take().expect("active recording worker"))
+    }
+}
+
+impl Drop for StrategyRecording {
+    fn drop(&mut self) {
+        self.sender.stop();
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,7 +202,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 ready
                     .send(())
                     .context("Recording host stopped during startup")?;
-                write_events(recording, receiver)
+                write_events(recording, |timeout| receiver.recv_timeout(timeout))
             })();
             if result.is_err() {
                 handle.stop();
@@ -159,7 +230,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let failure = ingress.failure.borrow_mut().take();
     let clean = node_result.is_ok() && failure.is_none();
     // The actor has stopped. Wait for the writer on shutdown only.
-    let _ = ingress.sender.send(Input::Finish(clean));
+    let _ = ingress.sender.send(Input::Finish {
+        clean,
+        dropped_at: None,
+    });
     join_worker(worker)?;
     node_result?;
     failure.map_or(Ok(()), |error| Err(anyhow::anyhow!(error)))
@@ -248,7 +322,11 @@ enum Input {
     Snapshot(CustomData),
     Bar(Bar),
     Socket(UnixNanos, bool),
-    Finish(bool),
+    Adapter(RecordingEvent),
+    Finish {
+        clean: bool,
+        dropped_at: Option<UnixNanos>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -327,11 +405,35 @@ impl DataActor for RecorderActor {
     }
 }
 
-fn write_events(mut recording: Recording, receiver: Receiver<Input>) -> Result<()> {
+fn write_events(
+    mut recording: Recording,
+    mut receive: impl FnMut(Duration) -> Result<Input, RecvTimeoutError>,
+) -> Result<()> {
+    let result = pump_events(&mut recording, &mut receive);
+    match result {
+        Ok((clean, dropped_at)) => {
+            if let Some(at) = dropped_at {
+                recording.recording_gap(at)?;
+                recording.finish(false)?;
+                anyhow::bail!("CTP strategy recording queue overflow at {at}");
+            }
+            recording.finish(clean)
+        }
+        Err(error) => {
+            let _ = recording.write_failed(&format!("{error:#}"));
+            Err(error)
+        }
+    }
+}
+
+fn pump_events(
+    recording: &mut Recording,
+    receive: &mut impl FnMut(Duration) -> Result<Input, RecvTimeoutError>,
+) -> Result<(bool, Option<UnixNanos>)> {
     let flush_interval = Duration::from_secs(1);
     let mut deadline = Instant::now() + flush_interval;
     loop {
-        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        match receive(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Definitions(definitions)) => recording.instruments(definitions)?,
             Ok(Input::Snapshot(data)) => {
                 let tick = data
@@ -343,13 +445,64 @@ fn write_events(mut recording: Recording, receiver: Receiver<Input>) -> Result<(
             }
             Ok(Input::Bar(bar)) => recording.bar(bar)?,
             Ok(Input::Socket(at, connected)) => recording.socket(at, connected)?,
-            Ok(Input::Finish(clean)) => return recording.finish(clean),
+            Ok(Input::Adapter(event)) => match event {
+                RecordingEvent::Definitions(definitions) => {
+                    recording.instruments(definitions.into_iter().map(Into::into).collect())?;
+                }
+                RecordingEvent::Snapshot(snapshot) => recording.snapshot(snapshot.into_tick())?,
+                RecordingEvent::Bar(bar) => {
+                    if validate_bar_type(bar.bar_type).is_ok() {
+                        recording.bar(bar)?;
+                    }
+                }
+                RecordingEvent::Socket { at, connected } => recording.socket(at, connected)?,
+            },
+            Ok(Input::Finish { clean, dropped_at }) => return Ok((clean, dropped_at)),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return recording.finish(false),
+            Err(RecvTimeoutError::Disconnected) => return Ok((false, None)),
         }
         if Instant::now() >= deadline {
             recording.flush()?;
             deadline = Instant::now() + flush_interval;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_records_the_first_queue_gap_and_keeps_the_run_unsealed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let calendar = Arc::new(TradingCalendar::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/trading-calendar"),
+        )?);
+        let at = UnixNanos::from(1_791_550_800_000_000_000);
+        let recording = Recording::start(root.path(), calendar)?;
+        let outcome = write_events(recording, |_| {
+            Ok(Input::Finish {
+                clean: true,
+                dropped_at: Some(at),
+            })
+        });
+        assert!(outcome.unwrap_err().to_string().contains("queue overflow"));
+        let run = fs::read_dir(root.path().join("runs"))?
+            .next()
+            .unwrap()?
+            .path();
+        assert!(!run.join("closed").exists());
+        let journal = fs::read_to_string(run.join("events.jsonl"))?;
+        let records = journal
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            records[1],
+            serde_json::json!({"event": "recording_gap", "at": at})
+        );
+        assert_eq!(records[2]["event"], "stopped");
+        assert_eq!(records[2]["clean"], false);
+        Ok(())
     }
 }

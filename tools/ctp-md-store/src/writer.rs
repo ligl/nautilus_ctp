@@ -55,11 +55,33 @@ pub struct Recording {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum RunEvent<'a> {
-    Started { at: UnixNanos },
-    Instruments { ids: Vec<InstrumentId> },
-    Socket { at: UnixNanos, connected: bool },
-    Stopped { at: UnixNanos, clean: bool },
-    Recovered { at: UnixNanos, run: &'a str },
+    Started {
+        at: UnixNanos,
+    },
+    Instruments {
+        ids: Vec<InstrumentId>,
+    },
+    Socket {
+        at: UnixNanos,
+        connected: bool,
+    },
+    Stopped {
+        at: UnixNanos,
+        clean: bool,
+    },
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    RecordingGap {
+        at: UnixNanos,
+    },
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    WriteFailed {
+        at: UnixNanos,
+        reason: &'a str,
+    },
+    Recovered {
+        at: UnixNanos,
+        run: &'a str,
+    },
 }
 
 impl Recording {
@@ -265,9 +287,26 @@ impl Recording {
         self.raw.flush()
     }
 
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    pub(crate) fn recording_gap(&mut self, at: UnixNanos) -> Result<()> {
+        event(&mut self.events, RunEvent::RecordingGap { at })
+    }
+
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    pub(crate) fn write_failed(&mut self, reason: &str) -> Result<()> {
+        event(
+            &mut self.events,
+            RunEvent::WriteFailed { at: now()?, reason },
+        )
+    }
+
     /// Finishes pending writes; unclean runs retain their coverage state.
     pub fn finish(mut self, clean: bool) -> Result<()> {
-        self.raw.close()?;
+        if let Err(error) = self.raw.close() {
+            #[cfg(any(feature = "ctp", feature = "openctp"))]
+            let _ = self.write_failed(&format!("{error:#}"));
+            return Err(error);
+        }
         event(&mut self.events, RunEvent::Stopped { at: now()?, clean })?;
         if clean {
             marker(&self.run_dir, "closed")?;

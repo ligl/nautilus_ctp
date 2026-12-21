@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ctp_md_store::record::StrategyRecording;
 use ctp_md_store::{Recording, Store, StoreHistory};
 use jiff::{Timestamp, tz};
 use nautilus_backtest::{
@@ -32,6 +33,7 @@ use nautilus_ctp::{
     factories::CtpDataClientFactory,
     instruments::{CtpInstrument, parse_shfe_future},
     market_data::CtpTick,
+    recording::{RecordingEvent, recording_channel},
     replay::CtpReplayDataClient,
 };
 use nautilus_data::client::DataClientAdapter;
@@ -41,7 +43,7 @@ use nautilus_live::{
     node::{LiveNode, LiveNodeHandle, NodeRunMode},
 };
 use nautilus_model::{
-    data::{Bar, BarType},
+    data::{Bar, BarType, CustomData},
     enums::{AccountType, BookType, OmsType},
     identifiers::ClientId,
     instruments::FuturesContract,
@@ -301,6 +303,7 @@ struct Evidence {
     history: BTreeMap<Request, (Vec<UnixNanos>, Option<String>)>,
     live: Vec<Bar>,
     warmup_before_live: bool,
+    live_snapshot_latency_ns: Vec<u64>,
 }
 
 impl Evidence {
@@ -473,6 +476,17 @@ impl DataActor for Probe {
         self.finish_if_ready();
         Ok(())
     }
+
+    fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if let Some(tick) = data.data.as_any().downcast_ref::<CtpTick>() {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            self.evidence
+                .borrow_mut()
+                .live_snapshot_latency_ns
+                .push(now.as_u64().saturating_sub(tick.ts_init.as_u64()));
+        }
+        Ok(())
+    }
 }
 
 #[test]
@@ -498,6 +512,38 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
     );
     let open = (get_atomic_clock_realtime().get_time_ns().as_u64() / SECOND + 9) * SECOND;
     let fixture = Fixture::new(path, open)?;
+    let scenario = std::env::var("CTP_FIXTURE_STRATEGY_RECORDING").unwrap_or_default();
+    let sidecar = path.join("strategy-recording");
+    let mut factory = CtpDataClientFactory::with_history_source(fixture.source.clone());
+    let mut recorder = None;
+    let mut stalled = None;
+    match scenario.as_str() {
+        "" => {}
+        "healthy" | "disk-error" => {
+            let handle = StrategyRecording::start(
+                &sidecar,
+                fixture.calendar.clone(),
+                NonZeroUsize::new(64).unwrap(),
+            )?;
+            if scenario == "disk-error" {
+                std::fs::create_dir_all(sidecar.join("catalog/data"))?;
+                std::fs::write(
+                    sidecar.join("catalog/data/bars"),
+                    b"fixture blocks Bar directory",
+                )?;
+            }
+            factory = factory.with_recording(handle.sender());
+            recorder = Some(handle);
+        }
+        "slow" => {
+            // Hold the consumer behind the complete strategy run. The queue can
+            // accept the prefix and must never wait for the consumer.
+            let (sender, receiver) = recording_channel(NonZeroUsize::new(3).unwrap());
+            factory = factory.with_recording(sender);
+            stalled = Some(receiver);
+        }
+        _ => anyhow::bail!("Unexpected fixture scenario"),
+    }
     let observed = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -533,9 +579,7 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                 })
                 .add_data_client_with_routing(
                     Some(CLIENT.into()),
-                    Box::new(CtpDataClientFactory::with_history_source(
-                        fixture.source.clone(),
-                    )),
+                    Box::new(factory),
                     Box::new(data),
                     routing,
                 )?
@@ -557,10 +601,67 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
             let result = evidence
                 .borrow()
                 .check(open)
-                .map(|()| evidence.borrow().live[0]);
+                .map(|()| {
+                    let evidence = evidence.borrow();
+                    assert_eq!(evidence.live_snapshot_latency_ns.len(), 3);
+                    println!(
+                        "STRATEGY_RECORDING scenario={scenario:?} raw_delivery_ns={:?} live_bar_qty={} live_bar_close={}",
+                        evidence.live_snapshot_latency_ns, evidence.live[0].volume, evidence.live[0].close
+                    );
+                    evidence.live[0]
+                });
             node.dispose();
             result
         })?;
+    if let Some(stalled) = stalled {
+        assert!(stalled.first_dropped_at().is_some());
+        assert!(matches!(
+            stalled.try_recv()?,
+            RecordingEvent::Definitions(_)
+        ));
+        assert!(matches!(
+            stalled.try_recv()?,
+            RecordingEvent::Socket {
+                connected: true,
+                ..
+            }
+        ));
+        assert!(matches!(stalled.try_recv()?, RecordingEvent::Snapshot(_)));
+        assert!(stalled.try_recv().is_err());
+    }
+    if let Some(recorder) = recorder {
+        let result = recorder.finish(true);
+        let run = fs::read_dir(sidecar.join("runs"))?.next().unwrap()?.path();
+        let journal = fs::read_to_string(run.join("events.jsonl"))?;
+        if scenario == "disk-error" {
+            assert!(result.is_err(), "expected a background write error");
+            assert!(!run.join("closed").exists());
+            assert!(journal.contains("\"event\":\"write_failed\""), "{journal}");
+        } else {
+            result?;
+            assert!(run.join("closed").exists());
+            assert!(journal.contains("\"event\":\"socket\""));
+            let mut store = Store::open(&sidecar)?;
+            for instrument in &fixture.instruments {
+                let rows = store.snapshots(
+                    instrument.id,
+                    (open - 2 * SECOND).into(),
+                    (open + 7 * SECOND).into(),
+                )?;
+                assert_eq!(rows.len(), 3, "{}", instrument.id);
+                assert!(rows.iter().all(|row| row.tick.exchange_timestamp.is_some()));
+            }
+            assert_eq!(
+                store.bars(
+                    observed.bar_type,
+                    observed.ts_event,
+                    observed.ts_event,
+                    observed.ts_init
+                )?,
+                [observed]
+            );
+        }
+    }
     fixture.record_next_bar(observed)?;
     std::thread::spawn(move || fixture.backtest())
         .join()

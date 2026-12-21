@@ -3356,6 +3356,144 @@ fn worker_test_frame<Receipt>(day: &str, time: &str, volume: i32, at: Receipt) -
     raw
 }
 
+#[test]
+fn recording_queue_preserves_subscription_admission_and_projection() {
+    use std::{num::NonZeroUsize, time::Instant};
+    use super::recording::recording_channel;
+
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let adopted = Instant::now();
+    for raw_subscription in [false, true] {
+        let mut market = InstrumentData::new(instrument(), MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_quotes(true).unwrap();
+        desired.set_raw(raw_subscription).unwrap();
+        market.configure(desired, adopted);
+        let (sender, receiver) = recording_channel(NonZeroUsize::new(2).unwrap());
+        market.recording = Some(sender);
+
+        let mut counts = [0, 0];
+        let mut dropped = None;
+        for index in 0..=5 {
+            let at = adopted + Duration::from_nanos(index as u64);
+            let mut input = worker_test_frame("20261008", "09:00:01", index, at);
+            input.bids[0].volume += index;
+            if index == 3 {
+                dropped = Some(input.ts_init);
+            }
+            assert!(market.process_frame_with_recording(input, Some(RecordingSnapshot::native), |data| {
+                match data {
+                    Data::Quote(_) => counts[0] += 1,
+                    Data::Custom(_) => counts[1] += 1,
+                    _ => panic!("unexpected output"),
+                }
+                Ok(true)
+            }).unwrap());
+        }
+        assert_eq!(counts, [5, if raw_subscription { 5 } else { 0 }]);
+        assert_eq!(receiver.first_dropped_at(), dropped);
+        for volume in [1, 2] {
+            let RecordingEvent::Snapshot(snapshot) = receiver.try_recv().unwrap() else {
+                panic!("expected an admitted snapshot");
+            };
+            let tick = snapshot.into_tick();
+            assert_eq!(tick.volume, volume);
+            assert_eq!(tick.action_day, "20261008");
+            assert!(tick.exchange_timestamp.is_some());
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
+#[ignore = "fixed-input recording publication latency and allocation measurement"]
+fn benchmark_strategy_recording_projection() {
+    use std::{num::NonZeroUsize, time::Instant};
+    use super::recording::recording_channel;
+    const FRAMES: usize = 2048;
+
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    for raw_subscription in [false, true] {
+        #[cfg(feature = "hotpath-alloc")]
+        let mut baseline = None;
+        for enabled in [false, true] {
+            let mut market = InstrumentData::new(instrument(), MarketCalendar::Borrowed(exchange));
+            let mut desired = Subscriptions::default();
+            desired.set_quotes(true).unwrap();
+            desired.set_raw(raw_subscription).unwrap();
+            let adopted = Instant::now();
+            market.configure(desired, adopted);
+            let (sender, receiver) = recording_channel(NonZeroUsize::new(8).unwrap());
+            if enabled {
+                market.recording = Some(sender);
+            }
+            let input = |index: usize| {
+                let mut input = worker_test_frame(
+                    "20261008", "09:00:01", index as i32,
+                    adopted + Duration::from_nanos(index as u64 + 1),
+                );
+                input.bids[0].volume += (index % 2) as i32;
+                input
+            };
+            let mut warm = |data| {
+                std::hint::black_box(data);
+                Ok(true)
+            };
+            market.process_frame_with_recording(input(0), Some(RecordingSnapshot::native), &mut warm).unwrap();
+            if enabled {
+                let _ = receiver.try_recv().unwrap();
+            }
+            let inputs = (1..=FRAMES).map(input).collect::<Vec<_>>();
+            let mut outputs = [0, 0];
+            let mut timings = Vec::with_capacity(FRAMES);
+            #[cfg(feature = "hotpath-alloc")]
+            let mut allocations = crate::hotpath_alloc::Counts::default();
+            for input in inputs {
+                let run = || market.process_frame_with_recording(input, Some(RecordingSnapshot::native), |data| {
+                    match std::hint::black_box(data) {
+                        Data::Quote(_) => outputs[0] += 1,
+                        Data::Custom(_) => outputs[1] += 1,
+                        _ => panic!("unexpected output"),
+                    }
+                    Ok(true)
+                }).unwrap();
+                let start = Instant::now();
+                #[cfg(feature = "hotpath-alloc")]
+                {
+                    let (accepted, counts) = crate::hotpath_alloc::measure(run);
+                    assert!(accepted);
+                    allocations.add(counts);
+                }
+                #[cfg(not(feature = "hotpath-alloc"))]
+                assert!(run());
+                timings.push(start.elapsed().as_nanos());
+                if enabled {
+                    assert!(matches!(receiver.try_recv().unwrap(), RecordingEvent::Snapshot(_)));
+                }
+            }
+            assert_eq!(outputs, [FRAMES, if raw_subscription { FRAMES } else { 0 }]);
+            assert!(receiver.first_dropped_at().is_none());
+            timings.sort_unstable();
+            println!("RECORDING_PROJECTION raw={raw_subscription} enabled={enabled} samples={FRAMES} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                timings[FRAMES / 2], timings[FRAMES * 95 / 100], timings[FRAMES * 99 / 100], timings[FRAMES - 1]);
+            #[cfg(feature = "hotpath-alloc")]
+            {
+                println!("RECORDING_ALLOC raw={raw_subscription} enabled={enabled} counts={}", serde_json::to_string(&allocations).unwrap());
+                if enabled {
+                    let baseline: crate::hotpath_alloc::Counts = baseline.unwrap();
+                    assert_eq!(allocations.alloc_calls, baseline.alloc_calls);
+                    assert_eq!(allocations.alloc_bytes, baseline.alloc_bytes);
+                    assert_eq!(allocations.realloc_calls, baseline.realloc_calls);
+                } else {
+                    baseline = Some(allocations);
+                }
+            }
+        }
+    }
+}
+
 // Exercise the production projection state across repeated subscription
 // generation changes and the same disconnect boundary used by run_md.
 // This is synthetic; it does not establish native SDK failover behavior.
