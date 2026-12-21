@@ -170,6 +170,8 @@ impl Fixture {
                 writer.bar(bar(fixture.kind(index), end, end + 2 * SECOND))?;
             }
         }
+        let close = open - DAY - 120 * SECOND;
+        writer.bar(bar(daily(fixture.kind(0)), close, close + 2 * SECOND))?;
         writer.finish(true)?;
         Ok(fixture)
     }
@@ -285,6 +287,13 @@ enum Request {
     Warmup,
     Gap,
     Shortfall,
+    Daily,
+}
+
+fn daily(kind: BarType) -> BarType {
+    format!("{}-1-DAY-LAST-EXTERNAL", kind.instrument_id())
+        .parse()
+        .unwrap()
 }
 
 #[derive(Debug, Default)]
@@ -298,7 +307,7 @@ impl Evidence {
     fn check(&self, open: u64) -> Result<()> {
         let ends =
             |offsets: [u64; 2]| offsets.map(|offset| UnixNanos::from(open - DAY - offset * SECOND));
-        assert_eq!(self.history.len(), 3, "{self:?}");
+        assert_eq!(self.history.len(), 4, "{self:?}");
         let (warmup, failure) = &self.history[&Request::Warmup];
         assert_eq!(warmup, &ends([300, 240]));
         assert_eq!(failure, &None);
@@ -308,6 +317,10 @@ impl Evidence {
         let (shortfall, failure) = &self.history[&Request::Shortfall];
         assert_eq!(shortfall, &ends([300, 180]));
         assert!(failure.as_ref().unwrap().contains("2 of 3"));
+        assert_eq!(
+            self.history[&Request::Daily],
+            (vec![UnixNanos::from(open - DAY - 120 * SECOND)], None)
+        );
         assert_eq!(
             self.live.iter().map(|bar| bar.ts_event).collect::<Vec<_>>(),
             [UnixNanos::from(open + 7 * SECOND)]
@@ -334,7 +347,7 @@ nautilus_actor!(Probe);
 impl Probe {
     fn finish_if_ready(&self) {
         let evidence = self.evidence.borrow();
-        if evidence.history.len() == 3
+        if evidence.history.len() == 4
             && evidence.live.len() == 1
             && let Some(handle) = &self.handle
         {
@@ -383,10 +396,19 @@ impl DataActor for Probe {
             client,
             None,
         )?;
+        let daily = self.request_bars(
+            daily(self.kinds[0]),
+            Some(at(120)?),
+            Some(at(120)?),
+            None,
+            client,
+            None,
+        )?;
         self.expected.extend([
             (warmup, Request::Warmup),
             (gap, Request::Gap),
             (shortfall, Request::Shortfall),
+            (daily, Request::Daily),
         ]);
         Ok(())
     }

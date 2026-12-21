@@ -5,16 +5,12 @@ use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
     exchange::split_future_id,
-    history_source::{BarHistoryQuery, BarHistoryResult, BarHistorySource, first_missing_minute},
+    history_source::{BarHistoryQuery, BarHistoryResult, BarHistorySource, bar_window_ends},
 };
-use nautilus_model::{
-    data::{Bar, NautilusDataType},
-    enums::{BarAggregation, PriceType},
-    instruments::InstrumentAny,
-};
+use nautilus_model::data::{Bar, NautilusDataType};
 use nautilus_persistence::backend::parquet::paths::parse_filename_timestamps;
 
-use crate::{Store, publish};
+use crate::{Store, publish, validate_bar_type};
 
 const MAX_ROWS: usize = 4096;
 const FILE_BATCH_SIZE: usize = 64;
@@ -32,7 +28,7 @@ impl StoreHistory {
 
     fn coverage(
         &self,
-        store: &Store,
+        store: &mut Store,
         query: BarHistoryQuery,
         bars: &[Bar],
     ) -> Result<Option<String>> {
@@ -60,22 +56,18 @@ impl StoreHistory {
             query.end
         };
         let instrument = query.bar_type.instrument_id();
-        let definition = store
-            .catalog
-            .query_instruments(Some(&[instrument.to_string()]))?
-            .into_iter()
-            .find_map(|item| match item {
-                InstrumentAny::FuturesContract(item) if item.id == instrument => Some(item),
-                _ => None,
-            })
-            .context("CTP store has no recorded futures definition for coverage")?;
+        let definition = store.future(instrument)?;
         let exchange = self
             .calendar
             .exchange(split_future_id(&instrument)?.1)
             .context("CTP store has no calendar for the requested exchange")?;
-        let product = definition.underlying.to_ascii_uppercase();
-        Ok(first_missing_minute(exchange, &product, start, end, bars)?
-            .map(|missing| format!("CTP history coverage is unverified at {missing}")))
+        let missing = bar_window_ends(exchange, &definition, query.bar_type, start, end)?
+            .into_iter()
+            .find(|window| {
+                bars.binary_search_by_key(window, |bar| bar.ts_event)
+                    .is_err()
+            });
+        Ok(missing.map(|missing| format!("CTP history coverage is unverified at {missing}")))
     }
 
     fn select(
@@ -171,15 +163,7 @@ impl StoreHistory {
 
 impl BarHistorySource for StoreHistory {
     fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult> {
-        let spec = query.bar_type.spec();
-        ensure!(
-            query.bar_type.is_standard()
-                && query.bar_type.is_externally_aggregated()
-                && spec.step.get() == 1
-                && spec.aggregation == BarAggregation::Minute
-                && spec.price_type == PriceType::Last,
-            "CTP store currently provides standard external one-minute LAST Bars"
-        );
+        validate_bar_type(query.bar_type)?;
         ensure!(
             (query.start.is_some() || query.limit.is_some())
                 && query.start.is_none_or(|start| start <= query.end)
@@ -196,7 +180,7 @@ impl BarHistorySource for StoreHistory {
             query.available_at,
         )?;
         let bars = Self::select(&mut store, query, &overlay)?;
-        let incomplete = match self.coverage(&store, query, &bars) {
+        let incomplete = match self.coverage(&mut store, query, &bars) {
             Ok(outcome) => outcome,
             Err(error) => Some(format!("CTP history coverage is unverified: {error:#}")),
         };

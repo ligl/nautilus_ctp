@@ -105,6 +105,10 @@ impl CalendarWindow {
         (self.first_day..=self.last_day).contains(&day)
     }
 
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+
     pub(super) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
         let index = self
             .segments

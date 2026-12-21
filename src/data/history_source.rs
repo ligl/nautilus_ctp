@@ -5,10 +5,13 @@ use std::num::NonZeroUsize;
 use anyhow::{Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::data::{Bar, BarType};
+use nautilus_model::instruments::FuturesContract;
 
-use crate::calendar::ExchangeCalendar;
+use crate::calendar::{ExchangeCalendar, TradingSession};
 
 use super::bar_schedule::{BarDayPlan, MINUTE};
+use super::bars::{BarPeriod, period};
+use super::periods::CalendarWindow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BarHistoryQuery {
@@ -28,6 +31,75 @@ pub struct BarHistoryResult {
 
 pub trait BarHistorySource: Send + Sync + 'static {
     fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult>;
+}
+
+/// Returns the producer's planned window labels in the inclusive range.
+/// A planned window does not establish that a Bar was observed or finalized.
+pub fn bar_window_ends(
+    calendar: &ExchangeCalendar,
+    instrument: &FuturesContract,
+    kind: BarType,
+    start: UnixNanos,
+    end: UnixNanos,
+) -> Result<Vec<UnixNanos>> {
+    ensure!(start <= end, "Invalid CTP history range");
+    let product = instrument.underlying.to_ascii_uppercase();
+    let period = period(kind, instrument.id)?;
+    let mut windows = Vec::new();
+    for day in calendar.trading_days_with_phases(&product, start, end)? {
+        match period {
+            BarPeriod::Intraday(width) => {
+                let plan = BarDayPlan::new(calendar.sessions(&product, day)?)?;
+                windows.extend(
+                    plan.window_ends(width)
+                        .map(UnixNanos::from)
+                        .filter(|window| (start..=end).contains(window)),
+                );
+            }
+            BarPeriod::Calendar(period) => {
+                let window = CalendarWindow::new(period, day, calendar, &product, instrument)?;
+                let close = UnixNanos::from(window.end());
+                if (start..=end).contains(&close) && windows.last() != Some(&close) {
+                    windows.push(close);
+                }
+            }
+        }
+    }
+    Ok(windows)
+}
+
+/// Projects a source coordinate onto its intraday window label.
+pub fn intraday_bar_end_at(
+    kind: BarType,
+    phases: &[TradingSession],
+    timestamp: UnixNanos,
+) -> Result<Option<UnixNanos>> {
+    let BarPeriod::Intraday(width) = period(kind, kind.instrument_id())? else {
+        return Ok(None);
+    };
+    let phase = phases
+        .iter()
+        .find(|phase| phase.contains(timestamp))
+        .or_else(|| {
+            phases
+                .iter()
+                .find(|phase| phase.is_continuous() && phase.end == timestamp)
+        });
+    let Some(phase) = phase else {
+        return Ok(None);
+    };
+    let plan = BarDayPlan::new(phases)?;
+    Ok(plan
+        .session_for_phase(phase)
+        .and_then(|(session, auction)| {
+            let coordinate = if auction {
+                session.start
+            } else {
+                timestamp.as_u64()
+            };
+            plan.window(session, coordinate, width)
+                .map(|window| window.end.into())
+        }))
 }
 
 /// Finds the first planned minute end without a visible Bar. Market recesses

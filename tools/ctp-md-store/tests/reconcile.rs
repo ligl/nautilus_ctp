@@ -54,6 +54,58 @@ fn visible(store: &mut Store, kind: BarType, cutoff: UnixNanos) -> Result<Vec<Ba
 }
 
 #[test]
+fn history_coverage_follows_each_period_across_the_recess() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let calendar = calendar();
+    let (first, _) = instruments();
+    let mut writer = Recording::start(root.path(), calendar.clone())?;
+    writer.instruments(vec![first.clone().into()])?;
+    let minute = |local: &str| -> Result<UnixNanos> {
+        Ok(u64::try_from(local.parse::<Timestamp>()?.as_nanosecond())?.into())
+    };
+    let source = StoreHistory::new(root.path().to_owned(), calendar);
+    for (period, prior, missing, next) in [
+        ("1-MINUTE", "10:15", "10:31", "10:32"),
+        ("5-MINUTE", "10:15", "10:35", "10:40"),
+        ("15-MINUTE", "10:15", "10:45", "11:00"),
+        ("30-MINUTE", "10:00", "10:45", "11:15"),
+        ("1-HOUR", "10:00", "11:15", "14:15"),
+    ] {
+        let at = |time| minute(&format!("2026-10-12T{time}:00+08:00"));
+        let (prior, missing, next) = (at(prior)?, at(missing)?, at(next)?);
+        let kind: BarType = format!("{}-{period}-LAST-EXTERNAL", first.id).parse()?;
+        for end in [prior, next] {
+            let mut row = bar(&first, end.as_u64(), end.as_u64() + 2 * SECOND);
+            row.bar_type = kind;
+            writer.bar(row)?;
+        }
+        let result = source.bars(BarHistoryQuery {
+            bar_type: kind,
+            start: Some(prior),
+            end: next,
+            limit: None,
+            available_at: now()?,
+        })?;
+        assert_eq!(
+            result
+                .bars
+                .iter()
+                .map(|bar| bar.ts_event)
+                .collect::<Vec<_>>(),
+            [prior, next],
+            "{period}"
+        );
+        assert_eq!(
+            result.incomplete,
+            Some(format!("CTP history coverage is unverified at {missing}")),
+            "{period}"
+        );
+    }
+    writer.finish(true)?;
+    Ok(())
+}
+
+#[test]
 fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path();
@@ -148,6 +200,50 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     assert_eq!(
         visible(&mut store, kind, previous_cutoff)?,
         [old, unrelated]
+    );
+
+    let five_minute: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", first.id).parse()?;
+    let rebuilt = serde_json::to_value(reconcile(
+        path,
+        calendar.clone(),
+        Scope {
+            bar_type: Some(five_minute),
+            ..scope.clone()
+        },
+        reference(true),
+    )?)?;
+    assert_eq!(rebuilt["status"], "rebuilt", "{rebuilt:#}");
+    assert_eq!(rebuilt["inserted"], 1);
+    let five_end = (NIGHT + 300 * SECOND).into();
+    let five = store.bars(five_minute, five_end, five_end, now()?)?;
+    assert_eq!(five.len(), 1);
+    assert_eq!(five[0].volume, Quantity::from(2));
+    assert_eq!(visible(&mut store, kind, now()?)?, current);
+
+    let hourly: BarType = format!("{}-1-HOUR-LAST-EXTERNAL", first.id).parse()?;
+    let recess = NIGHT + 130 * 60 * SECOND;
+    let hourly_reference = Reference {
+        end: recess.into(),
+        ..reference(true)
+    };
+    let hourly_report = serde_json::to_value(reconcile(
+        path,
+        calendar.clone(),
+        Scope {
+            bar_type: Some(hourly),
+            session: Some((timestamp(from), timestamp(recess))),
+            ..scope.clone()
+        },
+        hourly_reference,
+    )?)?;
+    assert_eq!(
+        hourly_report["status"], "rebuild_incomplete",
+        "{hourly_report:#}"
+    );
+    assert_eq!(hourly_report["inserted"], 1);
+    assert_eq!(
+        hourly_report["unresolved_windows"],
+        json!([UnixNanos::from(NIGHT + 120 * 60 * SECOND)])
     );
 
     // Move the durable commit back to pending and leave only its first

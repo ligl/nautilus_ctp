@@ -11,19 +11,21 @@ use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::{TradingCalendar, TradingSession},
     exchange::split_future_id,
-    history_source::first_missing_minute,
+    history_source::{bar_window_ends, intraday_bar_end_at},
     replay::{CtpBarClosePolicy, CtpReplayDataClient},
 };
 use nautilus_model::{
     data::{Bar, BarType, Data},
+    enums::BarAggregation,
     identifiers::{ClientId, InstrumentId},
-    instruments::{FuturesContract, InstrumentAny},
+    instruments::FuturesContract,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     RecordedTick, Store,
     publish::{self, Change},
+    validate_bar_type,
 };
 
 /// Offline comparison coordinates. Third-party time and field normalization
@@ -52,6 +54,7 @@ pub struct ReferenceTick {
 
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
+    pub bar_type: Option<BarType>,
     pub trading_day: Option<Date>,
     pub session: Option<(Timestamp, Timestamp)>,
     pub not_before: Option<Timestamp>,
@@ -134,18 +137,7 @@ fn run(
         !reference.source.trim().is_empty() && !reference.evidence.trim().is_empty(),
         "Tick reference requires the source and normalization evidence"
     );
-    let future = store
-        .catalog
-        .query_instruments(Some(&[reference.instrument.to_string()]))?
-        .into_iter()
-        .filter_map(|definition| match definition {
-            InstrumentAny::FuturesContract(future) if future.id == reference.instrument => {
-                Some(future)
-            }
-            _ => None,
-        })
-        .max_by_key(|future| future.ts_init)
-        .context("Missing recorded CTP futures definition")?;
+    let future = store.future(reference.instrument)?;
     let exchange = split_future_id(&future.id)?.1;
     let timeline = calendar
         .exchange(exchange)
@@ -191,7 +183,15 @@ fn run(
                 .any(|phase| phase.start < end && start < phase.end),
         "Invalid CTP reconciliation session for {day}"
     );
-    let kind: BarType = format!("{}-1-MINUTE-LAST-EXTERNAL", future.id).parse()?;
+    let kind = match scope.bar_type {
+        Some(kind) => kind,
+        None => format!("{}-1-MINUTE-LAST-EXTERNAL", future.id).parse()?,
+    };
+    ensure!(
+        kind.instrument_id() == future.id,
+        "Bar and Tick reference instruments differ"
+    );
+    validate_bar_type(kind)?;
     let mut report = Report {
         trading_day: day,
         bar_type: kind,
@@ -282,7 +282,28 @@ fn run(
     // Recovery markers record what the host observed, not the exact native
     // admission boundary. Do not use a replay over an ambiguous disconnect
     // as authority to replace Bars from the live producer.
-    let replay_until = UnixNanos::from(end.as_u64().saturating_add(policy.max_delay_ns()));
+    let lower = start.max(report.differences[0].timestamp);
+    let planned = bar_window_ends(timeline, &future, kind, lower, close)?;
+    let requested_end = if kind.spec().aggregation == BarAggregation::Day {
+        Some(close)
+    } else {
+        scoped_window_end(kind, phases, end)?
+    };
+    let last_difference = report
+        .differences
+        .last()
+        .expect("Tick differences")
+        .timestamp;
+    let affected_end = intraday_bar_end_at(kind, phases, last_difference)?;
+    let Some(upper) = requested_end
+        .max(affected_end)
+        .filter(|upper| lower <= *upper)
+    else {
+        report.status = Status::RebuildIncomplete;
+        report.reason = Some("The compared Tick difference is outside a planned Bar window".into());
+        return record_report(&mut store, report);
+    };
+    let replay_until = UnixNanos::from(upper.as_u64().saturating_add(policy.max_delay_ns()));
     let ticks = ticks
         .into_iter()
         .take_while(|row| row.tick.ts_init <= replay_until)
@@ -304,18 +325,15 @@ fn run(
             return record_report(&mut store, report);
         }
     };
-    let lower = start.max(report.differences[0].timestamp);
-    let from_window = UnixNanos::from(start.as_u64().saturating_add(1)).max(lower);
-    let missing = first_missing_minute(timeline, &product, from_window, end, &rebuilt)?;
     let _writer = publish::write_lock(root)?;
     publish::recover(root)?;
-    let previous = store.bars(kind, lower, end, publish::now()?)?;
+    let previous = store.bars(kind, lower, upper, publish::now()?)?;
     let by_end: BTreeMap<_, _> = previous.iter().map(|bar| (bar.ts_event, *bar)).collect();
     let mut changes = Vec::new();
     let mut rebuilt_ends = std::collections::BTreeSet::new();
     for bar in rebuilt
         .into_iter()
-        .filter(|bar| lower <= bar.ts_event && start < bar.ts_event && bar.ts_event <= end)
+        .filter(|bar| lower <= bar.ts_event && start < bar.ts_event && bar.ts_event <= upper)
     {
         ensure!(
             rebuilt_ends.insert(bar.ts_event),
@@ -334,17 +352,14 @@ fn run(
             }
         }
     }
-    report.unresolved_windows = previous
-        .iter()
-        .filter(|bar| start < bar.ts_event && !rebuilt_ends.contains(&bar.ts_event))
-        .map(|bar| bar.ts_event)
+    report.unresolved_windows = planned
+        .into_iter()
+        .take_while(|window| *window <= upper)
+        .chain(previous.iter().map(|bar| bar.ts_event))
+        .filter(|window| start < *window && !rebuilt_ends.contains(window))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect();
-    if let Some(missing) = missing
-        && !report.unresolved_windows.contains(&missing)
-    {
-        report.unresolved_windows.push(missing);
-        report.unresolved_windows.sort_unstable();
-    }
     report.status = if rebuilt_ends.is_empty() || !report.unresolved_windows.is_empty() {
         report.reason = Some("The Adapter replay did not establish every affected window".into());
         Status::RebuildIncomplete
@@ -384,6 +399,27 @@ fn contains(phases: &[TradingSession], time: UnixNanos, start: UnixNanos, end: U
         && phases
             .iter()
             .any(|phase| phase.start <= time && time <= phase.end)
+}
+
+fn scoped_window_end(
+    kind: BarType,
+    phases: &[TradingSession],
+    end: UnixNanos,
+) -> Result<Option<UnixNanos>> {
+    let inside = (end.as_u64() - 1).into();
+    if let Some(window) = intraday_bar_end_at(kind, phases, inside)? {
+        return Ok(Some(window));
+    }
+    // When the comparison ends during a recess, finish the window that
+    // contains the preceding close, including a window spanning the recess.
+    if let Some(phase) = phases
+        .iter()
+        .rev()
+        .find(|phase| phase.is_continuous() && phase.end <= end)
+    {
+        return intraday_bar_end_at(kind, phases, phase.end);
+    }
+    Ok(None)
 }
 
 fn groups(rows: &[ReferenceTick]) -> BTreeMap<UnixNanos, Vec<ReferenceTick>> {

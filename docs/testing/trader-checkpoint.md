@@ -1485,3 +1485,21 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 双 SDK 定向用例使用 `cargo rustc --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features <ctp|openctp> --test <reconcile|store|history> -- -C link-arg=-Wl,--strip-debug` 构建后运行。无 SDK 使用 `cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --test store`。store crate 的格式、仓库布局、差异空白和本机证据哈希核验通过。证据在 `test_data/local/evidence/validation/ctp-md-store-stage3/`。
 
 移除用例以独立夹具验证存储操作；参考源独有 Tick 或原生回放缺窗仍不足以判定原 Bar 应移除。OpenCTP 原生 LiveNode 夹具受已有 SDK 兼容问题阻塞。全仓回归、第三方实样和真实柜台测试未执行。多周期聚合与第三方实样资格在阶段 4 验收。
+
+### ctp-md-store 阶段 4：多周期接入与实样复核（2026-12-21）
+
+基线 `93ebf37`。独立录制可以配置标准 BarType，盘后对账可逐序列选择周期。store 复用 Adapter 交易时段计划，在历史请求中按对应周期报告缺窗，对账回放可跨过比较区间末端收完受影响的长窗口。日线以 Adapter 的标准收线规则入库，与结算最终值分开。参见 [ctp-md-store 设计](../design/ctp-md-store.md)。
+
+| 锁定依赖离线验证 | 实际结果 |
+| --- | --- |
+| `reconcile` | CTP 和 OpenCTP 各 2 项通过。检查 `1m`、`5m`、`15m`、`30m`、`1-HOUR` 跨休市标签和缺窗。验证两分钟对照范围可重算其所在的五分钟 Bar，保持已有一分钟序列，以及夜盘后休市不把次日日盘纳入小时线修正范围。阶段 3 中断恢复用例继续覆盖 |
+| `history` | CTP 和 OpenCTP 各 1 项标准 Backtest 消费用例通过，验证标准 `1d` 响应和已有 `1m` 预热。原厂 CTP 本地 SDK 夹具另通过 LiveNode 和 Backtest 对同一 Catalog 的标准请求 |
+| `store` | CTP 和 OpenCTP 各 3 项通过，无 SDK 2 项通过。异常退出的子进程入口由恢复用例调用 |
+
+本机证据目录 `test_data/local/evidence/validation/ctp-md-store-stage4/`。双 SDK 集成测试沿用阶段 3 的锁定离线构建方式。第三方样本使用现有 `compare_snapshots.py` 离线审计。2026-12-16 RB2701 日盘 13:30–15:00 的 GM 源标签减 500 毫秒后，双方 7,899 条和 7,899 个时间组全部匹配，退出 0。2026-12-17 业务日的夜盘样本套用同一规则，原生 10,858 条、GM 10,860 条，1,274 对有字段或标签差异，退出 1。日盘结果只支持该合约和该段已观察数据的对照，两个样本的连续覆盖均为 `NOT_ESTABLISHED`。
+
+用已归档的上期所 2026-12-16 日统计独立复核 RB2701、RB2709。首次同时出现收盘价及结算价的帧分别于收盘后 46.301 秒及 46.554 秒接收，各自八项数值与官方参考一致，末帧也一致。原始帧 `ExchangeID` 为空，严格对照仍为 `IDENTITY_UNVERIFIED`。该事实晚于 Adapter 收线预算，日线结算最终性仍为 `NOT_ESTABLISHED`。周线入库所需的完整交易周和已确认最终日线证据待补。
+
+OpenCTP 原生 LiveNode 夹具受既有 SDK 兼容问题阻塞。全仓回归、新下载和柜台连接未执行。
+
+证据工具的离线回归中，Goldminer 发现 97 项，96 项通过、1 项跳过，日统计检查器 11 项通过。store 格式、布局及差异空白检查通过。

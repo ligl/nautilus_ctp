@@ -25,9 +25,26 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{Bar, BarType},
+    enums::{BarAggregation, PriceType},
     identifiers::InstrumentId,
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
+
+fn validate_bar_type(kind: BarType) -> Result<()> {
+    let spec = kind.spec();
+    ensure!(
+        kind.is_standard()
+            && kind.is_externally_aggregated()
+            && spec.price_type == PriceType::Last
+            && matches!(
+                (spec.aggregation, spec.step.get()),
+                (BarAggregation::Minute, 1 | 5 | 15 | 30)
+                    | (BarAggregation::Hour | BarAggregation::Day, 1)
+            ),
+        "CTP store requires an external LAST Bar with period 1m, 5m, 15m, 30m, 60m or 1d"
+    );
+    Ok(())
+}
 
 /// Reads the store's current data. A successful read does not establish coverage.
 pub struct Store {
@@ -46,6 +63,24 @@ impl Store {
                 .uri(path.to_str().context("Catalog path must be UTF-8")?)
                 .build()?,
         })
+    }
+
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    fn future(
+        &mut self,
+        instrument: InstrumentId,
+    ) -> Result<nautilus_model::instruments::FuturesContract> {
+        use nautilus_model::instruments::InstrumentAny;
+
+        self.catalog
+            .query_instruments(Some(&[instrument.to_string()]))?
+            .into_iter()
+            .filter_map(|definition| match definition {
+                InstrumentAny::FuturesContract(future) if future.id == instrument => Some(future),
+                _ => None,
+            })
+            .max_by_key(|future| future.ts_init)
+            .with_context(|| format!("Missing recorded CTP futures definition for {instrument}"))
     }
 
     /// Returns the committed bars with window ends in the inclusive range.

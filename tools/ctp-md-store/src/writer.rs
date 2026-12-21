@@ -16,7 +16,6 @@ use nautilus_ctp::{
 };
 use nautilus_model::{
     data::{Bar, BarType, NautilusDataType},
-    enums::{BarAggregation, PriceType},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -34,7 +33,7 @@ use serde::Serialize;
 use crate::{
     RecordedTick, Store,
     publish::{self, now},
-    snapshot,
+    snapshot, validate_bar_type,
 };
 
 /// Single-writer recording run. A host should drive this on its writer thread.
@@ -201,19 +200,13 @@ impl Recording {
         Ok(())
     }
 
-    /// Writes a finalized standard minute Bar from the existing CTP producer.
+    /// Writes a standard Bar closed by the existing CTP producer.
     pub fn bar(&mut self, mut bar: Bar) -> Result<()> {
         let kind = bar.bar_type;
-        let spec = kind.spec();
+        validate_bar_type(kind)?;
         ensure!(
-            kind.is_standard()
-                && kind.is_externally_aggregated()
-                && spec.step.get() == 1
-                && spec.aggregation == BarAggregation::Minute
-                && spec.price_type == PriceType::Last
-                && self.products.contains_key(&kind.instrument_id())
-                && bar.ts_event <= bar.ts_init,
-            "Invalid recorded minute Bar {kind} at {}",
+            self.products.contains_key(&kind.instrument_id()) && bar.ts_event <= bar.ts_init,
+            "Invalid recorded Bar {kind} at {}",
             bar.ts_event
         );
         let _writer = publish::write_lock(&self.store.root)?;

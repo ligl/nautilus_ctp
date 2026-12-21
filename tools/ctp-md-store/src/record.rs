@@ -45,7 +45,7 @@ use nautilus_model::{
 };
 use serde::Deserialize;
 
-use crate::Recording;
+use crate::{Recording, validate_bar_type};
 
 const CLIENT: &str = "CTP";
 
@@ -68,6 +68,8 @@ struct Config {
     instruments: Vec<InstrumentId>,
     #[serde(default)]
     minute_bars: Vec<InstrumentId>,
+    #[serde(default)]
+    bars: Vec<BarType>,
     queue_capacity: Option<NonZeroUsize>,
 }
 
@@ -228,10 +230,15 @@ fn data_config(
         calendar,
     };
     let mut bars = BTreeSet::new();
-    for instrument in &config.minute_bars {
-        let kind: BarType = format!("{instrument}-1-MINUTE-LAST-EXTERNAL").parse()?;
+    let minute_bars = config
+        .minute_bars
+        .iter()
+        .map(|instrument| format!("{instrument}-1-MINUTE-LAST-EXTERNAL").parse::<BarType>());
+    for kind in minute_bars.chain(config.bars.iter().copied().map(Ok)) {
+        let kind = kind?;
+        validate_bar_type(kind)?;
         data.validate_live_bar(kind)?;
-        ensure!(bars.insert(kind), "Duplicate minute Bar series {kind}");
+        ensure!(bars.insert(kind), "Duplicate Bar series {kind}");
     }
     Ok((data, bars.into_iter().collect()))
 }

@@ -1,6 +1,6 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已实现独立录制、分钟 Bar 落盘、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生分钟 Bar 重算。第三方 Tick 实样资格和多周期聚合在后续阶段验收。
+状态：已实现独立录制、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生 Bar 重算。store 接受 Adapter 生成的 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。实样对照资格和日线最终性按验收证据判定。
 
 `ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源核对 Tick，有差异时用 Adapter 重算受影响的 Bar。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
@@ -54,7 +54,7 @@ flowchart LR
 
 尚未完成对账、来源不可比或重算缺少原生证据时，已有有效 Bar 继续可查，并记录相关窗口的未决状态。两侧都无记录时仍需有未成交覆盖的证据。第三方 Bar 不进入这一工作流，第三方独有 Tick 也不构造为 CTP 原生 Tick 或接收时刻。
 
-多周期 Bar 复用 Adapter 已验证的时段和聚合语义。重算覆盖受差异影响的配置周期。首批验收 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。日线需独立核对 Adapter 收线所需的日终事实，周线只使用已最终确认且覆盖完整交易周的证据。
+多周期 Bar 使用 Adapter 的同一份交易日计划。日内窗口按连续交易时长跨休市累计，交易日最后一个窗口可以缩短。对账时段结束在窗口内部时，回放继续到相应窗口收线；跨过缺口且依据不足的窗口报告未决。日线以最后连续阶段收盘为窗口结束，标准 OHLCV 使用 Adapter 接纳的快照。已收线的日 Bar 与结算最终日统计分属不同证据。周线入库待完整交易周与已确认日终证据。
 
 标准 `Bar` 与合约定义使用官方 `ParquetDataCatalog` 写入，Live 和 Backtest 共用同一套 Parquet 文件。每个 `BarType` 和窗口结束时间只对应一条当前正式 Bar。盘中写入和盘后修正作用于同一份数据。若后续持久化持仓量等扩展字段，只单独保存新增字段和关联标识，保证标准消费者可以独立读取 `Bar`。
 
@@ -74,7 +74,7 @@ Catalog 文件名描述文件时间边界。store 查询时根据交易日历、
 
 Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 `update_subscriptions` 衔接预热和实时数据。Live 在后台读取 Catalog，并用原 ClientId 和请求 ID 交付响应。Backtest 通过 CTP 回放 DataClient 读取同一份 Catalog，按虚拟时钟交付响应。两种宿主都把历史源接到现有 CTP 路由，策略继续使用 Nautilus 标准接口。
 
-宿主注入 `StoreHistory` 后，标准 `request_bars` 从 store 查询。现有 JSON 历史配置仍供原调用方和扩展 Bar 使用。store 首版提供标准外部 `1m LAST` Bar，单次最多返回 4096 根，其他周期在相应阶段接入。
+宿主注入 `StoreHistory` 后，标准 `request_bars` 从 store 查询。现有 JSON 历史配置仍供原调用方和扩展 Bar 使用。store 提供上述周期的标准外部 LAST Bar，`60m` 使用 Nautilus 的 `1-HOUR` 规格，单次最多返回 4096 根。
 
 明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有分钟收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。`ts_event` 决定窗口标签，`ts_init` 和对账批次生效时间共同约束可见结果。
 
@@ -120,6 +120,7 @@ calendar = "config/calendar"
 store = "test_data/local/ctp-md-store"
 instruments = []
 minute_bars = []
+bars = []
 ```
 
 ```bash
@@ -131,7 +132,7 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 
 `catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、标准 Bar 和按合约分区的原始快照。`staging/live/` 是原始快照提交前的暂存区。`runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 
-`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的分钟 Bar。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个 Parquet 文件的时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。盘后命令的输入由调度者按合约交易日准备。
+`bars` 填入完整 Nautilus BarType，例如 `rb2701-XSGE.CTP-5-MINUTE-LAST-EXTERNAL`。`minute_bars` 仍接受合约 ID 并订阅该合约的 `1m`，同一序列只配置一次。`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的 Bar。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个 Parquet 文件的时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。
 
 ### 5.3 盘后运行
 
@@ -145,10 +146,10 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
   reconcile --store "$STORE_DIR" --calendar config/calendar \
   --reference "$TICK_REFERENCE" --trading-day "$TRADING_DAY" \
-  --session-start "$SESSION_START" --session-end "$SESSION_END"
+  --session-start "$SESSION_START" --session-end "$SESSION_END" --bar-type "$BAR_TYPE"
 ```
 
-`--session-start` 和 `--session-end` 成对提供，使用带时区的时间戳。若所选区间跨休市，作业只比较计划时段内的 Tick。一次调用处理一份合约和交易日的参考文件。参考 JSON 包含 `source`、可追溯的归一化证据 `evidence`、`instrument`、`trading_day`、已知覆盖的 `start` 和 `end`、`complete` 及 `ticks`。时间坐标使用 Unix 纳秒，Tick 按已核实映射后的源时间排列，保留同时间戳的顺序和重数。首版对照字段为 `timestamp`、累计 `volume`、`last_price` 和累计 `turnover`。GM 实样的字段与标签归一化资格按市场和时段验收。
+`--session-start` 和 `--session-end` 成对提供，使用带时区的时间戳。若所选区间跨休市，作业只比较计划时段内的 Tick。一次调用处理一份合约和交易日的参考文件及一个 Bar 序列。省略 `--bar-type` 时使用参考合约的 `1m`。参考 JSON 包含 `source`、可追溯的归一化证据 `evidence`、`instrument`、`trading_day`、已知覆盖的 `start` 和 `end`、`complete` 及 `ticks`。时间坐标使用 Unix 纳秒，Tick 按已核实映射后的源时间排列，保留同时间戳的顺序和重数。对照字段为 `timestamp`、累计 `volume`、`last_price` 和累计 `turnover`。GM 实样的字段与标签归一化资格按市场和时段验收。
 
 对账报告与可逆差异保存在 `reconciliation/journal/`。原生录制未封口、来源覆盖不足或断线无法确认原生回放连续性时，报告未决并保留已有 Bar，待证据齐备后可重新执行。
 
