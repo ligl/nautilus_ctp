@@ -574,6 +574,19 @@ fn backtest_actor_reads_partial_and_complete_store_history() -> Result<()> {
     fixture.backtest(Quantity::from(3))
 }
 
+fn recording_run(state: &Path, client: ClientId) -> Result<PathBuf> {
+    for entry in fs::read_dir(state.join("runs"))? {
+        let path = entry?.path();
+        let journal = fs::read_to_string(path.join("events.jsonl"))?;
+        let started: serde_json::Value =
+            serde_json::from_str(journal.lines().next().context("Missing recording start")?)?;
+        if started["client_id"] == client.as_str() {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!("Recording for {client} not found");
+}
+
 #[test]
 #[ignore = "requires the local CTP session SDK fixture, with no broker access"]
 fn live_and_backtest_read_the_same_store() -> Result<()> {
@@ -588,24 +601,31 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
     let fixture = Fixture::new(path, open)?;
     let scenario = std::env::var("CTP_FIXTURE_RECORDING").unwrap_or_default();
     let mut factory = CtpDataClientFactory::with_history_source(fixture.source.clone());
-    let recording_root = path.join("ctp-md-store").join(CLIENT);
+    let recording_base = std::env::var_os("NAUTILUS_PATH").map(PathBuf::from);
+    let recording_base = recording_base.as_deref().unwrap_or(path);
+    let recording_state = recording_base.join("ctp-md-store");
+    let client = ClientId::from(if scenario == "renamed" {
+        "CTP-RENAMED"
+    } else {
+        CLIENT
+    });
     if !scenario.is_empty() {
         ensure!(
-            std::env::var_os("NAUTILUS_PATH").as_deref() == Some(path.as_os_str()),
+            std::env::var_os("NAUTILUS_PATH").is_some() && path.starts_with(recording_base),
             "Set NAUTILUS_PATH to the isolated fixture directory"
         );
         match scenario.as_str() {
-            "healthy" => {}
+            "healthy" | "renamed" => {}
             "disk-error" => {
-                std::fs::create_dir_all(recording_root.join("catalog/data"))?;
+                std::fs::create_dir_all(recording_base.join("catalog/data"))?;
                 std::fs::write(
-                    recording_root.join("catalog/data/bars"),
+                    recording_base.join("catalog/data/bars"),
                     b"fixture blocks Bar directory",
                 )?;
             }
             "startup-error" => {
-                std::fs::create_dir_all(recording_root.parent().unwrap())?;
-                std::fs::write(&recording_root, b"fixture blocks store directory")?;
+                std::fs::create_dir_all(recording_base)?;
+                std::fs::write(&recording_state, b"fixture blocks store directory")?;
             }
             _ => anyhow::bail!("Unexpected fixture scenario"),
         }
@@ -645,7 +665,7 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                     ..Default::default()
                 })
                 .add_data_client_with_routing(
-                    Some(CLIENT.into()),
+                    Some(client.as_str().into()),
                     Box::new(factory),
                     Box::new(data),
                     routing,
@@ -658,7 +678,9 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                     .add_instrument(instrument.clone().into())?;
             }
             let evidence = Rc::new(RefCell::new(Evidence::default()));
-            node.add_actor(fixture.actor(evidence.clone(), Some(node.handle())))?;
+            let mut probe = fixture.actor(evidence.clone(), Some(node.handle()));
+            probe.client = client;
+            node.add_actor(probe)?;
             tokio::time::timeout(
                 Duration::from_secs(25),
                 node.run_with_mode(NodeRunMode::Hosted),
@@ -677,19 +699,16 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                     );
                     evidence.live[0]
                 });
-            if scenario == "healthy" {
-                let run = fs::read_dir(recording_root.join("runs"))?.next().unwrap()?.path();
+            if matches!(scenario.as_str(), "healthy" | "renamed") {
+                let run = recording_run(&recording_state, client)?;
                 assert!(run.join("closed").exists(), "LiveNode stop did not seal the recording");
             }
             node.dispose();
             result
         })?;
     match scenario.as_str() {
-        "healthy" | "disk-error" => {
-            let run = fs::read_dir(recording_root.join("runs"))?
-                .next()
-                .unwrap()?
-                .path();
+        "healthy" | "renamed" | "disk-error" => {
+            let run = recording_run(&recording_state, client)?;
             let journal = fs::read_to_string(run.join("events.jsonl"))?;
             if scenario == "disk-error" {
                 assert!(!run.join("closed").exists());
@@ -698,7 +717,7 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                 assert!(run.join("closed").exists());
                 assert!(journal.contains("\"event\":\"socket\""));
                 assert!(journal.contains("\"connected\":false"));
-                let mut store = Store::open(&recording_root)?;
+                let mut store = Store::open(recording_base)?;
                 for instrument in &fixture.instruments {
                     let rows = store.snapshots(
                         instrument.id,
@@ -717,9 +736,26 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                     )?,
                     [observed]
                 );
+                if scenario == "renamed" {
+                    let ticks = store.snapshots(
+                        observed.bar_type.instrument_id(),
+                        UnixNanos::default(),
+                        observed.ts_init,
+                    )?;
+                    assert_eq!(ticks.len(), 6);
+                    assert_ne!(ticks[0].run_id, ticks[3].run_id);
+                    let bars = store.bars(
+                        observed.bar_type,
+                        UnixNanos::default(),
+                        observed.ts_event,
+                        observed.ts_init,
+                    )?;
+                    assert_eq!(bars.len(), 2);
+                    assert_eq!(bars[1], observed);
+                }
             }
         }
-        "startup-error" => assert!(recording_root.is_file()),
+        "startup-error" => assert!(recording_state.is_file()),
         _ => {}
     }
     fixture.record_next_bar(observed)?;

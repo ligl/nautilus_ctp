@@ -57,6 +57,7 @@ fn validate_bar_type(kind: BarType) -> Result<()> {
 /// Reads the store's current data. A successful read does not establish coverage.
 pub struct Store {
     root: PathBuf,
+    state: PathBuf,
     catalog: ParquetDataCatalog,
 }
 
@@ -65,8 +66,10 @@ impl Store {
         let root = root.canonicalize()?;
         let path = root.join("catalog");
         ensure!(path.is_dir(), "No store catalog at {}", path.display());
+        let state = root.join("ctp-md-store");
         Ok(Self {
             root,
+            state,
             catalog: ParquetDataCatalog::builder()
                 .uri(path.to_str().context("Catalog path must be UTF-8")?)
                 .build()?,
@@ -124,7 +127,7 @@ impl Store {
             max_rows.is_none_or(|max| capacity <= max),
             "CTP history limit exceeds store capacity"
         );
-        let _reading = publish::read_lock(&self.root)?;
+        let _reading = publish::read_lock(&self.state)?;
         let mut files = self.catalog.query_files(
             &NautilusDataType::Bar.into(),
             Some(vec![bar_type.to_string()]),

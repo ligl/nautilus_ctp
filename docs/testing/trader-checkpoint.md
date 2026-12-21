@@ -1544,3 +1544,9 @@ OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测�
 原厂 CTP 和 OpenCTP 的本地 SDK 夹具分别通过正常停止、目录打开失败、运行中写盘失败三项。正常案在 `LiveNode` 返回后核对封口、最后一条 socket 状态、两个合约各三条实采快照和一根与策略交付一致的 Bar。两个失败案均继续交付行情，写盘失败留下未封口记录。双 SDK 的 Backtest 历史查询各通过 1 项。
 
 原厂 CTP 的录制准入与队列溢出用例和缺口日志用例各通过 1 项。锁定依赖下，`ctp-md-store` 的 CTP、OpenCTP 和无 SDK 配置均通过 `cargo check --locked --offline --all-targets`。本轮未运行全仓回归，未连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-client-recording/`。
+
+### ctp-md-store 采用 Nautilus Catalog 根目录（2026-12-21）
+
+基线 `fd30798`。以 `NAUTILUS_PATH` 为数据根目录，行情位于 `catalog/`，CTP 的锁、运行日志、对账日志和暂存位于 `ctp-md-store/`。`ClientId` 写入运行日志。显式 store 同样采用这两个并列目录。
+
+CTP 和 OpenCTP 各通过两次顺序录制及一次独立 Backtest 查询。第二次换用不同的 `ClientId`，用例从同一个 Catalog 合并查询到同合约的六条 Tick 和两根 Bar，两个运行日志分别保留各自的 ID。原厂 CTP 的 `reconcile` 和 `store` 定向用例各通过 3 项，覆盖 Tick 成品、多周期聚合、发布与录制异常恢复。CTP、OpenCTP、无 SDK 的 `cargo check --locked --offline --all-targets` 均通过。未执行全仓回归或连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-catalog-path/`。

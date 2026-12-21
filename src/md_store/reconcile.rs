@@ -197,7 +197,7 @@ pub fn reconcile(
 
     if !reference.complete || reference.start > start || reference.end < end {
         report.reason = Some("Reference coverage does not establish the requested interval".into());
-        return archive_report(root, now, report);
+        return archive_report(&store.state, now, report);
     }
     ensure!(
         reference
@@ -215,7 +215,7 @@ pub fn reconcile(
         "Invalid or unordered normalized reference Tick rows"
     );
 
-    let sealed = sealed_runs(root)?;
+    let sealed = sealed_runs(&store.state)?;
     let day_label = day.to_string().replace('-', "");
     let ticks: Vec<_> = store
         .snapshots(future.id, first, now)?
@@ -249,17 +249,17 @@ pub fn reconcile(
     report.differences = compare(&native, &reference_rows);
     if native.is_empty() && reference_rows.is_empty() {
         report.reason = Some("Neither feed has comparable Tick observations".into());
-        return archive_report(root, now, report);
+        return archive_report(&store.state, now, report);
     }
     let horizon = ticks.last().map_or(end, |row| end.max(row.tick.ts_init));
     if ticks
         .first()
         .is_none_or(|row| !sealed.contains(&row.run_id))
-        || !continuous_replay(root, &ticks, horizon)?
+        || !continuous_replay(&store.state, &ticks, horizon)?
     {
         report.reason =
             Some("Recorded Tick evidence is unsealed or continuity is unverified".into());
-        return archive_report(root, now, report);
+        return archive_report(&store.state, now, report);
     }
 
     report.recovered_ticks = tick_repair::recover(&ticks, &reference_rows, phases);
@@ -290,7 +290,7 @@ pub fn reconcile(
     report.unresolved = compare(&selected, &reference_rows);
     if !report.unresolved.is_empty() || selected != reference_rows {
         report.reason = Some("Tick rows or their ordering remain unresolved".into());
-        return archive_report(root, now, report);
+        return archive_report(&store.state, now, report);
     }
     report.status = if report.recovered_ticks.is_empty() {
         Status::Matched
@@ -314,7 +314,7 @@ pub fn reconcile(
         },
     )?;
     file.as_file().sync_all()?;
-    let report = archive_report(root, now, report)?;
+    let report = archive_report(&store.state, now, report)?;
     file.persist_noclobber(output)?;
     File::open(parent)?.sync_all()?;
     Ok(report)

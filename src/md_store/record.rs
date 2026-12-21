@@ -3,7 +3,6 @@
 use std::{
     cell::RefCell,
     collections::BTreeSet,
-    ffi::OsStr,
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -62,16 +61,10 @@ pub(crate) struct ClientRecording {
 
 impl ClientRecording {
     pub(crate) async fn start(client_id: ClientId, calendar: Arc<TradingCalendar>) -> Result<Self> {
-        let id = client_id.as_str();
-        ensure!(
-            Path::new(id).file_name() == Some(OsStr::new(id)),
-            "CTP client ID cannot be used as a recording directory: {client_id}"
-        );
-        let base = match std::env::var_os("NAUTILUS_PATH") {
+        let root = match std::env::var_os("NAUTILUS_PATH") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => std::env::current_dir()?,
         };
-        let root = base.join("ctp-md-store").join(id);
         let (sender, receiver) = recording_channel(NonZeroUsize::new(8192).unwrap());
         let clean = Arc::new(AtomicBool::new(false));
         let worker_clean = clean.clone();
@@ -85,15 +78,15 @@ impl ClientRecording {
         thread::Builder::new()
             .name("ctp-md-store-writer".into())
             .spawn(move || {
-                let recording = match Recording::start(&root, calendar) {
-                    Ok(recording) => recording,
-                    Err(error) => {
-                        let _ =
-                            ready.send(Err(error
+                let recording =
+                    match Recording::start_with_client(&root, calendar, Some(client_id)) {
+                        Ok(recording) => recording,
+                        Err(error) => {
+                            let _ = ready.send(Err(error
                                 .context(format!("Opening CTP recording at {}", root.display()))));
-                        return;
-                    }
-                };
+                            return;
+                        }
+                    };
                 log::info!(
                     "CTP recording started for {client_id} at {}",
                     root.display()
@@ -514,7 +507,7 @@ mod tests {
             })
         });
         assert!(outcome.unwrap_err().to_string().contains("queue overflow"));
-        let run = fs::read_dir(root.path().join("runs"))?
+        let run = fs::read_dir(root.path().join("ctp-md-store/runs"))?
             .next()
             .unwrap()?
             .path();

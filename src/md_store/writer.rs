@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType, NautilusDataType},
-    identifiers::InstrumentId,
+    identifiers::{ClientId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_persistence::{
@@ -60,6 +60,8 @@ pub struct Recording {
 enum RunEvent<'a> {
     Started {
         at: UnixNanos,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<ClientId>,
     },
     Instruments {
         ids: Vec<InstrumentId>,
@@ -89,27 +91,36 @@ enum RunEvent<'a> {
 
 impl Recording {
     pub fn start(root: &Path, calendar: Arc<TradingCalendar>) -> Result<Self> {
-        fs::create_dir_all(root)?;
+        Self::start_with_client(root, calendar, None)
+    }
+
+    pub(crate) fn start_with_client(
+        root: &Path,
+        calendar: Arc<TradingCalendar>,
+        client_id: Option<ClientId>,
+    ) -> Result<Self> {
+        fs::create_dir_all(root.join("catalog"))?;
+        let store = Store::open(root)?;
+        fs::create_dir_all(&store.state)?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(root.join("record.lock"))?;
+            .open(store.state.join("record.lock"))?;
         lock.try_lock()
             .context("Cannot acquire the store's recording lock")?;
 
-        fs::create_dir_all(root.join("catalog"))?;
-        let staging = root.join("staging/live");
-        let runs = root.join("runs");
+        let staging = store.state.join("staging/live");
+        let runs = store.state.join("runs");
         fs::create_dir_all(&staging)?;
         fs::create_dir_all(&runs)?;
-        let store = Store::open(root)?;
+        File::open(&store.root)?.sync_all()?;
         {
-            let _writer = publish::write_lock(root)?;
-            publish::recover(root)?;
-            publish::clean_staging(root)?;
+            let _writer = publish::write_lock(&store.state)?;
+            publish::recover(&store)?;
+            publish::clean_staging(&store.state)?;
         }
-        drop(publish::read_lock(root)?);
+        drop(publish::read_lock(&store.state)?);
         snapshot::register();
         for entry in fs::read_dir(&runs)? {
             let entry = entry?;
@@ -137,7 +148,13 @@ impl Recording {
         let run_dir = runs.join(run_id.to_string());
         fs::create_dir(&run_dir)?;
         let mut events = open_events(&run_dir)?;
-        event(&mut events, RunEvent::Started { at: now()? })?;
+        event(
+            &mut events,
+            RunEvent::Started {
+                at: now()?,
+                client_id,
+            },
+        )?;
         let raw = raw_writer(root, &staging.join(run_id.to_string()), Some(60_000))?;
         Ok(Self {
             _lock: lock,
@@ -234,9 +251,9 @@ impl Recording {
             "Invalid recorded Bar {kind} at {}",
             bar.ts_event
         );
-        let _writer = publish::write_lock(&self.store.root)?;
-        publish::recover(&self.store.root)?;
-        let epoch = publish::epoch(&self.store.root)?;
+        let _writer = publish::write_lock(&self.store.state)?;
+        publish::recover(&self.store)?;
+        let epoch = publish::epoch(&self.store.state)?;
         if self.bar_epoch != epoch {
             self.last_bar.clear();
             self.bar_epoch = epoch;
@@ -340,7 +357,7 @@ fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
         .execute()?;
     rows.push(bar);
     rows.sort_by_key(|bar| (bar.ts_init, bar.ts_event));
-    let temporary = tempfile::tempdir_in(&store.root)?;
+    let temporary = tempfile::tempdir_in(&store.state)?;
     let staged = ParquetDataCatalog::builder()
         .uri(
             temporary
@@ -356,7 +373,7 @@ fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
         None,
     )?);
     File::open(&staged_file)?.sync_all()?;
-    let _publication = publish::publication_lock(&store.root)?;
+    let _publication = publish::publication_lock(&store.state)?;
     fs::rename(staged_file, &destination)?;
     File::open(
         destination

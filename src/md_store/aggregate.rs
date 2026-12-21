@@ -93,9 +93,9 @@ pub fn aggregate(
 
     fs::create_dir_all(root.join("catalog"))?;
     let mut store = Store::open(root)?;
-    let _writer = publish::write_lock(&store.root)?;
-    publish::recover(&store.root)?;
-    publish::clean_staging(&store.root)?;
+    let _writer = publish::write_lock(&store.state)?;
+    publish::recover(&store)?;
+    publish::clean_staging(&store.state)?;
     let definition: InstrumentAny = file.instrument.into();
     let definitions = store.catalog.query_instruments_filtered(
         Some(&[id.to_string()]),

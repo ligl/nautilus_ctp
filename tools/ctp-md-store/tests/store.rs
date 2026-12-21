@@ -70,7 +70,7 @@ fn stores_intraday_bars_and_recovers_snapshot_order_across_partitions() -> Resul
         [a.clone(), b, a]
     );
 
-    let run = fs::read_dir(root.path().join("runs"))?
+    let run = fs::read_dir(root.path().join("ctp-md-store/runs"))?
         .next()
         .unwrap()?
         .path();
@@ -139,7 +139,7 @@ fn recovers_completed_batches_from_an_abandoned_run_once() -> Result<()> {
     let mut reader = Store::open(root.path())?;
     let ts = (NIGHT + SECOND).into();
     assert!(reader.snapshots(first.id, ts, ts)?.is_empty());
-    let old_run = fs::read_dir(root.path().join("runs"))?
+    let old_run = fs::read_dir(root.path().join("ctp-md-store/runs"))?
         .next()
         .unwrap()?
         .path();

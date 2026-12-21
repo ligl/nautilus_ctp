@@ -116,7 +116,7 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
     assert_eq!(report["status"], "repaired");
     assert!(report.get("bar_type").is_none());
     assert!(visible(&mut store, kind, now()?)?.is_empty());
-    let audited = path.join("reconciliation/tick-journal/2026-10-12");
+    let audited = path.join("ctp-md-store/reconciliation/tick-journal/2026-10-12");
     assert_eq!(fs::read_dir(&audited)?.count(), 1);
     let data: serde_json::Value = serde_json::from_reader(fs::File::open(&output)?)?;
     let rows = data["ticks"].as_array().context("No finalized Tick rows")?;
@@ -154,8 +154,16 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
         [2, 1]
     );
     assert_eq!(fs::read_dir(&audited)?.count(), 1);
-    assert!(!destination.join("reconciliation/tick-journal").exists());
-    assert!(!destination.join("reconciliation/journal").exists());
+    assert!(
+        !destination
+            .join("ctp-md-store/reconciliation/tick-journal")
+            .exists()
+    );
+    assert!(
+        !destination
+            .join("ctp-md-store/reconciliation/journal")
+            .exists()
+    );
     let history = StoreHistory::new(destination.clone(), calendar.clone());
     for (kind, end, volume) in [(kind, NIGHT + 60 * SECOND, 4), (five, until, 5)] {
         let end = UnixNanos::from(end);
@@ -352,7 +360,7 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
                 .map(str::to_owned)
         })
         .context("Missing installed partition revision")?;
-    let pending = path.join("bar-publication/pending");
+    let pending = path.join("ctp-md-store/bar-publication/pending");
     let manifest = json!({"at": now()?, "kind": kind, "revision": revision});
     // Before the atomic exchange the published partition is unchanged.
     let prepared = pending.join("catalog/data/bars").join(kind.to_string());
@@ -388,7 +396,7 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
 
     // Exercise recovery with an evidenced removal. A missing replay result
     // alone is not authorization to create this operation.
-    let pending = path.join("reconciliation/pending");
+    let pending = path.join("ctp-md-store/reconciliation/pending");
     let remove_at = now()?;
     let partition = path.join("catalog/data/bars").join(kind.to_string());
     let old_file = fs::read_dir(&partition)?

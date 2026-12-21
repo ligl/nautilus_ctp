@@ -56,7 +56,7 @@ flowchart LR
 
 作业在范围内的 Tick 内容、顺序和重数一致时，写出独立 JSON Tick 文件，包含合约定义、业务交易日、核对范围，以及按接收顺序排列的实采和补齐记录。核对范围之前的实采记录随文件保留，用于建立回放基线。若差异未解决或封口和连续性证据不足，作业记录未决结果。原始录制文件保留。
 
-对账日志只记录 Tick 差异、推导结果和实采锚点。执行时间用于记录作业结果。日志放在 `reconciliation/tick-journal/<交易日>/`，每次调用记录一份报告。
+对账日志只记录 Tick 差异、推导结果和实采锚点。执行时间用于记录作业结果。日志放在 `ctp-md-store/reconciliation/tick-journal/<交易日>/`，每次调用记录一份报告。
 
 ### 3.2 Bar 聚合
 
@@ -64,7 +64,7 @@ flowchart LR
 
 作业写入核对范围覆盖整个窗口、且 Adapter 已收线的 Bar。缺窗列入结果，已存在的有效 Bar 继续保留。跨休市窗口沿用 Adapter 的累计交易时长。日线收线与结算最终性各有独立证据，周线入库仍待完整交易周证据。
 
-聚合和盘中录制使用 Nautilus Catalog 的同一标准 Bar 分区。聚合作业按序列原子发布分区，复用未涉及的 Parquet 文件。写入侧在 `bar-publication/` 管理暂存和恢复。中断后，读者可以查询切换前或切换后的完整分区。替换已有分区需要底层文件系统支持原子目录交换。旧版事务清单和归档继续兼容。
+聚合和盘中录制使用 Nautilus Catalog 的同一标准 Bar 分区。聚合作业按序列原子发布分区，复用未涉及的 Parquet 文件。写入侧在 `ctp-md-store/bar-publication/` 管理暂存和恢复。中断后，读者可以查询切换前或切换后的完整分区。替换已有分区需要底层文件系统支持原子目录交换。旧版事务清单和归档继续兼容。
 
 ## 4. Live 预热和 Backtest
 
@@ -127,7 +127,7 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 
 默认构建原厂 CTP。使用 OpenCTP 时在 `--` 前加 `--no-default-features --features openctp`，当前原生 ABI 验收状态见 checkpoint。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
 
-`catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、标准 Bar 和按合约分区的原始快照。`staging/live/` 是原始快照提交前的暂存区。`runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
+`catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、标准 Bar 和按合约分区的原始快照。`ctp-md-store/staging/live/` 是原始快照提交前的暂存区。`ctp-md-store/runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 
 `bars` 填入完整 Nautilus BarType，例如 `rb2701-XSGE.CTP-5-MINUTE-LAST-EXTERNAL`。`minute_bars` 仍接受合约 ID 并订阅该合约的 `1m`，同一序列只配置一次。`Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的 Bar。同时收线的多个 Bar 保留相同的 `ts_init`。如发布时间与已有文件重叠，写入侧原子替换相应文件。
 
@@ -153,7 +153,7 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 
 ### 5.4 Live 与 Backtest 历史接入
 
-宿主将同一数据根目录和交易日历传给 `StoreHistory`。在 LiveNode 已有的 `add_data_client_with_routing` 调用中传入下列工厂。
+宿主将同一数据根目录和交易日历传给 `StoreHistory`。客户端默认录制的根目录是 `$NAUTILUS_PATH`，该目录下的 `catalog/` 可以直接交给 Nautilus Catalog。宿主在 LiveNode 已有的 `add_data_client_with_routing` 调用中传入下列工厂。
 
 ```rust
 let source = Arc::new(StoreHistory::new(store_dir, calendar.clone()));
@@ -184,7 +184,7 @@ let factory = CtpDataClientFactory::enable_recording();
 
 同时使用历史源时，调用 `CtpDataClientFactory::with_history_source(source).enable_recording()`。
 
-数据保存在 `$NAUTILUS_PATH/ctp-md-store/<ClientId>/`。未设置 `NAUTILUS_PATH` 时使用当前目录下的 `ctp-md-store/<ClientId>/`。后台队列固定为 8192 条。MD worker 启动时打开录制，结束时排空并关闭，正常停止会封口。前置切换沿用同一次录制。打开目录或写盘失败会记录错误，行情客户端继续服务。运行中的写盘失败和队列缺口可从 `runs/<录制编号>/events.jsonl` 核对。
+行情使用 Nautilus 的 `$NAUTILUS_PATH/catalog/`。CTP 的运行日志和暂存放在旁边的 `$NAUTILUS_PATH/ctp-md-store/`。未设置 `NAUTILUS_PATH` 时，两者都位于当前目录。`ClientId` 记录在运行日志中，变更客户端 ID 后行情仍使用同一个 Catalog。后台队列固定为 8192 条。MD worker 启动时打开录制，结束时排空并关闭，正常停止会封口。前置切换沿用同一次录制。打开目录或写盘失败会记录错误，行情客户端继续服务。运行中的写盘失败和队列缺口可从 `ctp-md-store/runs/<录制编号>/events.jsonl` 核对。
 
 ## 6. 开发计划与阶段验收
 

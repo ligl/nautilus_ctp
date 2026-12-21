@@ -24,7 +24,6 @@ use nautilus_persistence::backend::parquet::{
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 use std::collections::BTreeMap;
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
 use super::Store;
 
 const DIRECTORY: &str = "bar-publication";
@@ -57,6 +56,7 @@ pub(crate) fn publication_lock(root: &Path) -> Result<File> {
 }
 
 fn lock_file(root: &Path, name: &str) -> Result<File> {
+    fs::create_dir_all(root)?;
     Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -179,13 +179,13 @@ fn sync_dir(path: &Path) -> Result<()> {
 
 /// Caller holds the Bar writer lock. Paths in the pending directory and
 /// Catalog share a filesystem and have been prepared by the Nautilus writer.
-pub(crate) fn recover(root: &Path) -> Result<()> {
+pub(crate) fn recover(store: &Store) -> Result<()> {
     for directory in [LEGACY_DIRECTORY, DIRECTORY] {
-        let base = root.join(directory);
+        let base = store.state.join(directory);
         let pending = base.join("pending");
         if pending.try_exists()? {
-            let _publication = publication_lock(root)?;
-            install(root, &base, &pending)?;
+            let _publication = publication_lock(&store.state)?;
+            install(store, &base, &pending)?;
         }
     }
     Ok(())
@@ -211,17 +211,17 @@ pub(crate) fn clean_staging(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install(root: &Path, base: &Path, pending: &Path) -> Result<()> {
+fn install(store: &Store, base: &Path, pending: &Path) -> Result<()> {
     let batch = read_batch(pending)?;
     let partition = Path::new("data/bars").join(batch.kind.to_string());
     if let Some(revision) = batch.revision {
-        install_partition(root, pending, &partition, revision)?;
+        install_partition(&store.root, pending, &partition, revision)?;
     } else {
-        install_legacy_files(root, pending, &partition, &batch.files)?;
+        install_legacy_files(&store.root, pending, &partition, &batch.files)?;
     }
-    let publication = root.join(DIRECTORY);
+    let publication = store.state.join(DIRECTORY);
     fs::create_dir_all(&publication)?;
-    sync_dir(root)?;
+    sync_dir(&store.state)?;
     let mut epoch_file = tempfile::NamedTempFile::new_in(&publication)?;
     writeln!(
         epoch_file,
@@ -360,10 +360,10 @@ pub(crate) fn publish(
     if changes.is_empty() {
         return Ok(());
     }
-    let root = store.root.clone();
-    let base = root.join(DIRECTORY);
+    let base = store.state.join(DIRECTORY);
     fs::create_dir_all(&base)?;
-    sync_dir(&root)?;
+    sync_dir(&store.state)?;
+    sync_dir(&store.root)?;
     let stage = tempfile::Builder::new()
         .prefix(".stage-")
         .tempdir_in(&base)?;
@@ -380,7 +380,7 @@ pub(crate) fn publish(
     serde_json::to_writer(&mut manifest, &batch)?;
     manifest.sync_all()?;
     sync_dir(stage.path())?;
-    let _publication = publication_lock(&root)?;
+    let _publication = publication_lock(&store.state)?;
     let pending = base.join("pending");
     ensure!(
         !pending.try_exists()?,
@@ -388,7 +388,7 @@ pub(crate) fn publish(
     );
     fs::rename(stage.path(), &pending)?;
     sync_dir(&base)?;
-    install(&root, &base, &pending)
+    install(store, &base, &pending)
 }
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
