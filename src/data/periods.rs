@@ -109,6 +109,10 @@ impl CalendarWindow {
         self.end
     }
 
+    pub(super) fn start(&self) -> u64 {
+        self.start
+    }
+
     pub(super) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
         let index = self
             .segments

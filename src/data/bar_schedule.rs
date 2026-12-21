@@ -34,6 +34,19 @@ pub(super) struct BarWindow {
 }
 
 impl BarDayPlan {
+    pub fn window_bounds(&self, width: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut offset = 0;
+        self.window_ends(width).map(move |end| {
+            let segment = self.segments.iter().find(|segment| {
+                let next = segment.offset + (segment.session.end - segment.session.start);
+                (segment.offset..next).contains(&offset)
+            }).expect("planned Bar start lies in a continuous phase");
+            let start = segment.session.start + (offset - segment.offset);
+            offset = offset.saturating_add(width);
+            (start, end)
+        })
+    }
+
     pub fn window_ends(&self, width: u64) -> impl Iterator<Item = u64> + '_ {
         self.segments.iter().flat_map(move |segment| {
             let end = segment.offset + (segment.session.end - segment.session.start);

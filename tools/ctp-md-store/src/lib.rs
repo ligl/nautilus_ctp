@@ -5,11 +5,15 @@ mod snapshot;
 mod writer;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
+pub mod aggregate;
+#[cfg(any(feature = "ctp", feature = "openctp"))]
 mod history;
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 pub mod reconcile;
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 pub mod record;
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+mod tick_file;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 pub use history::StoreHistory;

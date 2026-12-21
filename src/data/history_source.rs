@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 
 use anyhow::{Result, ensure};
+use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use nautilus_model::data::{Bar, BarType};
 use nautilus_model::instruments::FuturesContract;
@@ -31,6 +32,37 @@ pub struct BarHistoryResult {
 
 pub trait BarHistorySource: Send + Sync + 'static {
     fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult>;
+}
+
+/// Planned start and end of each Bar window associated with a business day.
+pub fn bar_windows_for_day(
+    calendar: &ExchangeCalendar,
+    instrument: &FuturesContract,
+    kind: BarType,
+    day: Date,
+) -> Result<Vec<(UnixNanos, UnixNanos)>> {
+    let product = instrument.underlying.to_ascii_uppercase();
+    let phases = calendar.sessions(&product, day)?;
+    let mut windows: Vec<_> = match period(kind, instrument.id)? {
+        BarPeriod::Intraday(width) => BarDayPlan::new(phases)?
+            .window_bounds(width)
+            .map(|(start, end)| (start.into(), end.into()))
+            .collect(),
+        BarPeriod::Calendar(period) => {
+            let window = CalendarWindow::new(period, day, calendar, &product, instrument)?;
+            vec![(window.start().into(), window.end().into())]
+        }
+    };
+    // The opening auction can contribute to the window beginning at
+    // the following continuous open.
+    for (start, _) in &mut windows {
+        if let Some(phase) = phases.iter().find(|phase| {
+            phase.phase == crate::calendar::TradingPhase::AuctionMatching && phase.end == *start
+        }) {
+            *start = phase.start;
+        }
+    }
+    Ok(windows)
 }
 
 /// Returns the producer's planned window labels in the inclusive range.

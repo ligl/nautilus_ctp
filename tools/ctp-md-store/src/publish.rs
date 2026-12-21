@@ -9,14 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_model::{
-    data::{Bar, BarType},
-    types::{Price, Quantity},
-};
+use nautilus_model::data::BarType;
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
-use nautilus_model::data::NautilusDataType;
+use nautilus_model::{
+    data::{Bar, NautilusDataType},
+    types::{Price, Quantity},
+};
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 use nautilus_persistence::backend::parquet::{
     catalog::ParquetDataCatalog, paths::parse_filename_timestamps,
@@ -27,7 +27,8 @@ use std::collections::BTreeMap;
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 use crate::Store;
 
-const DIRECTORY: &str = "reconciliation";
+const DIRECTORY: &str = "bar-publication";
+const LEGACY_DIRECTORY: &str = "reconciliation";
 
 /// Locks for writers and readers are separate so preparing files can happen
 /// while the store is answering requests.
@@ -81,32 +82,27 @@ pub(crate) fn now() -> Result<UnixNanos> {
     .into())
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Change {
     Insert(Bar),
     Remove(Bar),
     Modify { window: UnixNanos, fields: Fields },
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Fields {
-    #[serde(skip_serializing_if = "Option::is_none")]
     open: Option<[Price; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     high: Option<[Price; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     low: Option<[Price; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     close: Option<[Price; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<[Quantity; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     ts_init: Option<[UnixNanos; 2]>,
 }
 
+#[cfg(any(feature = "ctp", feature = "openctp"))]
 impl Change {
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
     pub(crate) fn between(before: Bar, after: Bar) -> Option<Self> {
         let price_change = |a, b| (a != b).then_some([a, b]);
         let fields = Fields {
@@ -128,7 +124,6 @@ impl Change {
         })
     }
 
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
     fn window(self) -> UnixNanos {
         match self {
             Self::Insert(bar) | Self::Remove(bar) => bar.ts_event,
@@ -136,7 +131,6 @@ impl Change {
         }
     }
 
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
     fn apply(self, row: Bar) -> Option<Bar> {
         match self {
             Self::Insert(bar) => Some(bar),
@@ -159,8 +153,8 @@ impl Change {
 struct Batch {
     at: UnixNanos,
     kind: BarType,
-    report: serde_json::Value,
-    changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<UUID4>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -186,56 +180,71 @@ fn sync_dir(path: &Path) -> Result<()> {
 /// Caller holds the Bar writer lock. Paths in the pending directory and
 /// Catalog share a filesystem and have been prepared by the Nautilus writer.
 pub(crate) fn recover(root: &Path) -> Result<()> {
-    let pending = root.join(DIRECTORY).join("pending");
-    if !pending.try_exists()? {
-        return Ok(());
-    }
-    let _publication = publication_lock(root)?;
-    install(root, &pending)
-}
-
-/// Remove temporary copies from attempts that stopped before publication.
-pub(crate) fn clean_staging(root: &Path) -> Result<()> {
-    let base = root.join(DIRECTORY);
-    let entries = match fs::read_dir(&base) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.file_name().to_string_lossy().starts_with(".stage-")
-        {
-            fs::remove_dir_all(entry.path())?;
+    for directory in [LEGACY_DIRECTORY, DIRECTORY] {
+        let base = root.join(directory);
+        let pending = base.join("pending");
+        if pending.try_exists()? {
+            let _publication = publication_lock(root)?;
+            install(root, &base, &pending)?;
         }
     }
     Ok(())
 }
 
-fn install(root: &Path, pending: &Path) -> Result<()> {
+/// Remove temporary copies from attempts that stopped before publication.
+pub(crate) fn clean_staging(root: &Path) -> Result<()> {
+    for directory in [DIRECTORY, LEGACY_DIRECTORY] {
+        let entries = match fs::read_dir(root.join(directory)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().starts_with(".stage-")
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install(root: &Path, base: &Path, pending: &Path) -> Result<()> {
     let batch = read_batch(pending)?;
-    let base = root.join(DIRECTORY);
     let partition = Path::new("data/bars").join(batch.kind.to_string());
     if let Some(revision) = batch.revision {
         install_partition(root, pending, &partition, revision)?;
     } else {
         install_legacy_files(root, pending, &partition, &batch.files)?;
     }
-    let mut epoch_file = tempfile::NamedTempFile::new_in(&base)?;
+    let publication = root.join(DIRECTORY);
+    fs::create_dir_all(&publication)?;
+    sync_dir(root)?;
+    let mut epoch_file = tempfile::NamedTempFile::new_in(&publication)?;
     writeln!(
         epoch_file,
         "{}:{}:{:?}",
         batch.kind, batch.at, batch.revision
     )?;
     epoch_file.as_file().sync_all()?;
-    epoch_file.persist(base.join("epoch"))?;
-    sync_dir(&base)?;
+    epoch_file.persist(publication.join("epoch"))?;
+    sync_dir(&publication)?;
     let staging = pending.join("catalog");
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
         sync_dir(pending)?;
     }
-    archive(&base, pending, &batch)
+    if batch.report.is_some() {
+        archive(base, pending, &batch)
+    } else {
+        let retired = base.join(format!(".stage-installed-{}", UUID4::new()));
+        fs::rename(pending, &retired)?;
+        sync_dir(base)?;
+        fs::remove_dir_all(retired)?;
+        sync_dir(base)
+    }
 }
 
 fn install_partition(root: &Path, pending: &Path, relative: &Path, revision: UUID4) -> Result<()> {
@@ -347,8 +356,10 @@ pub(crate) fn publish(
     kind: BarType,
     previous: &[Bar],
     changes: Vec<Change>,
-    report: serde_json::Value,
 ) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
     let root = store.root.clone();
     let base = root.join(DIRECTORY);
     fs::create_dir_all(&base)?;
@@ -360,42 +371,36 @@ pub(crate) fn publish(
     let batch = Batch {
         at: now()?,
         kind,
-        report,
-        changes,
+        report: None,
         revision: Some(revision),
         files: Vec::new(),
     };
-    if !batch.changes.is_empty() {
-        prepare_partition(store, stage.path(), &batch, previous, revision)?;
-    }
+    prepare_partition(store, stage.path(), kind, &changes, previous, revision)?;
     let mut manifest = File::create(stage.path().join("batch.json"))?;
     serde_json::to_writer(&mut manifest, &batch)?;
     manifest.sync_all()?;
     sync_dir(stage.path())?;
-    if batch.changes.is_empty() {
-        return archive(&base, stage.path(), &batch);
-    }
-
     let _publication = publication_lock(&root)?;
     let pending = base.join("pending");
     ensure!(
         !pending.try_exists()?,
-        "Recover pending CTP reconciliation before publishing"
+        "Recover the pending Bar publication before publishing"
     );
     fs::rename(stage.path(), &pending)?;
     sync_dir(&base)?;
-    install(&root, &pending)
+    install(&root, &base, &pending)
 }
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 fn prepare_partition(
     store: &mut Store,
     stage: &Path,
-    batch: &Batch,
+    kind: BarType,
+    changes: &[Change],
     previous: &[Bar],
     revision: UUID4,
 ) -> Result<()> {
-    let identifier = batch.kind.to_string();
+    let identifier = kind.to_string();
     let relative = Path::new("data/bars").join(&identifier);
     let current_root = store.root.join("catalog");
     let stage_root = stage.join("catalog");
@@ -411,7 +416,7 @@ fn prepare_partition(
         .map(|bar| (bar.ts_event, *bar))
         .collect::<BTreeMap<_, _>>();
     let mut touched = std::collections::BTreeSet::new();
-    for &change in &batch.changes {
+    for &change in changes {
         if let Change::Insert(bar) = change {
             inserted.entry(bar.ts_init).or_default().push(bar);
             continue;

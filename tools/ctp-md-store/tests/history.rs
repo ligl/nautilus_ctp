@@ -1,5 +1,8 @@
 #![cfg(any(feature = "ctp", feature = "openctp"))]
 
+#[allow(dead_code)]
+mod support;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
@@ -13,7 +16,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ctp_md_store::record::StrategyRecording;
-use ctp_md_store::{Recording, Store, StoreHistory};
+use ctp_md_store::{
+    Recording, Store, StoreHistory,
+    aggregate::aggregate,
+    reconcile::{Reference, ReferenceTick, Scope, reconcile},
+};
 use jiff::{Timestamp, tz};
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
@@ -212,7 +219,7 @@ impl Fixture {
         }
     }
 
-    fn backtest(&self) -> Result<()> {
+    fn backtest(&self, expected_warmup_volume: Quantity) -> Result<()> {
         let mut engine = BacktestEngine::new(BacktestEngineConfig {
             logging: LoggerConfig::from_spec("stdout=Warn;is_colored=false")?,
             ..Default::default()
@@ -265,6 +272,10 @@ impl Fixture {
         )?;
         engine.run(Some(start), Some(end), None, false)?;
         let result = evidence.borrow().check(self.open);
+        assert_eq!(
+            evidence.borrow().warmup_last_volume,
+            Some(expected_warmup_volume)
+        );
         engine.dispose();
         result
     }
@@ -304,6 +315,7 @@ struct Evidence {
     live: Vec<Bar>,
     warmup_before_live: bool,
     live_snapshot_latency_ns: Vec<u64>,
+    warmup_last_volume: Option<Quantity>,
 }
 
 impl Evidence {
@@ -459,6 +471,10 @@ impl DataActor for Probe {
                 .map(|bar| bar.ts_event)
                 .eq(historical.iter().copied())
         );
+        if request == Request::Warmup {
+            self.evidence.borrow_mut().warmup_last_volume =
+                payload.data.last().map(|bar| bar.volume);
+        }
         self.evidence.borrow_mut().history.insert(
             request,
             (historical, response.failure_reason().map(str::to_owned)),
@@ -496,8 +512,68 @@ fn backtest_actor_reads_partial_and_complete_store_history() -> Result<()> {
     let open = "2026-10-08T01:10:00Z".parse::<Timestamp>()?;
     let open = u64::try_from(open.as_nanosecond())?;
     let fixture = Fixture::new(root.path(), open)?;
+    // Revise the second historical minute by aggregating a completed Tick
+    // file. The strategy still receives it through its standard request.
+    let start = open - DAY - 360 * SECOND;
+    let end = start + 120 * SECOND;
+    let zone = tz::db().get("Asia/Shanghai")?;
+    let at = |time| Timestamp::from_nanosecond(i128::from(time));
+    let day = at(start)?.to_zoned(zone.clone()).date();
+    let future = &fixture.instruments[0];
+    let mut reference = Vec::new();
+    let mut recording = Recording::start(&fixture.store, fixture.calendar.clone())?;
+    recording.instruments(vec![future.clone().into()])?;
+    for (offset, volume) in [(0, 0), (1, 1), (61, 3), (118, 4)] {
+        let time = start + offset * SECOND;
+        let local = at(time)?.to_zoned(zone.clone());
+        let mut tick = support::snapshot(
+            future,
+            time,
+            &local.time().strftime("%H:%M:%S").to_string(),
+            volume,
+        );
+        tick.action_day = day.strftime("%Y%m%d").to_string();
+        tick.trading_day = tick.action_day.clone();
+        reference.push(ReferenceTick {
+            timestamp: time.into(),
+            volume,
+            last_price: tick.last_price,
+            turnover: tick.turnover,
+        });
+        recording.snapshot(tick)?;
+    }
+    recording.finish(true)?;
+    let output = root.path().join("reconciled-ticks.json");
+    let report = reconcile(
+        &fixture.store,
+        &fixture.calendar,
+        Scope {
+            trading_day: Some(day),
+            session: Some((at(start)?, at(end)?)),
+            ..Default::default()
+        },
+        Reference {
+            source: "offline native Tick fixture".into(),
+            evidence: "matching continuous observations".into(),
+            instrument: future.id,
+            trading_day: day,
+            start: start.into(),
+            end: end.into(),
+            complete: true,
+            ticks: reference,
+        },
+        &output,
+    )?;
+    assert!(report.is_complete(), "{report:?}");
+    let result = aggregate(
+        &fixture.store,
+        fixture.calendar.clone(),
+        &output,
+        &[fixture.kind(0)],
+    )?;
+    assert!(result[0].updated > 0);
     fixture.record_next_bar(bar(fixture.kind(0), open + 7 * SECOND, open + 9 * SECOND))?;
-    fixture.backtest()
+    fixture.backtest(Quantity::from(3))
 }
 
 #[test]
@@ -663,7 +739,7 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
         }
     }
     fixture.record_next_bar(observed)?;
-    std::thread::spawn(move || fixture.backtest())
+    std::thread::spawn(move || fixture.backtest(Quantity::from(2)))
         .join()
         .map_err(|_| anyhow::anyhow!("Backtest fixture panicked"))?
 }

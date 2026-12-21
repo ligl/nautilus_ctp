@@ -19,8 +19,10 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Compare after-close Tick evidence and conditionally replay the Adapter.
+    /// Compare Tick evidence and write a reconciled Tick file.
     Reconcile(ReconcileArgs),
+    /// Replay one reconciled Tick file into the requested Bar series.
+    Aggregate(AggregateArgs),
 }
 
 #[derive(clap::Args)]
@@ -31,9 +33,8 @@ struct ReconcileArgs {
     calendar: PathBuf,
     #[arg(long)]
     reference: PathBuf,
-    /// Standard external LAST BarType. Defaults to 1m for the reference contract.
     #[arg(long)]
-    bar_type: Option<BarType>,
+    output: PathBuf,
     #[arg(long)]
     trading_day: Option<jiff::civil::Date>,
     #[arg(long, requires = "session_end")]
@@ -46,11 +47,25 @@ struct ReconcileArgs {
     delay_after_close: u64,
 }
 
+#[derive(clap::Args)]
+struct AggregateArgs {
+    #[arg(long)]
+    store: PathBuf,
+    #[arg(long)]
+    calendar: PathBuf,
+    #[arg(long)]
+    ticks: PathBuf,
+    /// Standard external LAST BarType. Repeat for multiple series.
+    #[arg(long = "bar-type", required = true)]
+    bar_types: Vec<BarType>,
+}
+
 fn main() -> Result<()> {
     let Args { command } = Args::parse();
     match command {
         Command::Record { config } => record(config),
         Command::Reconcile(args) => reconcile(args),
+        Command::Aggregate(args) => aggregate(args),
     }
 }
 
@@ -58,10 +73,7 @@ fn main() -> Result<()> {
 fn reconcile(args: ReconcileArgs) -> Result<()> {
     use ctp_md_store::reconcile::{Scope, read_reference, reconcile};
     use nautilus_ctp::calendar::TradingCalendar;
-    use std::sync::Arc;
-
     let scope = Scope {
-        bar_type: args.bar_type,
         trading_day: args.trading_day,
         session: args.session_start.zip(args.session_end),
         not_before: args.not_before,
@@ -69,19 +81,41 @@ fn reconcile(args: ReconcileArgs) -> Result<()> {
     };
     let report = reconcile(
         &args.store,
-        Arc::new(TradingCalendar::load(&args.calendar)?),
+        &TradingCalendar::load(&args.calendar)?,
         scope,
         read_reference(&args.reference)?,
+        &args.output,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    anyhow::ensure!(report.is_complete(), "Tick reconciliation is unresolved");
+    Ok(())
+}
+
+#[cfg(not(any(feature = "ctp", feature = "openctp")))]
+fn reconcile(_args: ReconcileArgs) -> Result<()> {
+    anyhow::bail!("Build with the ctp or openctp feature for Tick reconciliation")
+}
+
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+fn aggregate(args: AggregateArgs) -> Result<()> {
+    use ctp_md_store::aggregate::aggregate;
+    use nautilus_ctp::calendar::TradingCalendar;
+    use std::sync::Arc;
+
+    let report = aggregate(
+        &args.store,
+        Arc::new(TradingCalendar::load(&args.calendar)?),
+        &args.ticks,
+        &args.bar_types,
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
 #[cfg(not(any(feature = "ctp", feature = "openctp")))]
-fn reconcile(_args: ReconcileArgs) -> Result<()> {
+fn aggregate(_args: AggregateArgs) -> Result<()> {
     anyhow::bail!("Build with the ctp or openctp feature for Adapter replay")
 }
-
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 fn record(config: PathBuf) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()

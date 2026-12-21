@@ -1,40 +1,27 @@
-//! After-close comparison of Tick evidence and conditional Adapter replay.
+//! Compare after-close Tick evidence and publish a reconciled Tick file.
 
 mod tick_repair;
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashSet},
-    fs::File,
+    fs::{self, File},
     io::BufReader,
     path::Path,
-    rc::Rc,
-    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 use jiff::{Timestamp, civil::Date, tz};
-use nautilus_common::{clients::DataClient, clock::VirtualClock, messages::data::SubscribeBars};
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_ctp::{
     calendar::{TradingCalendar, TradingSession},
     exchange::split_future_id,
-    history_source::{bar_window_ends, intraday_bar_end_at},
-    market_data::CtpTick,
-    replay::{CtpBarClosePolicy, CtpReplayDataClient},
 };
-use nautilus_model::{
-    data::{Bar, BarType, Data},
-    enums::BarAggregation,
-    identifiers::{ClientId, InstrumentId},
-    instruments::FuturesContract,
-};
+use nautilus_model::identifiers::InstrumentId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     RecordedTick, Store,
-    publish::{self, Change},
-    validate_bar_type,
+    tick_file::{Tick, TickFile},
 };
 
 /// Offline comparison coordinates. Third-party time and field normalization
@@ -63,7 +50,6 @@ pub struct ReferenceTick {
 
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
-    pub bar_type: Option<BarType>,
     pub trading_day: Option<Date>,
     pub session: Option<(Timestamp, Timestamp)>,
     pub not_before: Option<Timestamp>,
@@ -73,7 +59,7 @@ pub struct Scope {
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     trading_day: Date,
-    bar_type: BarType,
+    instrument: InstrumentId,
     start: UnixNanos,
     end: UnixNanos,
     source: String,
@@ -82,11 +68,18 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     differences: Vec<TickDifference>,
-    inserted: usize,
-    modified: usize,
-    unresolved_windows: Vec<UnixNanos>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    recovered_ticks: Vec<tick_repair::RecoveredTick>,
+    unresolved: Vec<TickDifference>,
+    output_rows: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recovered_ticks: Vec<tick_repair::Repair>,
+}
+
+impl Report {
+    /// The requested Tick interval was verified and the output file was written.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.status, Status::Matched | Status::Repaired)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -94,8 +87,7 @@ pub struct Report {
 enum Status {
     Matched,
     Unverified,
-    Rebuilt,
-    RebuildIncomplete,
+    Repaired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -113,26 +105,17 @@ pub fn read_reference(path: &Path) -> Result<Reference> {
 
 pub fn reconcile(
     root: &Path,
-    calendar: Arc<TradingCalendar>,
+    calendar: &TradingCalendar,
     scope: Scope,
     reference: Reference,
+    output: &Path,
 ) -> Result<Report> {
-    let now = publish::now()?;
-    run(root, calendar, scope, reference, now)
-}
-
-fn run(
-    root: &Path,
-    calendar: Arc<TradingCalendar>,
-    scope: Scope,
-    reference: Reference,
-    now: UnixNanos,
-) -> Result<Report> {
-    {
-        let _writer = publish::write_lock(root)?;
-        publish::recover(root)?;
-        publish::clean_staging(root)?;
-    }
+    ensure!(
+        !output.try_exists()?,
+        "Tick output already exists: {}",
+        output.display()
+    );
+    let now = get_atomic_clock_realtime().get_time_ns();
     let mut store = Store::open(root)?;
     let day = scope.trading_day.unwrap_or(
         Timestamp::from_nanosecond(i128::from(now.as_u64()))?
@@ -165,13 +148,16 @@ fn run(
         .map(|phase| phase.end)
         .max()
         .context("The selected trading day has no continuous close")?;
-    let policy = CtpBarClosePolicy::default();
-    let deadline = close.as_u64().saturating_add(policy.max_delay_ns());
     let delay_ns = scope
         .delay_after_close
         .checked_mul(1_000_000_000)
         .context("Close delay overflows")?;
-    let available = UnixNanos::from(deadline.max(close.as_u64().saturating_add(delay_ns)));
+    let available = UnixNanos::from(
+        close
+            .as_u64()
+            .checked_add(delay_ns)
+            .context("Close deadline overflows")?,
+    );
     let due = scope
         .not_before
         .map(to_unix)
@@ -194,18 +180,9 @@ fn run(
                 .any(|phase| phase.start < end && start < phase.end),
         "Invalid CTP reconciliation session for {day}"
     );
-    let kind = match scope.bar_type {
-        Some(kind) => kind,
-        None => format!("{}-1-MINUTE-LAST-EXTERNAL", future.id).parse()?,
-    };
-    ensure!(
-        kind.instrument_id() == future.id,
-        "Bar and Tick reference instruments differ"
-    );
-    validate_bar_type(kind)?;
     let mut report = Report {
         trading_day: day,
-        bar_type: kind,
+        instrument: future.id,
         start,
         end,
         source: reference.source.clone(),
@@ -213,15 +190,14 @@ fn run(
         status: Status::Unverified,
         reason: None,
         differences: Vec::new(),
-        inserted: 0,
-        modified: 0,
-        unresolved_windows: Vec::new(),
+        unresolved: Vec::new(),
+        output_rows: 0,
         recovered_ticks: Vec::new(),
     };
 
     if !reference.complete || reference.start > start || reference.end < end {
         report.reason = Some("Reference coverage does not establish the requested interval".into());
-        return record_report(&mut store, report);
+        return archive_report(root, now, report);
     }
     ensure!(
         reference
@@ -242,180 +218,120 @@ fn run(
     let sealed = sealed_runs(root)?;
     let day_label = day.to_string().replace('-', "");
     let ticks: Vec<_> = store
-        .snapshots(future.id, first, deadline.into())?
+        .snapshots(future.id, first, now)?
         .into_iter()
-        .filter(|row| row.trading_day == day_label)
+        .filter(|row| {
+            row.trading_day == day_label
+                && row
+                    .tick
+                    .exchange_timestamp
+                    .map_or(row.tick.ts_init <= end, |at| at <= end)
+        })
         .collect();
     let target = |timestamp| contains(phases, timestamp, start, end);
-    let mut native = Vec::new();
-    for row in &ticks {
-        if let Some(timestamp) = row.tick.exchange_timestamp
-            && target(timestamp)
-        {
-            native.push(ReferenceTick {
+    let native = ticks
+        .iter()
+        .filter_map(|row| {
+            let timestamp = row.tick.exchange_timestamp.filter(|&time| target(time))?;
+            Some(ReferenceTick {
+                timestamp,
+                volume: row.tick.volume,
+                last_price: row.tick.last_price,
+                turnover: row.tick.turnover,
+            })
+        })
+        .collect::<Vec<_>>();
+    let reference_rows = reference
+        .ticks
+        .into_iter()
+        .filter(|row| target(row.timestamp))
+        .collect::<Vec<_>>();
+    report.differences = compare(&native, &reference_rows);
+    if native.is_empty() && reference_rows.is_empty() {
+        report.reason = Some("Neither feed has comparable Tick observations".into());
+        return archive_report(root, now, report);
+    }
+    let horizon = ticks.last().map_or(end, |row| end.max(row.tick.ts_init));
+    if ticks
+        .first()
+        .is_none_or(|row| !sealed.contains(&row.run_id))
+        || !continuous_replay(root, &ticks, horizon)?
+    {
+        report.reason =
+            Some("Recorded Tick evidence is unsealed or continuity is unverified".into());
+        return archive_report(root, now, report);
+    }
+
+    report.recovered_ticks = tick_repair::recover(&ticks, &reference_rows, phases);
+    let mut final_rows = Vec::with_capacity(ticks.len() + report.recovered_ticks.len());
+    let mut selected = Vec::with_capacity(reference_rows.len());
+    let mut pending = report.recovered_ticks.iter().peekable();
+    for (index, row) in ticks.into_iter().enumerate() {
+        if let Some(timestamp) = row.tick.exchange_timestamp.filter(|&at| target(at)) {
+            selected.push(ReferenceTick {
                 timestamp,
                 volume: row.tick.volume,
                 last_price: row.tick.last_price,
                 turnover: row.tick.turnover,
             });
         }
-    }
-    let reference_rows: Vec<_> = reference
-        .ticks
-        .into_iter()
-        .filter(|row| target(row.timestamp))
-        .collect();
-    report.differences = compare(&native, &reference_rows);
-    if native.is_empty() && reference_rows.is_empty() {
-        report.reason = Some("Neither feed has comparable Tick observations".into());
-        return record_report(&mut store, report);
-    }
-    if report.differences.is_empty() {
-        if ticks.iter().any(|row| {
-            row.tick.exchange_timestamp.is_none()
-                && start <= row.tick.ts_init
-                && row.tick.ts_init <= end
-        }) {
-            report.reason = Some("Some recorded snapshots have no source timestamp".into());
-        } else if ticks
-            .iter()
-            .filter(|row| row.tick.exchange_timestamp.is_some_and(target))
-            .any(|row| !sealed.contains(&row.run_id))
-        {
-            report.reason = Some("The compared recording has not been sealed".into());
-        } else {
-            report.status = Status::Matched;
+        final_rows.push(Tick::Recorded(Box::new(row.tick)));
+        while let Some(repair) = pending.next_if(|repair| repair.after_index == index) {
+            let tick = repair.tick;
+            selected.push(ReferenceTick {
+                timestamp: tick.ts_event,
+                volume: tick.volume,
+                last_price: tick.last_price,
+                turnover: tick.turnover,
+            });
+            final_rows.push(Tick::Recovered(tick));
         }
-        return record_report(&mut store, report);
     }
-
-    // Recovery markers record what the host observed, not the exact native
-    // admission boundary. Do not use a replay over an ambiguous disconnect
-    // as authority to replace Bars from the live producer.
-    let lower = start.max(report.differences[0].timestamp);
-    let planned = bar_window_ends(timeline, &future, kind, lower, close)?;
-    let requested_end = if kind.spec().aggregation == BarAggregation::Day {
-        Some(close)
+    report.unresolved = compare(&selected, &reference_rows);
+    if !report.unresolved.is_empty() || selected != reference_rows {
+        report.reason = Some("Tick rows or their ordering remain unresolved".into());
+        return archive_report(root, now, report);
+    }
+    report.status = if report.recovered_ticks.is_empty() {
+        Status::Matched
     } else {
-        scoped_window_end(kind, phases, end)?
+        Status::Repaired
     };
-    let last_difference = report
-        .differences
-        .last()
-        .expect("Tick differences")
-        .timestamp;
-    let affected_end = intraday_bar_end_at(kind, phases, last_difference)?;
-    let Some(upper) = requested_end
-        .max(affected_end)
-        .filter(|upper| lower <= *upper)
-    else {
-        report.status = Status::RebuildIncomplete;
-        report.reason = Some("The compared Tick difference is outside a planned Bar window".into());
-        return record_report(&mut store, report);
-    };
-    let replay_until = UnixNanos::from(upper.as_u64().saturating_add(policy.max_delay_ns()));
-    let ticks = ticks
-        .into_iter()
-        .take_while(|row| row.tick.ts_init <= replay_until)
-        .collect::<Vec<_>>();
-    if ticks.is_empty()
-        || !sealed.contains(&ticks[0].run_id)
-        || !continuous_replay(root, &ticks, replay_until)?
-    {
-        report.status = Status::RebuildIncomplete;
-        report.reason = Some(
-            "Recorded Tick evidence is unsealed or its replay continuity is unverified".into(),
-        );
-        return record_report(&mut store, report);
-    }
-    let recovered = tick_repair::recover(&ticks, &reference_rows, phases);
-    let mut replay_ticks = Vec::with_capacity(ticks.len() + recovered.len());
-    let mut additions = recovered.iter().peekable();
-    for (index, row) in ticks.into_iter().enumerate() {
-        replay_ticks.push(row.tick);
-        while let Some(tick) = additions.next_if(|tick| tick.after_index == index) {
-            replay_ticks.push(tick.bar_input(&future, &day_label)?);
-        }
-    }
-    let rebuilt = match replay(
-        future,
-        calendar.clone(),
-        kind,
-        first,
-        replay_ticks,
-        replay_until,
-    ) {
-        Ok(bars) => bars,
-        Err(error) => {
-            report.status = Status::RebuildIncomplete;
-            report.reason = Some(format!(
-                "Adapter replay could not establish the range: {error:#}"
-            ));
-            return record_report(&mut store, report);
-        }
-    };
-    report.recovered_ticks = recovered;
-    let _writer = publish::write_lock(root)?;
-    publish::recover(root)?;
-    let previous = store.bars(kind, lower, upper, publish::now()?)?;
-    let by_end: BTreeMap<_, _> = previous.iter().map(|bar| (bar.ts_event, *bar)).collect();
-    let mut changes = Vec::new();
-    let mut rebuilt_ends = std::collections::BTreeSet::new();
-    for bar in rebuilt
-        .into_iter()
-        .filter(|bar| lower <= bar.ts_event && start < bar.ts_event && bar.ts_event <= upper)
-    {
-        ensure!(
-            rebuilt_ends.insert(bar.ts_event),
-            "Adapter replay produced duplicate Bar windows"
-        );
-        match by_end.get(&bar.ts_event) {
-            Some(before) => {
-                if let Some(change) = Change::between(*before, bar) {
-                    report.modified += 1;
-                    changes.push(change);
-                }
-            }
-            None => {
-                report.inserted += 1;
-                changes.push(Change::Insert(bar));
-            }
-        }
-    }
-    report.unresolved_windows = planned
-        .into_iter()
-        .take_while(|window| *window <= upper)
-        .chain(previous.iter().map(|bar| bar.ts_event))
-        .filter(|window| start < *window && !rebuilt_ends.contains(window))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    report.status = if rebuilt_ends.is_empty() || !report.unresolved_windows.is_empty() {
-        report.reason = Some("The Adapter replay did not establish every affected window".into());
-        Status::RebuildIncomplete
-    } else {
-        Status::Rebuilt
-    };
-    publish::publish(
-        &mut store,
-        kind,
-        &previous,
-        changes,
-        serde_json::to_value(&report)?,
+    report.output_rows = final_rows.len();
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(
+        file.as_file_mut(),
+        &TickFile {
+            instrument: future,
+            trading_day: day,
+            start,
+            end,
+            ticks: final_rows,
+        },
     )?;
+    file.as_file().sync_all()?;
+    let report = archive_report(root, now, report)?;
+    file.persist_noclobber(output)?;
+    File::open(parent)?.sync_all()?;
     Ok(report)
 }
 
-fn record_report(store: &mut Store, report: Report) -> Result<Report> {
-    let _writer = publish::write_lock(&store.root)?;
-    publish::recover(&store.root)?;
-    publish::publish(
-        store,
-        report.bar_type,
-        &[],
-        Vec::new(),
-        serde_json::to_value(&report)?,
-    )?;
+fn archive_report(root: &Path, at: UnixNanos, report: Report) -> Result<Report> {
+    let directory = root
+        .join("reconciliation/tick-journal")
+        .join(report.trading_day.to_string());
+    fs::create_dir_all(&directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    serde_json::to_writer(file.as_file_mut(), &report)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(directory.join(format!("{:020}-{}.json", at.as_u64(), UUID4::new())))?;
+    for parent in directory.ancestors().take(4) {
+        File::open(parent)?.sync_all()?;
+    }
     Ok(report)
 }
 
@@ -429,27 +345,6 @@ fn contains(phases: &[TradingSession], time: UnixNanos, start: UnixNanos, end: U
         && phases
             .iter()
             .any(|phase| phase.start <= time && time <= phase.end)
-}
-
-fn scoped_window_end(
-    kind: BarType,
-    phases: &[TradingSession],
-    end: UnixNanos,
-) -> Result<Option<UnixNanos>> {
-    let inside = (end.as_u64() - 1).into();
-    if let Some(window) = intraday_bar_end_at(kind, phases, inside)? {
-        return Ok(Some(window));
-    }
-    // When the comparison ends during a recess, finish the window that
-    // contains the preceding close, including a window spanning the recess.
-    if let Some(phase) = phases
-        .iter()
-        .rev()
-        .find(|phase| phase.is_continuous() && phase.end <= end)
-    {
-        return intraday_bar_end_at(kind, phases, phase.end);
-    }
-    Ok(None)
 }
 
 fn groups(rows: &[ReferenceTick]) -> BTreeMap<UnixNanos, Vec<ReferenceTick>> {
@@ -545,54 +440,4 @@ fn continuous_replay(root: &Path, rows: &[RecordedTick], horizon: UnixNanos) -> 
     // Raw rows establish receipt even when an offline host did not journal a
     // socket event. A known disconnected state takes precedence.
     Ok(connected != Some(false))
-}
-
-fn replay(
-    future: FuturesContract,
-    calendar: Arc<TradingCalendar>,
-    kind: BarType,
-    first: UnixNanos,
-    ticks: Vec<CtpTick>,
-    horizon: UnixNanos,
-) -> Result<Vec<Bar>> {
-    let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    clock.borrow_mut().advance_time(first, true);
-    let client_id = ClientId::from("CTP-RECONCILE");
-    let (mut client, feed) =
-        CtpReplayDataClient::new(client_id, vec![future], calendar, clock.clone())?;
-    client.start()?;
-    client.subscribe_bars(SubscribeBars::new(
-        vec![kind],
-        Some(client_id),
-        Some(kind.instrument_id().venue),
-        Default::default(),
-        first,
-        None,
-        None,
-    ))?;
-    let mut bars = Vec::new();
-    let mut collect = |batch: Vec<Data>| -> Result<()> {
-        for item in batch {
-            let Data::Bar(bar) = item else {
-                anyhow::bail!("Unexpected Adapter replay data");
-            };
-            bars.push(bar);
-        }
-        Ok(())
-    };
-    for tick in ticks {
-        let at = tick.ts_init;
-        while let Some(deadline) = feed.next_deadline().filter(|deadline| *deadline < at) {
-            clock.borrow_mut().advance_time(deadline, true);
-            collect(feed.close_due()?)?;
-        }
-        clock.borrow_mut().advance_time(at, true);
-        collect(feed.ingest(tick)?)?;
-    }
-    while let Some(deadline) = feed.next_deadline().filter(|deadline| *deadline <= horizon) {
-        clock.borrow_mut().advance_time(deadline, true);
-        collect(feed.close_due()?)?;
-    }
-    client.stop()?;
-    Ok(bars)
 }

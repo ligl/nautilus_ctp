@@ -2,77 +2,22 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
-use jiff::{Timestamp, tz};
-use nautilus_core::{UUID4, UnixNanos};
-use nautilus_ctp::{
-    calendar::TradingSession,
-    market_data::{CtpMarketDataLevel, CtpTick},
-};
-use nautilus_model::instruments::FuturesContract;
+use nautilus_core::UUID4;
+use nautilus_ctp::calendar::TradingSession;
 use serde::Serialize;
 
-use crate::RecordedTick;
-
 use super::ReferenceTick;
+use crate::{RecordedTick, tick_file::RecoveredTick};
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct RecoveredTick {
+pub(super) struct Repair {
     #[serde(skip)]
     pub(super) after_index: usize,
-    ts_event: UnixNanos,
-    ts_init: UnixNanos,
-    volume: i32,
-    last_price: Option<f64>,
-    turnover: Option<f64>,
+    #[serde(flatten)]
+    pub(super) tick: RecoveredTick,
     run_id: UUID4,
     preceding_sequence: u64,
     following_sequence: u64,
-}
-
-impl RecoveredTick {
-    /// Supplies only the reference facts read by the Bar producer.
-    pub(super) fn bar_input(&self, future: &FuturesContract, day: &str) -> Result<CtpTick> {
-        let timestamp = Timestamp::from_nanosecond(i128::from(self.ts_event.as_u64()))?;
-        let local = timestamp.to_zoned(tz::db().get("Asia/Shanghai")?);
-        let absent = CtpMarketDataLevel {
-            price: None,
-            volume: 0,
-        };
-        Ok(CtpTick {
-            instrument_id: future.id,
-            sdk_instrument_id: future.raw_symbol.to_string(),
-            exchange_id: String::new(),
-            exchange_instrument_id: String::new(),
-            trading_day: day.to_owned(),
-            action_day: local.date().strftime("%Y%m%d").to_string(),
-            update_time: local.time().strftime("%H:%M:%S").to_string(),
-            update_millis: timestamp.subsec_nanosecond() / 1_000_000,
-            last_price: self.last_price,
-            prev_settlement_price: None,
-            prev_close_price: None,
-            prev_open_interest: None,
-            open_price: None,
-            highest_price: None,
-            lowest_price: None,
-            volume: self.volume,
-            turnover: self.turnover,
-            open_interest: None,
-            close_price: None,
-            settlement_price: None,
-            upper_limit_price: None,
-            lower_limit_price: None,
-            prev_delta: None,
-            curr_delta: None,
-            bids: [absent; 5],
-            asks: [absent; 5],
-            average_price: None,
-            banding_upper_price: None,
-            banding_lower_price: None,
-            exchange_timestamp: Some(self.ts_event),
-            ts_init: self.ts_init,
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +31,7 @@ pub(super) fn recover(
     native: &[RecordedTick],
     reference: &[ReferenceTick],
     phases: &[TradingSession],
-) -> Vec<RecoveredTick> {
+) -> Vec<Repair> {
     let mut observed = BTreeMap::<_, Vec<_>>::new();
     for (index, row) in native.iter().enumerate() {
         if let Some(timestamp) = row.tick.exchange_timestamp {
@@ -171,7 +116,7 @@ fn unique_positions(
 }
 
 fn recover_between(
-    output: &mut Vec<RecoveredTick>,
+    output: &mut Vec<Repair>,
     native: &[RecordedTick],
     left: usize,
     missing: &[Observation],
@@ -231,13 +176,15 @@ fn recover_between(
         if receipt > last {
             return;
         }
-        group.push(RecoveredTick {
+        group.push(Repair {
             after_index: left,
-            ts_event: row.timestamp,
-            ts_init: receipt.into(),
-            volume: row.volume,
-            last_price: row.last_price,
-            turnover: row.turnover,
+            tick: RecoveredTick {
+                ts_event: row.timestamp,
+                ts_init: receipt.into(),
+                volume: row.volume,
+                last_price: row.last_price,
+                turnover: row.turnover,
+            },
             run_id: before.run_id,
             preceding_sequence: before.sequence,
             following_sequence: after.sequence,

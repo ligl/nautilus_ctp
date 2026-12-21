@@ -1526,3 +1526,13 @@ OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测�
 补齐用例从同一连续阶段的相邻实采锚点推导一个源时刻下的两条遗漏 Tick，保持重数及顺序。两条的 `ts_event` 相同，`ts_init` 均为已知源时刻后 6 毫秒。补齐输入改变了 Adapter 重算后的分钟最高价，原始快照分区仍只保存实采记录。推导字段和锚点保存在对账报告中。真实 GM 样本的完整覆盖和日终最终性仍按各自证据判定。
 
 锁定依赖下，CTP 和 OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项。每个 SDK 的本地 LiveNode 与 Backtest 共用 Catalog 用例另通过 1 项。无 SDK 的 store 通过 2 项。发布测试覆盖原子交换前后中断、写入侧恢复、修正后较早的 `ts_init` 和旧格式待安装事务。证据在 `test_data/local/evidence/validation/ctp-md-store-history-independence/`。本轮未执行全仓回归或连接柜台。
+
+### ctp-md-store Tick 对账与多周期聚合拆分（2026-12-21）
+
+基线 `08c7d85`。独立 `reconcile` 按合约、业务交易日和指定时段处理实采 Tick 与归一化的第三方 Tick。核对完成后输出最终 Tick 文件，保留实采和补齐记录的两个领域时间及顺序。存在未决差异时保留 Tick 报告，退出时没有最终文件。该命令无需指定 BarType。
+
+`aggregate` 接受一个最终 Tick 文件和多个标准 BarType。一次 Adapter 回放生成各周期的 Bar，按序列原子发布到目标 Catalog。写入侧的暂存和恢复位于 `bar-publication/`，旧对账归档及待提交事务仍可恢复。策略仍通过标准历史请求和 store 查询消费结果。命令见 [盘后运行](../design/ctp-md-store.md#53-盘后运行)。
+
+定向用例验证两条同源时刻的补齐 Tick 保持推导接收时间和顺序。同一文件在独立 Catalog 一次写入 `1m`、`5m`，可重复聚合。未决样本没有最终 Tick 文件，覆盖短区间时仅发布完整 Bar。Backtest 策略用标准 `request_bars` 读到独立聚合作业更新的 Bar，成交量由 2 手变为 3 手。用例还覆盖原子发布前后中断和旧格式恢复。
+
+锁定依赖下，CTP 和 OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项。本地 Native LiveNode 与 Backtest 共用 Catalog 的夹具用例每个 SDK 另通过 1 项。无 SDK 的 `store` 通过 2 项。三种配置的 `cargo check --locked --offline --all-targets` 通过。本轮未执行全仓回归或连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-split-jobs/`。

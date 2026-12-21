@@ -2,15 +2,12 @@
 
 mod support;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{fs, time::SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use ctp_md_store::{
     Recording, Store, StoreHistory,
+    aggregate::aggregate,
     reconcile::{Reference, ReferenceTick, Scope, reconcile},
 };
 use jiff::Timestamp;
@@ -37,24 +34,12 @@ fn timestamp(ns: u64) -> Timestamp {
     Timestamp::from_nanosecond(i128::from(ns)).unwrap()
 }
 
-fn journal(root: &Path, kind: BarType) -> PathBuf {
-    root.join("reconciliation/journal").join(kind.to_string())
-}
-
-fn entries(root: &Path, kind: BarType) -> Result<Vec<PathBuf>> {
-    let mut paths = fs::read_dir(journal(root, kind))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    paths.sort_unstable();
-    Ok(paths)
-}
-
 fn visible(store: &mut Store, kind: BarType, cutoff: UnixNanos) -> Result<Vec<Bar>> {
     store.bars(kind, NIGHT.into(), (NIGHT + 180 * SECOND).into(), cutoff)
 }
 
 #[test]
-fn fills_a_missing_tick_group_with_inferred_receipts_and_replays_the_bar() -> Result<()> {
+fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path();
     let calendar = calendar();
@@ -104,12 +89,13 @@ fn fills_a_missing_tick_group_with_inferred_receipts_and_replays_the_bar() -> Re
         ],
     );
     let day = "2026-10-12".parse()?;
-    let from = NIGHT - 2 * SECOND;
-    let until = NIGHT + 60 * SECOND;
+    let from = NIGHT - 60 * SECOND;
+    let until = NIGHT + 300 * SECOND;
     let before_job = now()?;
+    let output = path.join("ticks.json");
     let report = serde_json::to_value(reconcile(
         path,
-        calendar,
+        &calendar,
         Scope {
             trading_day: Some(day),
             session: Some((timestamp(from), timestamp(until))),
@@ -123,9 +109,23 @@ fn fills_a_missing_tick_group_with_inferred_receipts_and_replays_the_bar() -> Re
             start: from.into(),
             end: until.into(),
             complete: true,
-            ticks: reference_rows[..5].to_vec(),
+            ticks: reference_rows,
         },
+        &output,
     )?)?;
+    assert_eq!(report["status"], "repaired");
+    assert!(report.get("bar_type").is_none());
+    assert!(visible(&mut store, kind, now()?)?.is_empty());
+    let audited = path.join("reconciliation/tick-journal/2026-10-12");
+    assert_eq!(fs::read_dir(&audited)?.count(), 1);
+    let data: serde_json::Value = serde_json::from_reader(fs::File::open(&output)?)?;
+    let rows = data["ticks"].as_array().context("No finalized Tick rows")?;
+    assert_eq!(rows.len(), 6);
+    for (row, volume) in rows[2..4].iter().zip([2, 3]) {
+        assert_eq!(row["recovered"]["ts_event"], json!(event));
+        assert_eq!(row["recovered"]["ts_init"], json!(inferred));
+        assert_eq!(row["recovered"]["volume"], volume);
+    }
     let repairs = report["recovered_ticks"]
         .as_array()
         .context("Missing recovered Tick audit rows")?;
@@ -135,17 +135,50 @@ fn fills_a_missing_tick_group_with_inferred_receipts_and_replays_the_bar() -> Re
         assert_eq!(row["ts_init"], json!(inferred));
         assert_eq!(row["volume"], volume);
     }
-    let bars = visible(&mut store, kind, before_job)?;
-    assert_eq!(bars.len(), 1);
-    assert_eq!(bars[0].high, nautilus_model::types::Price::from("3130"));
-    assert_eq!(bars[0].volume, Quantity::from(4));
-    assert!(bars[0].ts_init < before_job);
     assert_eq!(
         store
             .snapshots(future.id, NIGHT.into(), until.into())?
             .len(),
-        2
+        3
     );
+
+    // The destination has no recording or Tick audit, only the completed file is passed in.
+    let destination = path.join("aggregated");
+    let five: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", future.id).parse()?;
+    let results = aggregate(&destination, calendar.clone(), &output, &[kind, five])?;
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.inserted)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_eq!(fs::read_dir(&audited)?.count(), 1);
+    assert!(!destination.join("reconciliation/tick-journal").exists());
+    assert!(!destination.join("reconciliation/journal").exists());
+    let history = StoreHistory::new(destination.clone(), calendar.clone());
+    for (kind, end, volume) in [(kind, NIGHT + 60 * SECOND, 4), (five, until, 5)] {
+        let end = UnixNanos::from(end);
+        let result = history.bars(BarHistoryQuery {
+            bar_type: kind,
+            start: Some(end),
+            end,
+            limit: None,
+            available_at: before_job,
+        })?;
+        assert_eq!(result.incomplete, None);
+        assert_eq!(result.bars.len(), 1);
+        assert_eq!(
+            result.bars[0].high,
+            nautilus_model::types::Price::from("3130")
+        );
+        assert_eq!(result.bars[0].volume, Quantity::from(volume));
+        assert!(result.bars[0].ts_init < before_job);
+    }
+    let repeated = aggregate(&destination, calendar, &output, &[five])?;
+    assert_eq!(repeated[0].inserted, 0);
+    assert_eq!(repeated[0].updated, 0);
+    assert_eq!(fs::read_dir(&audited)?.count(), 1);
     Ok(())
 }
 
@@ -202,7 +235,7 @@ fn history_coverage_follows_each_period_across_the_recess() -> Result<()> {
 }
 
 #[test]
-fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> {
+fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path();
     let calendar = calendar();
@@ -233,7 +266,7 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     writer.bar(unrelated)?;
     writer.finish(true)?;
 
-    let from = NIGHT - 2 * SECOND;
+    let from = NIGHT - 60 * SECOND;
     let until = NIGHT + 120 * SECOND;
     let scope = Scope {
         trading_day: Some("2026-10-12".parse()?),
@@ -261,7 +294,8 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
         not_before: Some(timestamp(now()?.as_u64() + 60 * SECOND)),
         ..scope.clone()
     };
-    let denied = reconcile(path, calendar.clone(), later, reference(false)).unwrap_err();
+    let output = path.join("ticks.json");
+    let denied = reconcile(path, &calendar, later, reference(false), &output).unwrap_err();
     assert!(denied.to_string().contains("is due at"));
 
     let previous_cutoff = now()?;
@@ -274,24 +308,31 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     let mut store = Store::open(path)?;
     let matching = serde_json::to_value(reconcile(
         path,
-        calendar.clone(),
+        &calendar,
         scope.clone(),
         reference(false),
+        &output,
     )?)?;
     assert_eq!(matching["status"], "matched");
-    assert_eq!(matching["inserted"], 0);
     assert_eq!(visible(&mut store, kind, now()?)?, [old, unrelated]);
 
+    let unresolved = path.join("unresolved.json");
     let changed = serde_json::to_value(reconcile(
         path,
-        calendar.clone(),
+        &calendar,
         scope.clone(),
         reference(true),
+        &unresolved,
     )?)?;
-    assert_eq!(changed["status"], "rebuilt", "{changed:#}");
-    assert_eq!(changed["inserted"], 1);
-    assert_eq!(changed["modified"], 1);
+    assert_eq!(changed["status"], "unverified", "{changed:#}");
     assert_eq!(changed["differences"].as_array().unwrap().len(), 1);
+    assert!(!unresolved.exists());
+    assert_eq!(visible(&mut store, kind, now()?)?, [old, unrelated]);
+    let five: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", first.id).parse()?;
+    let result = aggregate(path, calendar.clone(), &output, &[kind, five])?;
+    assert_eq!(result[0].inserted, 1);
+    assert_eq!(result[0].updated, 1);
+    assert_eq!(result[1].generated, 0, "comparison covers only two minutes");
     let current = visible(&mut store, kind, now()?)?;
     assert_eq!(current.len(), 3);
     assert_eq!(current[0].volume, Quantity::from(1));
@@ -301,68 +342,33 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     assert_eq!(current[2], unrelated);
     assert_eq!(visible(&mut store, kind, previous_cutoff)?, current);
 
-    let five_minute: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", first.id).parse()?;
-    let rebuilt = serde_json::to_value(reconcile(
-        path,
-        calendar.clone(),
-        Scope {
-            bar_type: Some(five_minute),
-            ..scope.clone()
-        },
-        reference(true),
-    )?)?;
-    assert_eq!(rebuilt["status"], "rebuilt", "{rebuilt:#}");
-    assert_eq!(rebuilt["inserted"], 1);
-    let five_end = (NIGHT + 300 * SECOND).into();
-    let five = store.bars(five_minute, five_end, five_end, now()?)?;
-    assert_eq!(five.len(), 1);
-    assert_eq!(five[0].volume, Quantity::from(2));
-    assert_eq!(visible(&mut store, kind, now()?)?, current);
-
-    let hourly: BarType = format!("{}-1-HOUR-LAST-EXTERNAL", first.id).parse()?;
-    let recess = NIGHT + 130 * 60 * SECOND;
-    let hourly_reference = Reference {
-        end: recess.into(),
-        ..reference(true)
-    };
-    let hourly_report = serde_json::to_value(reconcile(
-        path,
-        calendar.clone(),
-        Scope {
-            bar_type: Some(hourly),
-            session: Some((timestamp(from), timestamp(recess))),
-            ..scope.clone()
-        },
-        hourly_reference,
-    )?)?;
-    assert_eq!(
-        hourly_report["status"], "rebuild_incomplete",
-        "{hourly_report:#}"
-    );
-    assert_eq!(hourly_report["inserted"], 1);
-    assert_eq!(
-        hourly_report["unresolved_windows"],
-        json!([UnixNanos::from(NIGHT + 120 * 60 * SECOND)])
-    );
-
-    // Simulate interruption before the atomic exchange. Readers see the
-    // whole old partition and do not consult the prepared transaction.
-    let archived = entries(path, kind)?.pop().unwrap();
-    let pending = path.join("reconciliation/pending");
-    fs::rename(&archived, &pending)?;
+    let revision = fs::read_dir(&partition)?
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(".ctp-revision-")
+                .map(str::to_owned)
+        })
+        .context("Missing installed partition revision")?;
+    let pending = path.join("bar-publication/pending");
+    let manifest = json!({"at": now()?, "kind": kind, "revision": revision});
+    // Before the atomic exchange the published partition is unchanged.
     let prepared = pending.join("catalog/data/bars").join(kind.to_string());
     fs::create_dir_all(prepared.parent().unwrap())?;
     fs::rename(&partition, &prepared)?;
     fs::rename(backup.path(), &partition)?;
+    serde_json::to_writer(fs::File::create(pending.join("batch.json"))?, &manifest)?;
     assert_eq!(visible(&mut store, kind, now()?)?, [old, unrelated]);
 
     Recording::start(path, calendar.clone())?.finish(true)?;
     assert!(!pending.exists());
-    assert!(archived.is_dir());
     assert_eq!(visible(&mut store, kind, previous_cutoff)?, current);
 
-    // A crash after the exchange and before archiving has the new partition.
-    fs::rename(&archived, &pending)?;
+    // After the exchange the marker identifies the published partition.
+    fs::create_dir(&pending)?;
+    serde_json::to_writer(fs::File::create(pending.join("batch.json"))?, &manifest)?;
     assert_eq!(visible(&mut store, kind, now()?)?, current);
     let history = StoreHistory::new(path.to_owned(), calendar.clone());
     let latest = history.bars(BarHistoryQuery {
@@ -375,19 +381,14 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     assert_eq!(latest.bars, [current[1]]);
     Recording::start(path, calendar.clone())?.finish(true)?;
     assert!(!pending.exists());
-    assert!(archived.is_dir());
-    let repeated = serde_json::to_value(reconcile(
-        path,
-        calendar.clone(),
-        scope.clone(),
-        reference(true),
-    )?)?;
-    assert_eq!(repeated["inserted"], 0);
-    assert_eq!(repeated["modified"], 0);
+    let repeated = aggregate(path, calendar.clone(), &output, &[kind])?;
+    assert_eq!(repeated[0].inserted, 0);
+    assert_eq!(repeated[0].updated, 0);
     assert_eq!(visible(&mut store, kind, now()?)?, current);
 
     // Exercise recovery with an evidenced removal. A missing replay result
     // alone is not authorization to create this operation.
+    let pending = path.join("reconciliation/pending");
     let remove_at = now()?;
     let partition = path.join("catalog/data/bars").join(kind.to_string());
     let old_file = fs::read_dir(&partition)?
