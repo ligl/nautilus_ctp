@@ -1,10 +1,13 @@
 //! Local CTP recording and canonical Nautilus Catalog access.
 
+mod publish;
 mod snapshot;
 mod writer;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 mod history;
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+pub mod reconcile;
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 pub mod record;
 
@@ -13,7 +16,10 @@ pub use history::StoreHistory;
 pub use snapshot::RecordedTick;
 pub use writer::Recording;
 
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
@@ -25,14 +31,17 @@ use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 
 /// Reads the store's current data. A successful read does not establish coverage.
 pub struct Store {
+    root: PathBuf,
     catalog: ParquetDataCatalog,
 }
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
+        let root = root.canonicalize()?;
         let path = root.join("catalog");
         ensure!(path.is_dir(), "No store catalog at {}", path.display());
         Ok(Self {
+            root,
             catalog: ParquetDataCatalog::builder()
                 .uri(path.to_str().context("Catalog path must be UTF-8")?)
                 .build()?,
@@ -57,7 +66,9 @@ impl Store {
             start.as_u64(),
             end.as_u64()
         );
-        let mut bars = self
+        let _reading = publish::read_lock(&self.root)?;
+        let overlay = publish::overlay(&self.root, bar_type, Some(start), end, available_at)?;
+        let bars = self
             .catalog
             .query::<Bar>()
             .identifiers(vec![bar_type.to_string()])
@@ -65,8 +76,20 @@ impl Store {
             .end(available_at)
             .where_clause(&filter)
             .execute()?;
-        bars.sort_unstable_by_key(|bar| bar.ts_event);
-        Ok(bars)
+        let mut visible = BTreeMap::new();
+        for bar in bars {
+            if let Some(bar) = overlay.row(bar) {
+                ensure!(
+                    visible.insert(bar.ts_event, bar).is_none(),
+                    "Duplicate CTP Bar window at {} for {bar_type}",
+                    bar.ts_event
+                );
+            }
+        }
+        for bar in overlay.restored() {
+            visible.insert(bar.ts_event, bar);
+        }
+        Ok(visible.into_values().collect())
     }
 
     /// Reads an inclusive range of raw receipt times for one instrument.

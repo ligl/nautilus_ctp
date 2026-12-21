@@ -1,8 +1,8 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已实现独立录制、分钟 Bar 落盘，以及 Live 和 Backtest 的标准历史查询接入。其余阶段见开发计划。
+状态：已实现独立录制、分钟 Bar 落盘、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生分钟 Bar 重算。第三方 Tick 实样资格和多周期聚合在后续阶段验收。
 
-`ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源校对、补齐和修正。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
+`ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后使用独立来源核对 Tick，有差异时用 Adapter 重算受影响的 Bar。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
 ## 1. 数据流和职责
 
@@ -15,11 +15,12 @@ flowchart LR
     Record --> Raw[原始快照和覆盖记录]
     Raw --> Intraday[盘中收线与落盘]
     Intraday --> Catalog[唯一的 Nautilus Catalog]
-    Raw --> Replay[盘后原生回放]
-    Replay --> Reconcile[逐窗对账]
-    Vendor[GM 等独立历史来源] --> Reconcile
-    Reconcile -->|补齐或修正受影响记录| Catalog
-    Reconcile --> Diffs[可逆对账差异]
+    Raw --> Reconcile[盘后 Tick 对账]
+    Vendor[GM 等第三方 Tick] --> Reconcile
+    Reconcile -->|确认差异| Replay[Adapter 回放和聚合]
+    Raw --> Replay
+    Replay -->|更新受影响 Bar| Catalog
+    Replay --> Diffs[可逆 Bar 差异]
     Strategy[Live 策略] -->|标准历史请求| Adapter
     Backtest[Nautilus Backtest] --> ReplayAdapter[CTP 回放适配入口]
     Adapter -->|委托历史查询| History[store 历史查询接口]
@@ -45,30 +46,29 @@ flowchart LR
 
 已有效收线的 Bar 落盘后即进入历史查询，包括本交易日的 Bar。盘中产物遵循现有收线与数据校验规则，其生成和持久化不得给策略热路径增加一套重复聚合。断线只影响相应窗口，断线前已有的有效 Bar 与恢复后满足收线条件的 Bar 仍可查询。跨越缺口且证据不足的部分聚合不得作为完整 Bar 提供。
 
-## 3. 盘后对账和多周期 Bar
+## 3. 盘后 Tick 对账和 Bar 重算
 
-盘后对账按交易日核验已经落盘的 Bar。作业读取录制分段、合约定义、交易日历和第三方历史文件，必要时用现有回放路径复核原生分钟 Bar。按合约、单位、阶段和窗口标签逐窗比较 OHLCV。对账未完成或第三方未响应时，已有有效 Bar 继续可查。空窗须有未成交覆盖的证据，缺记录或两侧都无记录只表示覆盖未证实。第三方额外快照不用于构造原生 Tick 或接收时间。
+对账在相关交易日收盘以后执行，具体执行时点可配置。默认处理运行时上海日期对应的当天交易日，也可指定交易日重跑，或将比较范围限定为该交易日内的指定交易时段。夜盘按日历映射到业务交易日。作业用实际日历检查收盘时刻及所选时段，避免把休市日期、尚未收盘的交易日或错误归属的时段当成已完成范围。
 
-首版对账和聚合规则如下。
+对账比较录制的 CTP Tick 和第三方 Tick，按合约身份、交易日、时段、已确认的源标签映射、共同字段及重数判定。对照一致时记录结果，已有聚合 Bar 继续使用。有已确认的 Tick 差异时，Adapter 用原生 Tick 证据重放并重算受影响的窗口，保留建立计数器基线和完成收线所需的前后文。第三方 Tick 提供对照证据，聚合规则、输入准入和生成结果由 Adapter 决定。
 
-- 对照一致时保留原记录。发现差异时记录来源和原因，有可靠证据才补齐或修正。尚未解决的差异不否定其他已有的有效 Bar。
-- GM 等来源有而原生缺失时保留补齐候选。来源在相应市场、合约和阶段的字段、标签、覆盖和可见时刻满足已验策略后，才将历史 Bar 写入 Catalog，并标记其第三方来源。
-- 记录已知缺口及影响的窗口。缺少依据的窗口及依赖它的上级周期不作为完整 Bar 写入。
-- 使用交易日历和已验证的窗口规则，从合格分钟数据生成配置所需的日内周期。首批验收 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。日线需独立核对日终统计和最终性，周线只使用已最终确认且覆盖完整交易周的日线。更高周期按配置和相同覆盖约束生成。
+尚未完成对账、来源不可比或重算缺少原生证据时，已有有效 Bar 继续可查，并记录相关窗口的未决状态。两侧都无记录时仍需有未成交覆盖的证据。第三方 Bar 不进入这一工作流，第三方独有 Tick 也不构造为 CTP 原生 Tick 或接收时刻。
+
+多周期 Bar 复用 Adapter 已验证的时段和聚合语义。重算覆盖受差异影响的配置周期。首批验收 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。日线需独立核对 Adapter 收线所需的日终事实，周线只使用已最终确认且覆盖完整交易周的证据。
 
 标准 `Bar` 与合约定义使用官方 `ParquetDataCatalog` 写入，Live 和 Backtest 共用同一套 Parquet 文件。每个 `BarType` 和窗口结束时间只对应一条当前正式 Bar。盘中写入和盘后修正作用于同一份数据。若后续持久化持仓量等扩展字段，只单独保存新增字段和关联标识，保证标准消费者可以独立读取 `Bar`。
 
 Catalog 文件名描述文件时间边界。store 查询时根据交易日历、已有记录和录制异常判断所请求的覆盖。文件索引由 Nautilus 管理，store 私有元数据记录来源和已知异常，供查询、盘后处理和运维使用。
 
-每次对账记录结果及本次可逆差异。日志记录 `BarType`、窗口结束时间、来源、实际生效时刻以及反向操作所需的数据。
+每次对账记录所选交易日、时段、Tick 对照结果及重算产生的本次可逆差异。只在重算结果改变时更新 Catalog。日志记录 `BarType`、窗口结束时间、来源、实际生效时刻以及反向操作所需的数据。
 
 | 操作 | 对账差异 | 恢复方式 |
 | --- | --- | --- |
-| 修改 | 变动字段的旧值和新值，包括实际变动的时间字段 | 恢复旧值 |
+| 修改 | OHLCV 中实际变动字段的旧值和新值，沿用原 Bar 的发布时间 | 恢复旧值 |
 | 补齐 | 新增记录的标识和完整值 | 移除此条新增记录 |
 | 移除错误记录 | 被移除记录的标识和完整旧值 | 恢复该记录 |
 
-修正只原子替换受影响的 Parquet 分区。差异日志与目录更新使用可恢复的提交过程，重启后能判断批次是否生效并安全重试，避免已更新数据缺少对应差异，或一次修正被重复应用。从当前数据逆序撤销后来已生效的差异，即可恢复指定对账前的数据。持久化保留一套当前 Catalog 和差异日志。策略查询无需选择版本，已交付的实时 Bar 保持原状。
+修正按文件原子替换受影响的 Parquet 数据。待安装批次的清单持久化后，store 查询按整批差异计算可见结果，即使进程在安装文件之间退出也可继续查询。下次录制或对账先完成待安装批次，再继续写入。直接扫描 Parquet 的消费者应在批次安装完成后读取；批次可见性及历史版本由 store 查询入口提供。回看历史时按生效时间逆序撤销差异。原窗口的修正在批次生效后可见，补齐 Bar 的 `ts_init` 取批次生效时间。缺少重算结果只会留下未决窗口，移除需要独立的证据。
 
 ## 4. Live 预热和 Backtest
 
@@ -76,7 +76,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 宿主注入 `StoreHistory` 后，标准 `request_bars` 从 store 查询。现有 JSON 历史配置仍供原调用方和扩展 Bar 使用。store 首版提供标准外部 `1m LAST` Bar，单次最多返回 4096 根，其他周期在相应阶段接入。
 
-明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有分钟收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。读取已落盘文件时，`ts_event` 决定窗口标签，`ts_init` 受请求时点约束。盘后修正的可见时刻将在对账阶段通过差异日志处理。
+明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有分钟收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。`ts_event` 决定窗口标签，`ts_init` 和对账批次生效时间共同约束可见结果。
 
 锁定版 Nautilus Core 用响应的时间范围筛选 `ts_init`。若已选中的收线 Bar 在窗口结束后才发布，Adapter 将响应的上界调整到这些记录的实际发布时间。实际选取仍受原请求窗口和请求时点约束，Bar 的两个时间字段保持原值。
 
@@ -84,7 +84,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 ### 5.1 Crate 边界和依赖
 
-`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 提供写盘、恢复和 Catalog 查询。`bin` 已提供 `record`，盘后对账和检查命令随相应阶段交付。
+`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 提供写盘、恢复和 Catalog 查询。`bin` 提供 `record` 和盘后 `reconcile`。
 
 编译依赖方向为 `ctp-md-store → nautilus_ctp`。独立录制复用 `nautilus_ctp` 的行情客户端，盘后作业复用其回放和 Bar 聚合。`nautilus_ctp` 可单独构建。构建 `ctp-md-store` 时，Cargo 构建或复用所需的 `nautilus_ctp`。录制队列的接入接口由 `nautilus_ctp` 提供，写盘端由 `ctp-md-store` 的 `lib` 实现。两库由策略宿主在构建 `LiveNode` 时连接，共用同一个 CTP DataClient 和同一套 CTP SDK feature。接入无需更改 Nautilus Core 或 ctp2rs。
 
@@ -96,7 +96,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 | `tools/ctp-md-store/src/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
 | `tools/ctp-md-store/src/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
 | [CTP 行情处理路径](../../src/data.rs) | 策略随录在 Core 入口前的非阻塞旁路 |
-| `tools/ctp-md-store/src/reconcile.rs` | 调用回放、独立对账、逐窗选择及多周期聚合 |
+| `tools/ctp-md-store/src/reconcile.rs` | 盘后执行时点和交易范围、Tick 对照及条件触发 Adapter 回放 |
 | `tools/ctp-md-store/src/publish.rs` | Nautilus Catalog 写入、对账差异提交和异常恢复 |
 | `tools/ctp-md-store/tests/` | 多合约录制、盘中查询、缺口、对账差异恢复和标准 Adapter 消费验证 |
 | [Goldminer](../../tools/goldminer/README.md) | 盘后第三方下载、字段解析和验证依据 |
@@ -133,7 +133,26 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
 
 `Store::bars` 可在录制进行时按窗口结束时间和可见时间读取已经落盘的分钟 Bar。同一序列连续收线而发布时间相同时，写入的 `ts_init` 在前一根的基础上递增 1 纳秒，使各个 Parquet 文件的时间区间互不重叠。窗口结束时间和 OHLCV 仍由 Adapter 产生。盘后命令的输入由调度者按合约交易日准备。
 
-### 5.3 Live 与 Backtest 历史接入
+### 5.3 盘后运行
+
+调度器在配置的时点调用 `reconcile`。省略 `--trading-day` 时使用上海当天交易日，省略时段参数时覆盖该交易日的计划交易时段。默认允许执行的最早时间是最后连续交易阶段收盘加 Adapter 的收线延迟。可用 `--delay-after-close` 按秒推迟，也可用带时区的 `--not-before` 指定绝对时点。条件同时生效，提前调用会报告尚未到期。
+
+```bash
+cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
+  reconcile --store "$STORE_DIR" --calendar config/calendar \
+  --reference "$TICK_REFERENCE" --delay-after-close 300
+
+cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
+  reconcile --store "$STORE_DIR" --calendar config/calendar \
+  --reference "$TICK_REFERENCE" --trading-day "$TRADING_DAY" \
+  --session-start "$SESSION_START" --session-end "$SESSION_END"
+```
+
+`--session-start` 和 `--session-end` 成对提供，使用带时区的时间戳。若所选区间跨休市，作业只比较计划时段内的 Tick。一次调用处理一份合约和交易日的参考文件。参考 JSON 包含 `source`、可追溯的归一化证据 `evidence`、`instrument`、`trading_day`、已知覆盖的 `start` 和 `end`、`complete` 及 `ticks`。时间坐标使用 Unix 纳秒，Tick 按已核实映射后的源时间排列，保留同时间戳的顺序和重数。首版对照字段为 `timestamp`、累计 `volume`、`last_price` 和累计 `turnover`。GM 实样的字段与标签归一化资格按市场和时段验收。
+
+对账报告与可逆差异保存在 `reconciliation/journal/`。原生录制未封口、来源覆盖不足或断线无法确认原生回放连续性时，报告未决并保留已有 Bar，待证据齐备后可重新执行。
+
+### 5.4 Live 与 Backtest 历史接入
 
 宿主将同一数据根目录和交易日历传给 `StoreHistory`。在 LiveNode 已有的 `add_data_client_with_routing` 调用中传入下列工厂。
 
@@ -155,7 +174,7 @@ let client = client.with_history_source(source);
 
 策略使用正常的 `request_bars`，可沿用既有 `update_subscriptions`。例如，指定截止时点并请求最近 200 根分钟 Bar，收到完成响应后按是否存在失败原因决定是否启用依赖预热的策略逻辑。
 
-### 5.4 策略宿主接入随录
+### 5.5 策略宿主接入随录
 
 1. 策略宿主依赖 `nautilus_ctp` 和 `ctp-md-store` 的 `lib`，通过库启动后台写盘任务并持有其生命周期句柄。
 2. 构建 `LiveNode` 时，将 store 的历史查询入口接到现有 CTP DataClient。启用随录时再接入录制队列的发送端。节点只注册一个 CTP DataClient，实际录制范围由策略订阅决定。
@@ -172,8 +191,8 @@ let client = client.with_history_source(source);
 | 0 基线与接口 | 核对锁定版 Nautilus 的 writer、Catalog、标准历史请求和回放入口，复跑已有回归并验证原始快照往返 | 无 SDK 的 Arrow/Catalog 验证、双 SDK 的历史预热和回放定向验证、官方 writer 快照往返。标明既有回归阻塞及仍待实测的路径 |
 | 1 独立录制与盘中分钟 Bar | 新建 store crate 的库和独立录制命令，复用现有行情会话与聚合，录制快照并把已收线的标准 `1m` Bar 写入 Catalog，提供 store 内部查询 | 用至少两个配置合约验证跨自然日夜盘、重数与顺序、分段封口及异常恢复。验证当日收线落盘即查、断线前后可用窗口可查，跨缺口的部分聚合不冒充完整 Bar |
 | 2 Live 预热与 Backtest | 将 store 的历史查询接入 CTP DataClient 与回放适配入口 | LiveNode 和实际 Nautilus 回测消费者通过标准请求读取同一份 Catalog。验证指定区间、历史不足、部分覆盖、首根实时 Bar 和无重复交付。保留现有本地历史来源的调用兼容性 |
-| 3 盘后分钟对账 | 支持离线第三方输入、逐窗对账、同一 Catalog 分区更新和可逆差异日志 | 覆盖修改、补齐及移除。注入提交中断，验证分区和日志可一起恢复、重试不重复应用、逆序撤销能还原盘中可见结果，对账中其他可用历史仍能查 |
-| 4 多周期与第三方实样 | 由合格分钟数据生成配置内周期，验证第三方来源及日线和周线最终性 | 验证 `1m`、`5m`、`15m`、`30m`、`60m`、`1d` 的时段边界、缺口传递和标准预热。通过真实来源核对日终统计，周线以完整且已确认的交易周为准 |
+| 3 盘后 Tick 对账 | 收盘后在可配置时点核对 Tick。默认当天交易日，支持指定交易日或交易时段。确认差异时用 Adapter 重算分钟 Bar，更新同一 Catalog 并记录可逆差异 | 一致时保留盘中 Bar，差异时验证重算后的修改和补齐。以独立证据夹具验证移除的发布与恢复。注入提交中断检查恢复、幂等重试和对账前结果重现。对账中其他可用历史仍能查 |
+| 4 多周期与第三方 Tick 实样 | 用 Adapter 生成配置内周期，验证第三方 Tick 对照资格以及日线和周线最终性 | 验证 `1m`、`5m`、`15m`、`30m`、`60m`、`1d` 的时段边界、缺口传递和标准预热。通过真实来源核对日终统计，周线以完整且已确认的交易周为准 |
 | 5 策略随录 | 在 Core 入站前为实际订阅的行情接入有界非阻塞队列，共用独立录制的后台 writer | 固定输入、订阅及策略配置，对比开关前后的策略收件延迟、尾延迟和分配。验证聚合只执行一次，队列饱和、慢盘和写失败时策略仍按原路径接收行情，录制缺口可核查 |
 
 ### 6.1 锁定版接口结论
@@ -183,4 +202,4 @@ let client = client.with_history_source(source);
 - 标准历史请求由 Nautilus Core 按原 ClientId 路由。Adapter 保留请求 ID、参数和原区间，后台执行 store 查询。查询按 Bar 的 `ts_event` 核对窗口，按 `ts_init` 约束可见性。Catalog 的文件索引和查询时间边界基于 `ts_init`，store 需以此为读盘条件再应用窗口语义。
 - 锁定版 `DataRequestFailed` 支持携带部分 `DataResponse`。覆盖已确认时返回标准响应，覆盖有缺口时携带区间内已有的 Bar 并报告失败，读取失败或不可用时报告失败。回放沿用已有的虚拟时钟响应机制。
 
-先完成离线闭环。连接柜台及第三方在线下载按实际环境和已授权范围执行。真实行情容量、第三方补齐资格和日线最终性各自依据实际结果验收。
+先完成离线闭环。连接柜台及第三方在线下载按实际环境和已授权范围执行。真实行情容量、第三方 Tick 对照资格和日线最终性各自依据实际结果验收。

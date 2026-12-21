@@ -88,6 +88,11 @@ impl Default for CtpBarClosePolicy {
 }
 
 impl CtpBarClosePolicy {
+    /// Upper bound for pending publication after the last trading phase ends.
+    pub fn max_delay_ns(self) -> u64 {
+        self.ordinary_ns.max(self.phase_end_ns).max(CLOSE_DELAY)
+    }
+
     pub fn from_millis(ordinary: u64, phase_end: u64) -> Result<Self> {
         Ok(Self {
             ordinary_ns: ordinary.checked_mul(1_000_000).context("Ordinary close budget overflow")?,

@@ -14,7 +14,7 @@ use nautilus_model::{
 };
 use nautilus_persistence::backend::parquet::paths::parse_filename_timestamps;
 
-use crate::Store;
+use crate::{Store, publish};
 
 const MAX_ROWS: usize = 4096;
 const FILE_BATCH_SIZE: usize = 64;
@@ -78,7 +78,11 @@ impl StoreHistory {
             .map(|missing| format!("CTP history coverage is unverified at {missing}")))
     }
 
-    fn select(store: &mut Store, query: BarHistoryQuery) -> Result<Vec<Bar>> {
+    fn select(
+        store: &mut Store,
+        query: BarHistoryQuery,
+        overlay: &publish::Overlay,
+    ) -> Result<Vec<Bar>> {
         let limit = query.limit.map_or(MAX_ROWS, |limit| limit.get());
         ensure!(
             limit <= MAX_ROWS,
@@ -105,6 +109,32 @@ impl StoreHistory {
             query.end.as_u64(),
         );
         let mut rows = BTreeMap::new();
+        let restored = overlay
+            .restored()
+            .map(|bar| (bar.ts_event, bar))
+            .collect::<BTreeMap<_, _>>();
+        let add = |rows: &mut BTreeMap<_, _>, bar: Bar| -> Result<()> {
+            ensure!(
+                rows.insert(bar.ts_event, bar).is_none(),
+                "Duplicate CTP Bar window at {}",
+                bar.ts_event
+            );
+            if rows.len() > limit {
+                ensure!(
+                    query.limit.is_some(),
+                    "CTP history response exceeds {MAX_ROWS} rows"
+                );
+                if recent {
+                    rows.pop_first();
+                } else {
+                    rows.pop_last();
+                }
+            }
+            Ok(())
+        };
+        for bar in restored.values() {
+            add(&mut rows, *bar)?;
+        }
         for group in files.chunks(FILE_BATCH_SIZE) {
             if recent
                 && rows.len() == limit
@@ -118,6 +148,7 @@ impl StoreHistory {
                 .catalog
                 .query::<Bar>()
                 .files(group.to_vec())
+                .optimize_file_loading(false)
                 .maybe_start(query.start)
                 .end(query.available_at)
                 .where_clause(&filter)
@@ -127,21 +158,10 @@ impl StoreHistory {
                     bar.bar_type == query.bar_type && bar.ts_event <= bar.ts_init,
                     "Invalid Bar in CTP store Catalog"
                 );
-                ensure!(
-                    rows.insert(bar.ts_event, bar).is_none(),
-                    "Duplicate CTP Bar window at {}",
-                    bar.ts_event
-                );
-                if rows.len() > limit {
-                    ensure!(
-                        query.limit.is_some(),
-                        "CTP history response exceeds {MAX_ROWS} rows"
-                    );
-                    if recent {
-                        rows.pop_first();
-                    } else {
-                        rows.pop_last();
-                    }
+                if !restored.contains_key(&bar.ts_event)
+                    && let Some(bar) = overlay.row(bar)
+                {
+                    add(&mut rows, bar)?;
                 }
             }
         }
@@ -167,7 +187,15 @@ impl BarHistorySource for StoreHistory {
             "Invalid CTP store history request"
         );
         let mut store = Store::open(&self.root)?;
-        let bars = Self::select(&mut store, query)?;
+        let _reading = publish::read_lock(&self.root)?;
+        let overlay = publish::overlay(
+            &self.root,
+            query.bar_type,
+            query.start,
+            query.end,
+            query.available_at,
+        )?;
+        let bars = Self::select(&mut store, query, &overlay)?;
         let incomplete = match self.coverage(&store, query, &bars) {
             Ok(outcome) => outcome,
             Err(error) => Some(format!("CTP history coverage is unverified: {error:#}")),

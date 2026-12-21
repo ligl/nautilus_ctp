@@ -5,7 +5,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -22,7 +21,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_persistence::{
-    backend::default_writer_factories,
+    backend::{default_writer_factories, parquet::paths::parse_filename_timestamps},
     catalog::factory::CatalogConnectConfig,
     writer::{
         factory::{WriterBackendType, WriterConnectConfig, create_writer},
@@ -32,7 +31,11 @@ use nautilus_persistence::{
 };
 use serde::Serialize;
 
-use crate::{RecordedTick, Store, snapshot};
+use crate::{
+    RecordedTick, Store,
+    publish::{self, now},
+    snapshot,
+};
 
 /// Single-writer recording run. A host should drive this on its writer thread.
 pub struct Recording {
@@ -40,7 +43,8 @@ pub struct Recording {
     raw: StreamingDataSink,
     calendar: Arc<TradingCalendar>,
     products: BTreeMap<InstrumentId, (CtpExchange, String)>,
-    last_bar: BTreeMap<BarType, Bar>,
+    last_bar: BTreeMap<BarType, (Bar, UnixNanos)>,
+    bar_epoch: Option<String>,
     run_id: UUID4,
     run_dir: PathBuf,
     events: File,
@@ -76,6 +80,12 @@ impl Recording {
         fs::create_dir_all(&staging)?;
         fs::create_dir_all(&runs)?;
         let store = Store::open(root)?;
+        {
+            let _writer = publish::write_lock(root)?;
+            publish::recover(root)?;
+            publish::clean_staging(root)?;
+        }
+        drop(publish::read_lock(root)?);
         snapshot::register();
         for entry in fs::read_dir(&runs)? {
             let entry = entry?;
@@ -112,6 +122,7 @@ impl Recording {
             calendar,
             products: BTreeMap::new(),
             last_bar: BTreeMap::new(),
+            bar_epoch: None,
             run_id,
             run_dir,
             events,
@@ -205,30 +216,19 @@ impl Recording {
             "Invalid recorded minute Bar {kind} at {}",
             bar.ts_event
         );
-        if !self.last_bar.contains_key(&kind) {
-            let identifier = kind.to_string();
-            let last_init = self
-                .store
-                .catalog
-                .query_last_timestamp(&NautilusDataType::Bar.into(), Some(&identifier))?;
-            if let Some(last_init) = last_init {
-                let last_init = UnixNanos::from(last_init);
-                let latest = self
-                    .store
-                    .catalog
-                    .query::<Bar>()
-                    .identifiers(vec![identifier])
-                    .start(last_init)
-                    .end(last_init)
-                    .execute()?;
-                let last = latest
-                    .into_iter()
-                    .max_by_key(|last| last.ts_event)
-                    .context("Catalog advertises a Bar range with no final row")?;
-                self.last_bar.insert(kind, last);
-            }
+        let _writer = publish::write_lock(&self.store.root)?;
+        publish::recover(&self.store.root)?;
+        let epoch = publish::epoch(&self.store.root)?;
+        if self.bar_epoch != epoch {
+            self.last_bar.clear();
+            self.bar_epoch = epoch;
         }
-        if let Some(last) = self.last_bar.get(&kind) {
+        if !self.last_bar.contains_key(&kind)
+            && let Some(latest) = last_bar(&mut self.store, kind)?
+        {
+            self.last_bar.insert(kind, latest);
+        }
+        if let Some((last, last_init)) = self.last_bar.get(&kind) {
             if last.ts_event == bar.ts_event {
                 ensure!(
                     last.open == bar.open
@@ -248,9 +248,8 @@ impl Recording {
             );
             // The producer can close several windows on the same clock tick.
             // Individual Catalog files for a series need disjoint init bounds.
-            if bar.ts_init <= last.ts_init {
-                bar.ts_init = last
-                    .ts_init
+            if bar.ts_init <= *last_init {
+                bar.ts_init = last_init
                     .as_u64()
                     .checked_add(1)
                     .context("Bar publication time overflow")?
@@ -260,7 +259,7 @@ impl Recording {
         self.store
             .catalog
             .write_to_parquet(&[bar], None, None, None)?;
-        self.last_bar.insert(kind, bar);
+        self.last_bar.insert(kind, (bar, bar.ts_init));
         Ok(())
     }
 
@@ -339,11 +338,35 @@ fn marker(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn now() -> Result<UnixNanos> {
-    Ok(u64::try_from(
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_nanos(),
-    )?
-    .into())
+fn last_bar(store: &mut Store, kind: BarType) -> Result<Option<(Bar, UnixNanos)>> {
+    let mut files = store.catalog.query_files(
+        &NautilusDataType::Bar.into(),
+        Some(vec![kind.to_string()]),
+        None,
+        None,
+    )?;
+    // Reconciliation can insert an old event with a new publication time.
+    // Find the latest event independently from the latest init timestamp.
+    let upper = |file: &str| parse_filename_timestamps(file).map_or(u64::MAX, |(_, end)| end);
+    files.sort_unstable_by_key(|file| std::cmp::Reverse(upper(file)));
+    let mut latest: Option<Bar> = None;
+    let mut latest_init = UnixNanos::default();
+    for file in files {
+        if latest.is_some_and(|bar| bar.ts_event.as_u64() > upper(&file)) {
+            break;
+        }
+        for bar in store
+            .catalog
+            .query::<Bar>()
+            .files(vec![file])
+            .optimize_file_loading(false)
+            .execute()?
+        {
+            latest_init = latest_init.max(bar.ts_init);
+            if latest.is_none_or(|last| last.ts_event < bar.ts_event) {
+                latest = Some(bar);
+            }
+        }
+    }
+    Ok(latest.map(|bar| (bar, latest_init)))
 }

@@ -1470,3 +1470,18 @@ Trader 多前置自动切换已列为待实现。默认 `ctp` 构建的 `cargo b
 | `cargo check --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --lib` | 无 SDK 库编译通过 |
 
 本机日志在 `test_data/local/evidence/validation/ctp-md-store-stage2/`。构建使用 `CARGO_BUILD_JOBS=1 cargo rustc --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --test history -- -C link-arg=-Wl,--strip-debug`，再直接执行上述两个定向用例。OpenCTP 原生夹具兼容问题仍待处理。本轮未运行全仓回归、未连接柜台。
+
+### ctp-md-store 阶段 3：盘后 Tick 对账和分钟 Bar 修正（2026-12-21）
+
+基线 `6637bf9`。`ctp-md-store reconcile` 用交易日历确定上海交易日、收盘截止和可选时段，比较原生录制和归一化的参考 Tick。对照一致时保留盘中 Bar，有差异时通过 Adapter 重放原生快照，发布有证据的分钟 Bar 修正。发布记录字段级可逆差异。Store 查询可在文件安装中断时读取整批已提交数据，也可按截止时点重现修正前的结果。原生回放未覆盖的窗口保留为未决。
+
+| 锁定依赖离线验证 | 实际结果 |
+| --- | --- |
+| `reconcile` 集成测试 | CTP 和 OpenCTP 各 1 通过。覆盖执行时点、对照一致、重算修改与补齐、安装中断、幂等重试、旧版本重现及已知移除的存储恢复 |
+| `store` 集成测试 | CTP 和 OpenCTP 各 3 通过，无 SDK 2 通过。各有 1 个标记忽略的异常退出子进程入口，由恢复测试实际调用 |
+| `history` 集成测试 | CTP 和 OpenCTP 各 1 个标准 Backtest 消费用例通过。原厂 CTP 的本地 SDK 夹具额外通过 LiveNode 与 Backtest 共用 Catalog 用例 |
+| `cargo check --locked --offline --all-targets` | store crate 的 CTP、OpenCTP 和无 SDK 三种构建均通过 |
+
+双 SDK 定向用例使用 `cargo rustc --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features <ctp|openctp> --test <reconcile|store|history> -- -C link-arg=-Wl,--strip-debug` 构建后运行。无 SDK 使用 `cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --test store`。store crate 的格式、仓库布局、差异空白和本机证据哈希核验通过。证据在 `test_data/local/evidence/validation/ctp-md-store-stage3/`。
+
+移除用例以独立夹具验证存储操作；参考源独有 Tick 或原生回放缺窗仍不足以判定原 Bar 应移除。OpenCTP 原生 LiveNode 夹具受已有 SDK 兼容问题阻塞。全仓回归、第三方实样和真实柜台测试未执行。多周期聚合与第三方实样资格在阶段 4 验收。
