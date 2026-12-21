@@ -1518,3 +1518,11 @@ OpenCTP 原生 LiveNode 夹具受既有 SDK 兼容问题阻塞。全仓回归、
 固定输入的 Debug 投影测量含分配计数器，不含 Core dispatcher 和实际磁盘。原厂 CTP 的开启前后 p99 分别为 Quote 39.731 → 43.256 微秒、含 CtpTick 64.053 → 64.080 微秒。OpenCTP 分别为 49.980 → 58.482 微秒、81.436 → 100.174 微秒。双 SDK 本地 LiveNode 每案只有三条策略 CtpTick 的接收延迟样本，可复核交付，样本量不足以估计生产尾延迟。
 
 OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测试构造签名并返回带 `stage5-fixture` 后缀的测试版本串。结果证明覆盖的 Adapter 路径，真实 TTS SDK、现有通用 C++ 夹具和柜台兼容性仍须独立验证。本机源码、构建及运行证据在 `test_data/local/evidence/validation/ctp-md-store-stage5/`。全仓回归、正式负载和柜台连接未执行。
+
+### ctp-md-store 历史查询与对账解耦（2026-12-21）
+
+基线 `2a8f6a1`。`Store::bars` 与 `StoreHistory` 复用同一个 Catalog 查询，范围按 `ts_event`、可用性按 `ts_init` 判定。查询直接读取已发布分区，涵盖从未运行对账的录制。盘后写入先固定封口的录制范围，再用暂存分区原子发布。执行时间留在对账日志中。录制同时收线的 Bar 共用相同的 `ts_init` 并写入同一文件。重算改变 Bar 时使用重算发布时点。
+
+补齐用例从同一连续阶段的相邻实采锚点推导一个源时刻下的两条遗漏 Tick，保持重数及顺序。两条的 `ts_event` 相同，`ts_init` 均为已知源时刻后 6 毫秒。补齐输入改变了 Adapter 重算后的分钟最高价，原始快照分区仍只保存实采记录。推导字段和锚点保存在对账报告中。真实 GM 样本的完整覆盖和日终最终性仍按各自证据判定。
+
+锁定依赖下，CTP 和 OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项。每个 SDK 的本地 LiveNode 与 Backtest 共用 Catalog 用例另通过 1 项。无 SDK 的 store 通过 2 项。发布测试覆盖原子交换前后中断、写入侧恢复、修正后较早的 `ts_init` 和旧格式待安装事务。证据在 `test_data/local/evidence/validation/ctp-md-store-history-independence/`。本轮未执行全仓回归或连接柜台。

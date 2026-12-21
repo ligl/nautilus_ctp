@@ -1,17 +1,26 @@
 //! After-close comparison of Tick evidence and conditional Adapter replay.
 
+mod tick_repair;
+
 use std::{
-    cell::RefCell, collections::BTreeMap, fs::File, io::BufReader, path::Path, rc::Rc, sync::Arc,
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io::BufReader,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 use jiff::{Timestamp, civil::Date, tz};
 use nautilus_common::{clients::DataClient, clock::VirtualClock, messages::data::SubscribeBars};
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_ctp::{
     calendar::{TradingCalendar, TradingSession},
     exchange::split_future_id,
     history_source::{bar_window_ends, intraday_bar_end_at},
+    market_data::CtpTick,
     replay::{CtpBarClosePolicy, CtpReplayDataClient},
 };
 use nautilus_model::{
@@ -76,6 +85,8 @@ pub struct Report {
     inserted: usize,
     modified: usize,
     unresolved_windows: Vec<UnixNanos>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recovered_ticks: Vec<tick_repair::RecoveredTick>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -205,6 +216,7 @@ fn run(
         inserted: 0,
         modified: 0,
         unresolved_windows: Vec::new(),
+        recovered_ticks: Vec::new(),
     };
 
     if !reference.complete || reference.start > start || reference.end < end {
@@ -227,6 +239,7 @@ fn run(
         "Invalid or unordered normalized reference Tick rows"
     );
 
+    let sealed = sealed_runs(root)?;
     let day_label = day.to_string().replace('-', "");
     let ticks: Vec<_> = store
         .snapshots(future.id, first, deadline.into())?
@@ -267,10 +280,7 @@ fn run(
         } else if ticks
             .iter()
             .filter(|row| row.tick.exchange_timestamp.is_some_and(target))
-            .map(|row| row.run_id.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .any(|run| !root.join("runs").join(run).join("closed").is_file())
+            .any(|row| !sealed.contains(&row.run_id))
         {
             report.reason = Some("The compared recording has not been sealed".into());
         } else {
@@ -308,14 +318,33 @@ fn run(
         .into_iter()
         .take_while(|row| row.tick.ts_init <= replay_until)
         .collect::<Vec<_>>();
-    if ticks.is_empty() || !continuous_replay(root, &ticks, replay_until)? {
+    if ticks.is_empty()
+        || !sealed.contains(&ticks[0].run_id)
+        || !continuous_replay(root, &ticks, replay_until)?
+    {
         report.status = Status::RebuildIncomplete;
         report.reason = Some(
             "Recorded Tick evidence is unsealed or its replay continuity is unverified".into(),
         );
         return record_report(&mut store, report);
     }
-    let rebuilt = match replay(future, calendar.clone(), kind, first, ticks, replay_until) {
+    let recovered = tick_repair::recover(&ticks, &reference_rows, phases);
+    let mut replay_ticks = Vec::with_capacity(ticks.len() + recovered.len());
+    let mut additions = recovered.iter().peekable();
+    for (index, row) in ticks.into_iter().enumerate() {
+        replay_ticks.push(row.tick);
+        while let Some(tick) = additions.next_if(|tick| tick.after_index == index) {
+            replay_ticks.push(tick.bar_input(&future, &day_label)?);
+        }
+    }
+    let rebuilt = match replay(
+        future,
+        calendar.clone(),
+        kind,
+        first,
+        replay_ticks,
+        replay_until,
+    ) {
         Ok(bars) => bars,
         Err(error) => {
             report.status = Status::RebuildIncomplete;
@@ -325,6 +354,7 @@ fn run(
             return record_report(&mut store, report);
         }
     };
+    report.recovered_ticks = recovered;
     let _writer = publish::write_lock(root)?;
     publish::recover(root)?;
     let previous = store.bars(kind, lower, upper, publish::now()?)?;
@@ -430,6 +460,27 @@ fn groups(rows: &[ReferenceTick]) -> BTreeMap<UnixNanos, Vec<ReferenceTick>> {
     groups
 }
 
+fn sealed_runs(root: &Path) -> Result<HashSet<UUID4>> {
+    let runs = match std::fs::read_dir(root.join("runs")) {
+        Ok(runs) => runs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut sealed = HashSet::new();
+    for entry in runs {
+        let entry = entry?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            && entry.path().join("closed").try_exists()?
+        {
+            sealed.insert(id);
+        }
+    }
+    Ok(sealed)
+}
+
 fn compare(native: &[ReferenceTick], reference: &[ReferenceTick]) -> Vec<TickDifference> {
     let native = groups(native);
     let reference = groups(reference);
@@ -501,7 +552,7 @@ fn replay(
     calendar: Arc<TradingCalendar>,
     kind: BarType,
     first: UnixNanos,
-    ticks: Vec<RecordedTick>,
+    ticks: Vec<CtpTick>,
     horizon: UnixNanos,
 ) -> Result<Vec<Bar>> {
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -529,14 +580,14 @@ fn replay(
         }
         Ok(())
     };
-    for row in ticks {
-        let at = row.tick.ts_init;
+    for tick in ticks {
+        let at = tick.ts_init;
         while let Some(deadline) = feed.next_deadline().filter(|deadline| *deadline < at) {
             clock.borrow_mut().advance_time(deadline, true);
             collect(feed.close_due()?)?;
         }
         clock.borrow_mut().advance_time(at, true);
-        collect(feed.ingest(row.tick)?)?;
+        collect(feed.ingest(tick)?)?;
     }
     while let Some(deadline) = feed.next_deadline().filter(|deadline| *deadline <= horizon) {
         clock.borrow_mut().advance_time(deadline, true);

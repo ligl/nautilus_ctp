@@ -1,7 +1,6 @@
-//! Recoverable, file-level publication for the canonical Catalog.
+//! Atomic publication of a corrected Bar partition in the canonical Catalog.
 
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufReader, Write},
     path::{Component, Path, PathBuf},
@@ -9,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType},
     types::{Price, Quantity},
@@ -23,7 +22,7 @@ use nautilus_persistence::backend::parquet::{
     catalog::ParquetDataCatalog, paths::parse_filename_timestamps,
 };
 #[cfg(any(feature = "ctp", feature = "openctp"))]
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 use crate::Store;
@@ -50,7 +49,7 @@ pub(crate) fn read_lock(root: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn publication_lock(root: &Path) -> Result<File> {
+pub(crate) fn publication_lock(root: &Path) -> Result<File> {
     let file = lock_file(root, "publication.lock")?;
     file.lock()?;
     Ok(file)
@@ -102,6 +101,8 @@ pub(crate) struct Fields {
     close: Option<[Price; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<[Quantity; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ts_init: Option<[UnixNanos; 2]>,
 }
 
 impl Change {
@@ -114,6 +115,7 @@ impl Change {
             low: price_change(before.low, after.low),
             close: price_change(before.close, after.close),
             volume: (before.volume != after.volume).then_some([before.volume, after.volume]),
+            ts_init: (before.ts_init != after.ts_init).then_some([before.ts_init, after.ts_init]),
         };
         (fields.open.is_some()
             || fields.high.is_some()
@@ -126,6 +128,7 @@ impl Change {
         })
     }
 
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     fn window(self) -> UnixNanos {
         match self {
             Self::Insert(bar) | Self::Remove(bar) => bar.ts_event,
@@ -133,19 +136,21 @@ impl Change {
         }
     }
 
-    fn apply(self, row: Option<Bar>, forward: bool) -> Option<Bar> {
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    fn apply(self, row: Bar) -> Option<Bar> {
         match self {
-            Self::Insert(bar) => forward.then_some(bar),
-            Self::Remove(bar) => (!forward).then_some(bar),
-            Self::Modify { fields, .. } => row.map(|mut bar| {
-                let index = usize::from(forward);
-                bar.open = fields.open.map_or(bar.open, |values| values[index]);
-                bar.high = fields.high.map_or(bar.high, |values| values[index]);
-                bar.low = fields.low.map_or(bar.low, |values| values[index]);
-                bar.close = fields.close.map_or(bar.close, |values| values[index]);
-                bar.volume = fields.volume.map_or(bar.volume, |values| values[index]);
-                bar
-            }),
+            Self::Insert(bar) => Some(bar),
+            Self::Remove(_) => None,
+            Self::Modify { fields, .. } => {
+                let mut bar = row;
+                bar.open = fields.open.map_or(bar.open, |values| values[1]);
+                bar.high = fields.high.map_or(bar.high, |values| values[1]);
+                bar.low = fields.low.map_or(bar.low, |values| values[1]);
+                bar.close = fields.close.map_or(bar.close, |values| values[1]);
+                bar.volume = fields.volume.map_or(bar.volume, |values| values[1]);
+                bar.ts_init = fields.ts_init.map_or(bar.ts_init, |values| values[1]);
+                Some(bar)
+            }
         }
     }
 }
@@ -156,6 +161,9 @@ struct Batch {
     kind: BarType,
     report: serde_json::Value,
     changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<UUID4>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<FileAction>,
 }
 
@@ -163,95 +171,6 @@ struct Batch {
 struct FileAction {
     relative: PathBuf,
     replace: bool,
-}
-
-pub(crate) struct Overlay {
-    changes: BTreeMap<UnixNanos, Vec<(Change, bool)>>,
-    cutoff: UnixNanos,
-}
-
-impl Overlay {
-    fn add(&mut self, batch: Batch, forward: bool, start: Option<UnixNanos>, end: UnixNanos) {
-        for change in batch.changes {
-            let at = change.window();
-            if start.is_none_or(|start| start <= at) && at <= end {
-                self.changes.entry(at).or_default().push((change, forward));
-            }
-        }
-    }
-
-    fn apply(&self, at: UnixNanos, row: Option<Bar>) -> Option<Bar> {
-        let row = match self.changes.get(&at) {
-            Some(changes) => changes
-                .iter()
-                .fold(row, |row, (change, forward)| change.apply(row, *forward)),
-            None => row,
-        };
-        row.filter(|bar| bar.ts_init <= self.cutoff)
-    }
-
-    pub(crate) fn row(&self, bar: Bar) -> Option<Bar> {
-        self.apply(bar.ts_event, Some(bar))
-    }
-
-    pub(crate) fn restored(&self) -> impl Iterator<Item = Bar> + '_ {
-        self.changes.keys().filter_map(|at| self.apply(*at, None))
-    }
-}
-
-/// A durable pending manifest is already committed. Applying it in memory
-/// makes reads independent of how many files a killed writer had installed.
-pub(crate) fn overlay(
-    root: &Path,
-    kind: BarType,
-    start: Option<UnixNanos>,
-    end: UnixNanos,
-    cutoff: UnixNanos,
-) -> Result<Overlay> {
-    let path = root.join(DIRECTORY);
-    let mut overlay = Overlay {
-        changes: BTreeMap::new(),
-        cutoff,
-    };
-    let pending = path.join("pending");
-    if pending.try_exists()? {
-        let batch = read_batch(&pending)?;
-        if batch.kind == kind {
-            let forward = batch.at <= cutoff;
-            overlay.add(batch, forward, start, end);
-        }
-    }
-    let series = path.join("journal").join(kind.to_string());
-    let Some(mut later) = entries(&series)? else {
-        return Ok(overlay);
-    };
-    later.retain(|(_, at)| *at > cutoff.as_u64());
-    later.sort_unstable_by_key(|(_, at)| std::cmp::Reverse(*at));
-    for (path, _) in later {
-        overlay.add(read_batch(&path)?, false, start, end);
-    }
-    Ok(overlay)
-}
-
-fn entries(dir: &Path) -> Result<Option<Vec<(PathBuf, u64)>>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(Some(
-        entries
-            .map(|entry| {
-                let entry = entry?;
-                let at = entry
-                    .file_name()
-                    .to_str()
-                    .context("Invalid CTP journal name")?
-                    .parse::<u64>()?;
-                Ok((entry.path(), at))
-            })
-            .collect::<Result<_>>()?,
-    ))
 }
 
 fn read_batch(path: &Path) -> Result<Batch> {
@@ -297,9 +216,89 @@ fn install(root: &Path, pending: &Path) -> Result<()> {
     let batch = read_batch(pending)?;
     let base = root.join(DIRECTORY);
     let partition = Path::new("data/bars").join(batch.kind.to_string());
+    if let Some(revision) = batch.revision {
+        install_partition(root, pending, &partition, revision)?;
+    } else {
+        install_legacy_files(root, pending, &partition, &batch.files)?;
+    }
+    let mut epoch_file = tempfile::NamedTempFile::new_in(&base)?;
+    writeln!(
+        epoch_file,
+        "{}:{}:{:?}",
+        batch.kind, batch.at, batch.revision
+    )?;
+    epoch_file.as_file().sync_all()?;
+    epoch_file.persist(base.join("epoch"))?;
+    sync_dir(&base)?;
+    let staging = pending.join("catalog");
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+        sync_dir(pending)?;
+    }
+    archive(&base, pending, &batch)
+}
+
+fn install_partition(root: &Path, pending: &Path, relative: &Path, revision: UUID4) -> Result<()> {
+    let current = root.join("catalog").join(relative);
+    let prepared = pending.join("catalog").join(relative);
+    let marker = format!(".ctp-revision-{revision}");
+    if !current.join(&marker).is_file() {
+        ensure!(
+            prepared.join(&marker).is_file(),
+            "Missing prepared Bar partition"
+        );
+        fs::create_dir_all(current.parent().context("Missing Bar partition parent")?)?;
+        if current.exists() {
+            exchange_partitions(&current, &prepared)?;
+        } else {
+            fs::rename(&prepared, &current)?;
+        }
+    }
+    for parent in current.ancestors().skip(1).take(3) {
+        sync_dir(parent)?;
+    }
+    if let Some(parent) = prepared.parent().filter(|dir| dir.is_dir()) {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn exchange_partitions(current: &Path, prepared: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, current, CWD, prepared, RenameFlags::EXCHANGE)
+        .context("Atomically replacing the CTP Bar partition")
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn exchange_partitions(_current: &Path, _prepared: &Path) -> Result<()> {
+    anyhow::bail!("Replacing an existing CTP Bar partition requires atomic directory exchange")
+}
+
+fn archive(base: &Path, stage: &Path, batch: &Batch) -> Result<()> {
+    let journal = base.join("journal").join(batch.kind.to_string());
+    fs::create_dir_all(&journal)?;
+    let name = match batch.revision {
+        Some(revision) => format!("{:020}-{revision}", batch.at.as_u64()),
+        None => format!("{:020}", batch.at.as_u64()),
+    };
+    fs::rename(stage, journal.join(name))?;
+    sync_dir(&journal)?;
+    sync_dir(&base.join("journal"))?;
+    sync_dir(base)
+}
+
+fn install_legacy_files(
+    root: &Path,
+    pending: &Path,
+    partition: &Path,
+    files: &[FileAction],
+) -> Result<()> {
     ensure!(
-        batch.files.iter().all(
-            |action| action.relative.parent() == Some(partition.as_path())
+        files
+            .iter()
+            .all(|action| action.relative.parent() == Some(partition)
                 && action
                     .relative
                     .components()
@@ -307,20 +306,11 @@ fn install(root: &Path, pending: &Path) -> Result<()> {
                 && action
                     .relative
                     .extension()
-                    .is_some_and(|ext| ext == "parquet")
-        ),
+                    .is_some_and(|ext| ext == "parquet")),
         "Invalid reconciliation partition in pending manifest"
     );
-    if !batch.files.is_empty() {
-        let mut epoch_file = tempfile::NamedTempFile::new_in(&base)?;
-        writeln!(epoch_file, "{}:{}", batch.kind, batch.at)?;
-        epoch_file.as_file().sync_all()?;
-        epoch_file.persist(base.join("epoch"))?;
-        sync_dir(&base)?;
-    }
-
     let catalog = root.join("catalog");
-    for action in &batch.files {
+    for action in files {
         let destination = catalog.join(&action.relative);
         if action.replace {
             let staged = pending.join("catalog").join(&action.relative);
@@ -348,16 +338,6 @@ fn install(root: &Path, pending: &Path) -> Result<()> {
                 .context("Missing partition directory")?,
         )?;
     }
-    let journal = base.join("journal").join(batch.kind.to_string());
-    fs::create_dir_all(&journal)?;
-    if pending.join("catalog").exists() {
-        fs::remove_dir_all(pending.join("catalog"))?;
-        sync_dir(pending)?;
-    }
-    fs::rename(pending, journal.join(format!("{:020}", batch.at.as_u64())))?;
-    sync_dir(&journal)?;
-    sync_dir(&base.join("journal"))?;
-    sync_dir(&base)?;
     Ok(())
 }
 
@@ -376,84 +356,102 @@ pub(crate) fn publish(
     let stage = tempfile::Builder::new()
         .prefix(".stage-")
         .tempdir_in(&base)?;
-    let mut batch = Batch {
-        at: UnixNanos::default(),
+    let revision = UUID4::new();
+    let batch = Batch {
+        at: now()?,
         kind,
         report,
         changes,
+        revision: Some(revision),
         files: Vec::new(),
     };
     if !batch.changes.is_empty() {
-        prepare_files(store, stage.path(), previous, &mut batch)?;
+        prepare_partition(store, stage.path(), &batch, previous, revision)?;
     }
-    let _publication = publication_lock(&root)?;
-    let pending = base.join("pending");
-    ensure!(
-        !pending.exists(),
-        "Recover pending CTP reconciliation before publishing"
-    );
-    batch.at = now()?;
-    let series = base.join("journal").join(kind.to_string());
-    ensure!(
-        entries(&series)?
-            .into_iter()
-            .flatten()
-            .all(|(_, at)| at < batch.at.as_u64()),
-        "Clock has moved behind CTP reconciliation history"
-    );
-    prepare_insertions(store, stage.path(), &mut batch)?;
     let mut manifest = File::create(stage.path().join("batch.json"))?;
     serde_json::to_writer(&mut manifest, &batch)?;
     manifest.sync_all()?;
     sync_dir(stage.path())?;
+    if batch.changes.is_empty() {
+        return archive(&base, stage.path(), &batch);
+    }
 
+    let _publication = publication_lock(&root)?;
+    let pending = base.join("pending");
+    ensure!(
+        !pending.try_exists()?,
+        "Recover pending CTP reconciliation before publishing"
+    );
     fs::rename(stage.path(), &pending)?;
     sync_dir(&base)?;
     install(&root, &pending)
 }
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
-fn prepare_files(
+fn prepare_partition(
     store: &mut Store,
     stage: &Path,
+    batch: &Batch,
     previous: &[Bar],
-    batch: &mut Batch,
+    revision: UUID4,
 ) -> Result<()> {
-    let catalog_root = store.root.join("catalog").canonicalize()?;
+    let identifier = batch.kind.to_string();
+    let relative = Path::new("data/bars").join(&identifier);
+    let current_root = store.root.join("catalog");
     let stage_root = stage.join("catalog");
-    fs::create_dir(&stage_root)?;
-    let stage_root = stage_root.canonicalize()?;
-    let catalog = ParquetDataCatalog::builder()
+    let partition = stage_root.join(&relative);
+    fs::create_dir_all(&partition)?;
+    let staged = ParquetDataCatalog::builder()
         .uri(stage_root.to_str().context("Staging path must be UTF-8")?)
         .build()?;
-    let changes: BTreeMap<_, _> = batch
-        .changes
+    let mut remaining = BTreeMap::new();
+    let mut inserted = BTreeMap::<UnixNanos, Vec<Bar>>::new();
+    let previous = previous
         .iter()
-        .map(|change| (change.window(), *change))
-        .collect();
-    let touched_init: BTreeSet<_> = previous
-        .iter()
-        .filter(|bar| changes.contains_key(&bar.ts_event))
-        .map(|bar| bar.ts_init.as_u64())
-        .collect();
+        .map(|bar| (bar.ts_event, *bar))
+        .collect::<BTreeMap<_, _>>();
+    let mut touched = std::collections::BTreeSet::new();
+    for &change in &batch.changes {
+        if let Change::Insert(bar) = change {
+            inserted.entry(bar.ts_init).or_default().push(bar);
+            continue;
+        }
+        let before = previous
+            .get(&change.window())
+            .context("Missing original Bar for correction")?;
+        touched.insert(before.ts_init);
+        let change = if let Some(after) = change.apply(*before)
+            && after.ts_init != before.ts_init
+        {
+            inserted.entry(after.ts_init).or_default().push(after);
+            Change::Remove(*before)
+        } else {
+            change
+        };
+        ensure!(
+            remaining.insert(change.window(), change).is_none(),
+            "Duplicate Bar correction"
+        );
+    }
     let files = store.catalog.query_files(
         &NautilusDataType::Bar.into(),
-        Some(vec![batch.kind.to_string()]),
+        Some(vec![identifier]),
         None,
         None,
     )?;
-    let mut modified = BTreeSet::new();
     for file in files {
         let (start, end) =
             parse_filename_timestamps(&file).context("Unexpected CTP Parquet filename")?;
-        if touched_init.range(start..=end).next().is_none() {
+        let bounds = UnixNanos::from(start)..=UnixNanos::from(end);
+        if touched.range(bounds.clone()).next().is_none()
+            && inserted.range(bounds.clone()).next().is_none()
+        {
+            let name = Path::new(&file)
+                .file_name()
+                .context("Missing Bar filename")?;
+            fs::hard_link(current_root.join(&file), partition.join(name))?;
             continue;
         }
-        let absolute = catalog_root
-            .join(&file)
-            .canonicalize()
-            .with_context(|| format!("Locating Catalog file {file}"))?;
-        let relative = absolute.strip_prefix(&catalog_root)?.to_owned();
         let rows = store
             .catalog
             .query::<Bar>()
@@ -462,100 +460,37 @@ fn prepare_files(
             .execute()?;
         let mut output = Vec::with_capacity(rows.len());
         for bar in rows {
-            if let Some(change) = changes.get(&bar.ts_event) {
-                ensure!(
-                    modified.insert(bar.ts_event),
-                    "Duplicate Bar window when preparing reconciliation"
-                );
-                if let Some(after) = change.apply(Some(bar), true) {
-                    output.push(after);
-                }
-            } else {
-                output.push(bar);
+            match remaining.remove(&bar.ts_event) {
+                Some(change) => output.extend(change.apply(bar)),
+                None => output.push(bar),
             }
         }
-        let replace = !output.is_empty();
-        if replace {
-            let staged =
-                catalog.write_to_parquet(&output, Some(start.into()), Some(end.into()), None)?;
-            ensure!(
-                stage_root
-                    .join(&staged)
-                    .canonicalize()
-                    .with_context(|| format!("Locating staged replacement {}", staged.display()))?
-                    .strip_prefix(&stage_root)?
-                    == relative,
-                "Nautilus produced an unexpected replacement path"
-            );
+        let times = inserted
+            .range(bounds)
+            .map(|(at, _)| *at)
+            .collect::<Vec<_>>();
+        for at in times {
+            output.extend(inserted.remove(&at).expect("selected Bar insertions"));
         }
-        batch.files.push(FileAction { relative, replace });
+        if !output.is_empty() {
+            output.sort_by_key(|bar| (bar.ts_init, bar.ts_event));
+            let file =
+                staged.write_to_parquet(&output, Some(start.into()), Some(end.into()), None)?;
+            File::open(stage_root.join(file))?.sync_all()?;
+        }
     }
-    let inserts = batch
-        .changes
-        .iter()
-        .filter(|change| matches!(change, Change::Insert(_)))
-        .count();
     ensure!(
-        modified.len() + inserts == batch.changes.len(),
+        remaining.is_empty(),
         "Reconciliation could not locate existing Bar rows"
     );
-    sync_prepared(stage, batch)
-}
-
-#[cfg(any(feature = "ctp", feature = "openctp"))]
-fn prepare_insertions(store: &Store, stage: &Path, batch: &mut Batch) -> Result<()> {
-    let mut bars: Vec<_> = batch
-        .changes
-        .iter_mut()
-        .filter_map(|change| {
-            let Change::Insert(bar) = change else {
-                return None;
-            };
-            bar.ts_init = batch.at;
-            Some(*bar)
-        })
-        .collect();
-    if bars.is_empty() {
-        return Ok(());
+    for mut bars in inserted.into_values() {
+        bars.sort_by_key(|bar| bar.ts_event);
+        let file = staged.write_to_parquet(&bars, None, None, None)?;
+        File::open(stage_root.join(file))?.sync_all()?;
     }
-    ensure!(
-        store
-            .catalog
-            .query_last_timestamp(&NautilusDataType::Bar.into(), Some(&batch.kind.to_string()))?
-            .is_none_or(|last| last < batch.at.as_u64()),
-        "Reconciliation publication precedes recorded data"
-    );
-    bars.sort_unstable_by_key(|bar| bar.ts_event);
-    let stage_root = stage.join("catalog").canonicalize()?;
-    let catalog = ParquetDataCatalog::builder()
-        .uri(stage_root.to_str().context("Staging path must be UTF-8")?)
-        .build()?;
-    let staged = catalog.write_to_parquet(&bars, None, None, None)?;
-    let staged = stage_root
-        .join(&staged)
-        .canonicalize()
-        .with_context(|| format!("Locating staged insert {}", staged.display()))?;
-    let relative = staged.strip_prefix(&stage_root)?.to_owned();
-    batch.files.push(FileAction {
-        relative,
-        replace: true,
-    });
-    sync_prepared(stage, batch)
-}
-
-#[cfg(any(feature = "ctp", feature = "openctp"))]
-fn sync_prepared(stage: &Path, batch: &Batch) -> Result<()> {
-    for action in &batch.files {
-        if action.replace {
-            let path = stage.join("catalog").join(&action.relative);
-            File::open(&path)?.sync_all()?;
-            for parent in path.ancestors().skip(1) {
-                if parent == stage {
-                    break;
-                }
-                sync_dir(parent)?;
-            }
-        }
+    File::create(partition.join(format!(".ctp-revision-{revision}")))?.sync_all()?;
+    for directory in partition.ancestors().take_while(|parent| *parent != stage) {
+        sync_dir(directory)?;
     }
     Ok(())
 }

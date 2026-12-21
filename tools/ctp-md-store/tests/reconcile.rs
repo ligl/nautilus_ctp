@@ -20,7 +20,7 @@ use nautilus_model::{
     data::{Bar, BarType},
     types::Quantity,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use support::{NIGHT, SECOND, bar, calendar, instruments, kind, snapshot};
 
@@ -51,6 +51,102 @@ fn entries(root: &Path, kind: BarType) -> Result<Vec<PathBuf>> {
 
 fn visible(store: &mut Store, kind: BarType, cutoff: UnixNanos) -> Result<Vec<Bar>> {
     store.bars(kind, NIGHT.into(), (NIGHT + 180 * SECOND).into(), cutoff)
+}
+
+#[test]
+fn fills_a_missing_tick_group_with_inferred_receipts_and_replays_the_bar() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let calendar = calendar();
+    let (future, _) = instruments();
+    let kind = kind(&future);
+    let mut writer = Recording::start(path, calendar.clone())?;
+    writer.instruments(vec![future.clone().into()])?;
+
+    let mut reference_rows = Vec::new();
+    for (event, time, volume, delay) in [
+        (NIGHT - SECOND, "20:59:59", 0, 0),
+        (NIGHT + SECOND, "21:00:01", 1, 2_000_000),
+        (NIGHT + 41 * SECOND, "21:00:41", 4, 10_000_000),
+        (NIGHT + 65 * SECOND, "21:01:05", 5, 0),
+    ] {
+        let mut row = snapshot(&future, event, time, volume);
+        row.ts_init = (event + delay).into();
+        reference_rows.push(ReferenceTick {
+            timestamp: event.into(),
+            volume,
+            last_price: row.last_price,
+            turnover: row.turnover,
+        });
+        writer.snapshot(row)?;
+    }
+    writer.finish(true)?;
+    let mut store = Store::open(path)?;
+    assert!(visible(&mut store, kind, now()?)?.is_empty());
+
+    let event = UnixNanos::from(NIGHT + 21 * SECOND);
+    let inferred = UnixNanos::from(event.as_u64() + 6_000_000);
+    reference_rows.splice(
+        2..2,
+        [
+            ReferenceTick {
+                timestamp: event,
+                volume: 2,
+                last_price: Some(3120.0),
+                turnover: Some(62_200.0),
+            },
+            ReferenceTick {
+                timestamp: event,
+                volume: 3,
+                last_price: Some(3130.0),
+                turnover: Some(93_500.0),
+            },
+        ],
+    );
+    let day = "2026-10-12".parse()?;
+    let from = NIGHT - 2 * SECOND;
+    let until = NIGHT + 60 * SECOND;
+    let before_job = now()?;
+    let report = serde_json::to_value(reconcile(
+        path,
+        calendar,
+        Scope {
+            trading_day: Some(day),
+            session: Some((timestamp(from), timestamp(until))),
+            ..Default::default()
+        },
+        Reference {
+            source: "verified normalized Tick fixture".into(),
+            evidence: "matching snapshots on either side of a missing group".into(),
+            instrument: future.id,
+            trading_day: day,
+            start: from.into(),
+            end: until.into(),
+            complete: true,
+            ticks: reference_rows[..5].to_vec(),
+        },
+    )?)?;
+    let repairs = report["recovered_ticks"]
+        .as_array()
+        .context("Missing recovered Tick audit rows")?;
+    assert_eq!(repairs.len(), 2, "{report:#}");
+    for (row, volume) in repairs.iter().zip([2, 3]) {
+        assert_eq!(row["ts_event"], json!(event));
+        assert_eq!(row["ts_init"], json!(inferred));
+        assert_eq!(row["volume"], volume);
+    }
+    let bars = visible(&mut store, kind, before_job)?;
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].high, nautilus_model::types::Price::from("3130"));
+    assert_eq!(bars[0].volume, Quantity::from(4));
+    assert!(bars[0].ts_init < before_job);
+    assert_eq!(
+        store
+            .snapshots(future.id, NIGHT.into(), until.into())?
+            .len(),
+        2
+    );
+    Ok(())
 }
 
 #[test]
@@ -130,7 +226,7 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
         });
         writer.snapshot(tick)?;
     }
-    let mut old = bar(&first, NIGHT + 60 * SECOND, NIGHT + 62 * SECOND);
+    let mut old = bar(&first, NIGHT + 60 * SECOND, NIGHT + 75 * SECOND);
     old.volume = Quantity::from(9);
     let unrelated = bar(&first, NIGHT + 180 * SECOND, NIGHT + 182 * SECOND);
     writer.bar(old)?;
@@ -169,6 +265,12 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     assert!(denied.to_string().contains("is due at"));
 
     let previous_cutoff = now()?;
+    let partition = path.join("catalog/data/bars").join(kind.to_string());
+    let backup = tempfile::tempdir_in(path)?;
+    for entry in fs::read_dir(&partition)? {
+        let entry = entry?;
+        fs::hard_link(entry.path(), backup.path().join(entry.file_name()))?;
+    }
     let mut store = Store::open(path)?;
     let matching = serde_json::to_value(reconcile(
         path,
@@ -193,14 +295,11 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
     let current = visible(&mut store, kind, now()?)?;
     assert_eq!(current.len(), 3);
     assert_eq!(current[0].volume, Quantity::from(1));
-    assert_eq!(current[0].ts_init, old.ts_init);
+    assert_eq!(current[0].ts_init, UnixNanos::from(NIGHT + 62 * SECOND));
     assert_eq!(current[1].ts_event, UnixNanos::from(until));
     assert_eq!(current[1].volume, Quantity::from(1));
     assert_eq!(current[2], unrelated);
-    assert_eq!(
-        visible(&mut store, kind, previous_cutoff)?,
-        [old, unrelated]
-    );
+    assert_eq!(visible(&mut store, kind, previous_cutoff)?, current);
 
     let five_minute: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", first.id).parse()?;
     let rebuilt = serde_json::to_value(reconcile(
@@ -246,42 +345,36 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
         json!([UnixNanos::from(NIGHT + 120 * 60 * SECOND)])
     );
 
-    // Move the durable commit back to pending and leave only its first
-    // change physically installed, as if the writer stopped between files.
+    // Simulate interruption before the atomic exchange. Readers see the
+    // whole old partition and do not consult the prepared transaction.
     let archived = entries(path, kind)?.pop().unwrap();
     let pending = path.join("reconciliation/pending");
     fs::rename(&archived, &pending)?;
-    let batch: Value = serde_json::from_reader(fs::File::open(pending.join("batch.json"))?)?;
-    let files = batch["files"].as_array().context("Missing file actions")?;
-    assert_eq!(files.len(), 2);
-    let relative = Path::new(
-        files[1]["relative"]
-            .as_str()
-            .context("Missing staged file path")?,
-    );
-    let on_disk = path.join("catalog").join(relative);
-    let staged = pending.join("catalog").join(relative);
-    fs::create_dir_all(staged.parent().unwrap())?;
-    fs::rename(&on_disk, &staged)?;
+    let prepared = pending.join("catalog/data/bars").join(kind.to_string());
+    fs::create_dir_all(prepared.parent().unwrap())?;
+    fs::rename(&partition, &prepared)?;
+    fs::rename(backup.path(), &partition)?;
+    assert_eq!(visible(&mut store, kind, now()?)?, [old, unrelated]);
 
+    Recording::start(path, calendar.clone())?.finish(true)?;
+    assert!(!pending.exists());
+    assert!(archived.is_dir());
+    assert_eq!(visible(&mut store, kind, previous_cutoff)?, current);
+
+    // A crash after the exchange and before archiving has the new partition.
+    fs::rename(&archived, &pending)?;
     assert_eq!(visible(&mut store, kind, now()?)?, current);
-    assert_eq!(
-        visible(&mut store, kind, previous_cutoff)?,
-        [old, unrelated]
-    );
     let history = StoreHistory::new(path.to_owned(), calendar.clone());
     let latest = history.bars(BarHistoryQuery {
         bar_type: kind,
         start: None,
         end: until.into(),
         limit: std::num::NonZeroUsize::new(1),
-        available_at: now()?,
+        available_at: previous_cutoff,
     })?;
     assert_eq!(latest.bars, [current[1]]);
-
     Recording::start(path, calendar.clone())?.finish(true)?;
     assert!(!pending.exists());
-    assert!(on_disk.is_file());
     assert!(archived.is_dir());
     let repeated = serde_json::to_value(reconcile(
         path,
@@ -319,21 +412,12 @@ fn compare_only_then_replay_and_recover_interrupted_publication() -> Result<()> 
             "files": [{"relative": relative, "replace": false}],
         }),
     )?;
-    let after = visible(&mut store, kind, now()?)?;
-    assert_eq!(after, current[..2]);
-    assert_eq!(
-        visible(&mut store, kind, previous_cutoff)?,
-        [old, unrelated]
-    );
+    assert_eq!(visible(&mut store, kind, now()?)?, current);
     Recording::start(path, calendar)?.finish(true)?;
     ensure!(
         !old_file.path().exists(),
         "Removal did not reach the Catalog"
     );
-    assert_eq!(visible(&mut store, kind, now()?)?, current[..2]);
-    assert_eq!(
-        visible(&mut store, kind, previous_cutoff)?,
-        [old, unrelated]
-    );
+    assert_eq!(visible(&mut store, kind, previous_cutoff)?, current[..2]);
     Ok(())
 }

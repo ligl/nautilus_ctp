@@ -20,7 +20,10 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_persistence::{
-    backend::{default_writer_factories, parquet::paths::parse_filename_timestamps},
+    backend::{
+        default_writer_factories,
+        parquet::{catalog::ParquetDataCatalog, paths::parse_filename_timestamps},
+    },
     catalog::factory::CatalogConnectConfig,
     writer::{
         factory::{WriterBackendType, WriterConnectConfig, create_writer},
@@ -223,7 +226,7 @@ impl Recording {
     }
 
     /// Writes a standard Bar closed by the existing CTP producer.
-    pub fn bar(&mut self, mut bar: Bar) -> Result<()> {
+    pub fn bar(&mut self, bar: Bar) -> Result<()> {
         let kind = bar.bar_type;
         validate_bar_type(kind)?;
         ensure!(
@@ -243,7 +246,7 @@ impl Recording {
         {
             self.last_bar.insert(kind, latest);
         }
-        if let Some((last, last_init)) = self.last_bar.get(&kind) {
+        let previous_init = if let Some((last, last_init)) = self.last_bar.get(&kind) {
             if last.ts_event == bar.ts_event {
                 ensure!(
                     last.open == bar.open
@@ -261,20 +264,19 @@ impl Recording {
                 "Out-of-order Bar {kind} at {}",
                 bar.ts_event
             );
-            // The producer can close several windows on the same clock tick.
-            // Individual Catalog files for a series need disjoint init bounds.
-            if bar.ts_init <= *last_init {
-                bar.ts_init = last_init
-                    .as_u64()
-                    .checked_add(1)
-                    .context("Bar publication time overflow")?
-                    .into();
-            }
+            *last_init
+        } else {
+            UnixNanos::default()
+        };
+        if bar.ts_init <= previous_init && append_to_receipt_file(&mut self.store, bar)? {
+            self.last_bar.insert(kind, (bar, previous_init));
+        } else {
+            self.store
+                .catalog
+                .write_to_parquet(&[bar], None, None, None)?;
+            self.last_bar
+                .insert(kind, (bar, bar.ts_init.max(previous_init)));
         }
-        self.store
-            .catalog
-            .write_to_parquet(&[bar], None, None, None)?;
-        self.last_bar.insert(kind, (bar, bar.ts_init));
         Ok(())
     }
 
@@ -313,6 +315,56 @@ impl Recording {
         }
         Ok(())
     }
+}
+
+fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
+    let at = bar.ts_init;
+    let mut files = store.catalog.query_files(
+        &NautilusDataType::Bar.into(),
+        Some(vec![bar.bar_type.to_string()]),
+        Some(at),
+        Some(at),
+    )?;
+    let Some(file) = files.pop() else {
+        return Ok(false);
+    };
+    ensure!(files.is_empty(), "Overlapping CTP Bar files at {at}");
+    let (start, end) =
+        parse_filename_timestamps(&file).context("Unexpected CTP Parquet filename")?;
+    let destination = store.root.join("catalog").join(&file);
+    let mut rows = store
+        .catalog
+        .query::<Bar>()
+        .files(vec![file])
+        .optimize_file_loading(false)
+        .execute()?;
+    rows.push(bar);
+    rows.sort_by_key(|bar| (bar.ts_init, bar.ts_event));
+    let temporary = tempfile::tempdir_in(&store.root)?;
+    let staged = ParquetDataCatalog::builder()
+        .uri(
+            temporary
+                .path()
+                .to_str()
+                .context("Staging path must be UTF-8")?,
+        )
+        .build()?;
+    let staged_file = temporary.path().join(staged.write_to_parquet(
+        &rows,
+        Some(start.into()),
+        Some(end.into()),
+        None,
+    )?);
+    File::open(&staged_file)?.sync_all()?;
+    let _publication = publish::publication_lock(&store.root)?;
+    fs::rename(staged_file, &destination)?;
+    File::open(
+        destination
+            .parent()
+            .context("Missing Bar partition parent")?,
+    )?
+    .sync_all()?;
+    Ok(true)
 }
 
 fn raw_writer(

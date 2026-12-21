@@ -24,11 +24,15 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarType},
+    data::{Bar, BarType, NautilusDataType},
     enums::{BarAggregation, PriceType},
     identifiers::InstrumentId,
 };
-use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
+use nautilus_persistence::backend::parquet::{
+    catalog::ParquetDataCatalog, paths::parse_filename_timestamps,
+};
+
+const FILE_BATCH_SIZE: usize = 64;
 
 fn validate_bar_type(kind: BarType) -> Result<()> {
     let spec = kind.spec();
@@ -92,39 +96,91 @@ impl Store {
         end: UnixNanos,
         available_at: UnixNanos,
     ) -> Result<Vec<Bar>> {
-        ensure!(start <= end, "Bar range starts after its end");
-        if start > available_at {
+        self.select_bars(bar_type, Some(start), end, available_at, None, None)
+    }
+
+    pub(crate) fn select_bars(
+        &mut self,
+        bar_type: BarType,
+        start: Option<UnixNanos>,
+        end: UnixNanos,
+        available_at: UnixNanos,
+        limit: Option<usize>,
+        max_rows: Option<usize>,
+    ) -> Result<Vec<Bar>> {
+        ensure!(
+            start.is_none_or(|start| start <= end),
+            "Bar range starts after its end"
+        );
+        if start.is_some_and(|start| start > available_at) {
             return Ok(Vec::new());
+        }
+        let capacity = limit.or(max_rows).unwrap_or(usize::MAX);
+        ensure!(
+            max_rows.is_none_or(|max| capacity <= max),
+            "CTP history limit exceeds store capacity"
+        );
+        let _reading = publish::read_lock(&self.root)?;
+        let mut files = self.catalog.query_files(
+            &NautilusDataType::Bar.into(),
+            Some(vec![bar_type.to_string()]),
+            start,
+            Some(available_at),
+        )?;
+        // The largest ts_init in a file bounds its largest possible ts_event.
+        let upper = |file: &str| parse_filename_timestamps(file).map_or(u64::MAX, |(_, end)| end);
+        let recent = start.is_none();
+        if recent {
+            files.sort_unstable_by_key(|file| std::cmp::Reverse(upper(file)));
         }
         let filter = format!(
             "CAST(ts_event AS BIGINT) >= {} AND CAST(ts_event AS BIGINT) <= {}",
-            start.as_u64(),
-            end.as_u64()
+            start.unwrap_or_default().as_u64(),
+            end.as_u64(),
         );
-        let _reading = publish::read_lock(&self.root)?;
-        let overlay = publish::overlay(&self.root, bar_type, Some(start), end, available_at)?;
-        let bars = self
-            .catalog
-            .query::<Bar>()
-            .identifiers(vec![bar_type.to_string()])
-            .start(start)
-            .end(available_at)
-            .where_clause(&filter)
-            .execute()?;
-        let mut visible = BTreeMap::new();
-        for bar in bars {
-            if let Some(bar) = overlay.row(bar) {
+        let mut rows = BTreeMap::new();
+        for group in files.chunks(FILE_BATCH_SIZE) {
+            if recent
+                && rows.len() == capacity
+                && rows
+                    .first_key_value()
+                    .is_some_and(|(first, _): (&UnixNanos, &Bar)| first.as_u64() > upper(&group[0]))
+            {
+                break;
+            }
+            for bar in self
+                .catalog
+                .query::<Bar>()
+                .files(group.to_vec())
+                .optimize_file_loading(false)
+                .maybe_start(start)
+                .end(available_at)
+                .where_clause(&filter)
+                .execute()?
+            {
                 ensure!(
-                    visible.insert(bar.ts_event, bar).is_none(),
+                    bar.bar_type == bar_type && bar.ts_event <= bar.ts_init,
+                    "Invalid Bar for {bar_type} in CTP Catalog"
+                );
+                ensure!(
+                    rows.insert(bar.ts_event, bar).is_none(),
                     "Duplicate CTP Bar window at {} for {bar_type}",
                     bar.ts_event
                 );
+                if rows.len() > capacity {
+                    ensure!(
+                        limit.is_some(),
+                        "CTP history response exceeds {capacity} rows"
+                    );
+                    if recent {
+                        rows.pop_first();
+                    } else {
+                        rows.pop_last();
+                    }
+                }
             }
         }
-        for bar in overlay.restored() {
-            visible.insert(bar.ts_event, bar);
-        }
-        Ok(visible.into_values().collect())
+        Ok(rows.into_values().collect())
     }
 
     /// Reads an inclusive range of raw receipt times for one instrument.

@@ -97,16 +97,15 @@ fn stores_intraday_bars_and_recovers_snapshot_order_across_partitions() -> Resul
             same_time.ts_event,
             post.ts_init
         )?,
-        [post]
+        [post, same_time]
     );
-    let later = reader.bars(
+    let equal_receipt = reader.bars(
         kind(&first),
         same_time.ts_event,
         same_time.ts_event,
-        (post.ts_init.as_u64() + 1).into(),
+        post.ts_init,
     )?;
-    assert_eq!(later.len(), 1);
-    assert_eq!(later[0].ts_event, same_time.ts_event);
+    assert_eq!(equal_receipt, [same_time]);
     writer.finish(true)?;
     Ok(())
 }

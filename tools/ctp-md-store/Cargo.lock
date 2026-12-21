@@ -845,6 +845,7 @@ dependencies = [
  "nautilus-model",
  "nautilus-persistence",
  "nautilus-serialization",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
