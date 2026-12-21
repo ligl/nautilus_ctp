@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -16,6 +17,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    calendar::TradingCalendar,
+    config::{
+        CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpFrontConfig, CtpMarketDataMode,
+        CtpTraderConfig,
+    },
+    factories::CtpDataClientFactory,
+    market_data::CtpTick,
+    recording::{RecordingEvent, RecordingSender, recording_channel},
+};
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
@@ -26,16 +37,6 @@ use nautilus_common::{
     nautilus_actor,
 };
 use nautilus_core::{UnixNanos, string::secret::SecretString};
-use nautilus_ctp::{
-    calendar::TradingCalendar,
-    config::{
-        CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpFrontConfig, CtpMarketDataMode,
-        CtpTraderConfig,
-    },
-    factories::CtpDataClientFactory,
-    market_data::CtpTick,
-    recording::{RecordingEvent, RecordingSender, recording_channel},
-};
 use nautilus_live::{
     config::LiveExecutionEngineConfig,
     node::{LiveNode, LiveNodeHandle},
@@ -46,38 +47,59 @@ use nautilus_model::{
     instruments::InstrumentAny,
 };
 use serde::Deserialize;
+use tokio::sync::oneshot;
 
-use crate::{Recording, validate_bar_type};
+use super::{Recording, validate_bar_type};
 
 const CLIENT: &str = "CTP";
 
-/// Host-owned writer for a single strategy data client.
-/// Explicitly finish after the live node has stopped to seal a clean run.
-pub struct StrategyRecording {
+/// The writer belongs to one running CTP market-data client.
+pub(crate) struct ClientRecording {
     sender: RecordingSender,
     clean: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<Result<()>>>,
+    completed: oneshot::Receiver<()>,
 }
 
-impl StrategyRecording {
-    pub fn start(
-        root: &Path,
-        calendar: Arc<TradingCalendar>,
-        capacity: NonZeroUsize,
-    ) -> Result<Self> {
-        let root = root.to_owned();
-        let (sender, receiver) = recording_channel(capacity);
+impl ClientRecording {
+    pub(crate) async fn start(client_id: ClientId, calendar: Arc<TradingCalendar>) -> Result<Self> {
+        let id = client_id.as_str();
+        ensure!(
+            Path::new(id).file_name() == Some(OsStr::new(id)),
+            "CTP client ID cannot be used as a recording directory: {client_id}"
+        );
+        let base = match std::env::var_os("NAUTILUS_PATH") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => std::env::current_dir()?,
+        };
+        let root = base.join("ctp-md-store").join(id);
+        let (sender, receiver) = recording_channel(NonZeroUsize::new(8192).unwrap());
         let clean = Arc::new(AtomicBool::new(false));
         let worker_clean = clean.clone();
-        let (ready, started) = mpsc::sync_channel(0);
-        let worker = thread::Builder::new()
-            .name("ctp-md-store-strategy".into())
+        let (ready, started) = oneshot::channel();
+        let (done, completed) = oneshot::channel();
+        let session = Self {
+            sender,
+            clean,
+            completed,
+        };
+        thread::Builder::new()
+            .name("ctp-md-store-writer".into())
             .spawn(move || {
-                let recording = Recording::start(&root, calendar)?;
-                ready
-                    .send(())
-                    .context("Strategy recording host stopped during startup")?;
-                write_events(recording, |timeout| {
+                let recording = match Recording::start(&root, calendar) {
+                    Ok(recording) => recording,
+                    Err(error) => {
+                        let _ =
+                            ready.send(Err(error
+                                .context(format!("Opening CTP recording at {}", root.display()))));
+                        return;
+                    }
+                };
+                log::info!(
+                    "CTP recording started for {client_id} at {}",
+                    root.display()
+                );
+                let _ = ready.send(Ok(()));
+                let result = write_events(recording, |timeout| {
                     if receiver.is_stopped() {
                         return Ok(match receiver.try_recv() {
                             Ok(input) => Input::Adapter(input),
@@ -87,36 +109,41 @@ impl StrategyRecording {
                             },
                         });
                     }
-                    receiver.recv_timeout(timeout).map(Input::Adapter)
-                })
+                    match receiver.recv_timeout(timeout) {
+                        Ok(input) => Ok(Input::Adapter(input)),
+                        Err(RecvTimeoutError::Disconnected) => Ok(Input::Finish {
+                            clean: worker_clean.load(Ordering::Acquire),
+                            dropped_at: receiver.first_dropped_at(),
+                        }),
+                        Err(error) => Err(error),
+                    }
+                });
+                if let Err(error) = result {
+                    log::error!(
+                        "CTP recording stopped for {client_id} at {}: {error:#}",
+                        root.display()
+                    );
+                }
+                let _ = done.send(());
             })?;
-        if started.recv().is_err() {
-            join_worker(worker)?;
-            anyhow::bail!("Strategy recording writer exited during startup");
-        }
-        Ok(Self {
-            sender,
-            clean,
-            worker: Some(worker),
-        })
+        started
+            .await
+            .context("CTP recording writer exited during startup")??;
+        Ok(session)
     }
 
-    pub fn sender(&self) -> RecordingSender {
+    pub(crate) fn sender(&self) -> RecordingSender {
         self.sender.clone()
     }
 
-    /// Drains the accepted queue and returns any background writer failure.
-    /// On a queue overflow this reports the first dropped observation.
-    pub fn finish(mut self, clean: bool) -> Result<()> {
+    pub(crate) async fn finish(self, clean: bool) -> Result<()> {
         self.clean.store(clean, Ordering::Release);
-        self.sender.stop();
-        join_worker(self.worker.take().expect("active recording worker"))
-    }
-}
-
-impl Drop for StrategyRecording {
-    fn drop(&mut self) {
-        self.sender.stop();
+        // The MD worker has dropped the producers. Closing the final sender
+        // wakes the writer and lets it drain the accepted queue in FIFO order.
+        drop(self.sender);
+        self.completed
+            .await
+            .context("CTP recording writer exited unexpectedly")
     }
 }
 
@@ -415,7 +442,7 @@ fn write_events(
             if let Some(at) = dropped_at {
                 recording.recording_gap(at)?;
                 recording.finish(false)?;
-                anyhow::bail!("CTP strategy recording queue overflow at {at}");
+                anyhow::bail!("CTP recording queue overflow at {at}");
             }
             recording.finish(clean)
         }
@@ -476,7 +503,7 @@ mod tests {
     fn writer_records_the_first_queue_gap_and_keeps_the_run_unsealed() -> Result<()> {
         let root = tempfile::tempdir()?;
         let calendar = Arc::new(TradingCalendar::load(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/trading-calendar"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/trading-calendar"),
         )?);
         let at = UnixNanos::from(1_791_550_800_000_000_000);
         let recording = Recording::start(root.path(), calendar)?;

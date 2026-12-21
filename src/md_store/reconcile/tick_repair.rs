@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::calendar::TradingSession;
 use nautilus_core::UUID4;
-use nautilus_ctp::calendar::TradingSession;
 use serde::Serialize;
 
 use super::ReferenceTick;
-use crate::{RecordedTick, tick_file::RecoveredTick};
+use crate::md_store::{RecordedTick, tick_file::RecoveredTick};
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Repair {

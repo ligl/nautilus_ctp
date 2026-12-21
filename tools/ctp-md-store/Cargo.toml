@@ -8,31 +8,23 @@ publish = false
 
 [features]
 default = ["ctp"]
-ctp = ["nautilus-ctp/ctp", "dep:nautilus-live", "dep:tokio"]
-openctp = ["nautilus-ctp/openctp", "dep:nautilus-live", "dep:tokio"]
+ctp = ["nautilus-ctp/ctp", "dep:tokio"]
+openctp = ["nautilus-ctp/openctp", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
-arrow = { version = "60.2.0", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 jiff = { version = "0.2.42", default-features = false, features = ["std", "serde"] }
-nautilus-ctp = { path = "../..", default-features = false }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", optional = true }
+nautilus-ctp = { path = "../..", default-features = false, features = ["md-store"] }
 nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false }
-nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, features = ["arrow"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "time"], optional = true }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-
-[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+tempfile = "3"

@@ -7,13 +7,13 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
-use nautilus_core::{UUID4, UnixNanos};
-use nautilus_ctp::{
+use crate::{
     calendar::TradingCalendar,
     common::enums::{CtpExchange, split_future_id},
     market_data::CtpTick,
 };
+use anyhow::{Context, Result, ensure};
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType, NautilusDataType},
     identifiers::InstrumentId,
@@ -33,7 +33,7 @@ use nautilus_persistence::{
 };
 use serde::Serialize;
 
-use crate::{
+use super::{
     RecordedTick, Store,
     publish::{self, now},
     snapshot, validate_bar_type,

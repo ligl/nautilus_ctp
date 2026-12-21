@@ -9,17 +9,17 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
-use jiff::{Timestamp, civil::Date, tz};
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_ctp::{
+use crate::{
     calendar::{TradingCalendar, TradingSession},
     exchange::split_future_id,
 };
+use anyhow::{Context, Result, ensure};
+use jiff::{Timestamp, civil::Date, tz};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::identifiers::InstrumentId;
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use super::{
     RecordedTick, Store,
     tick_file::{Tick, TickFile},
 };

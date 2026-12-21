@@ -832,7 +832,6 @@ name = "ctp-md-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arrow",
  "clap",
  "jiff",
  "nautilus-backtest",
@@ -843,14 +842,9 @@ dependencies = [
  "nautilus-execution",
  "nautilus-live",
  "nautilus-model",
- "nautilus-persistence",
- "nautilus-serialization",
- "rustix",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -2678,6 +2672,7 @@ name = "nautilus-ctp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow",
  "async-trait",
  "clap",
  "ctp2rs",
@@ -2689,7 +2684,10 @@ dependencies = [
  "nautilus-live",
  "nautilus-model",
  "nautilus-network",
+ "nautilus-persistence",
+ "nautilus-serialization",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

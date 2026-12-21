@@ -1,5 +1,6 @@
 use std::{any::Any, borrow::Borrow, collections::HashMap, sync::Arc};
 
+use crate::market_data::CtpTick;
 use anyhow::{Context, Result};
 use arrow::{
     array::{LargeStringArray, StringArray, StringViewArray, UInt64Array},
@@ -8,7 +9,6 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_ctp::market_data::CtpTick;
 use nautilus_model::data::{CustomData, CustomDataTrait, Data, DataType, HasTsInit};
 use nautilus_serialization::{
     arrow::{

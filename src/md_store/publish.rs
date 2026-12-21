@@ -25,7 +25,7 @@ use nautilus_persistence::backend::parquet::{
 use std::collections::BTreeMap;
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
-use crate::Store;
+use super::Store;
 
 const DIRECTORY: &str = "bar-publication";
 const LEGACY_DIRECTORY: &str = "reconciliation";

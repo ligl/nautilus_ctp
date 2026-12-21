@@ -1,6 +1,6 @@
 # ctp-md-store（CTP 行情数据仓库）
 
-状态：已实现独立录制、可选的策略随录、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生 Bar 重算。store 接受 Adapter 生成的 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。实样对照资格和日线最终性按验收证据判定。
+状态：已实现独立录制、可选的客户端行情录制、Live 和 Backtest 标准历史查询，以及盘后 Tick 对照和原生 Bar 重算。store 接受 Adapter 生成的 `1m`、`5m`、`15m`、`30m`、`60m`、`1d`。实样对照资格和日线最终性按验收证据判定。
 
 `ctp-md-store` 盘中录制 CTP 行情并提供已收线且已落盘的历史 Bar，盘后用独立来源核对实采 Tick 并生成最终 Tick 文件。独立聚合作业读取该文件，用 Adapter 一次生成指定的多个 Bar 周期。Live 和 Backtest 通过 Adapter 的标准入口消费同一份历史数据。合约、周期和数据目录均由配置给出。任何具体合约只出现在测试夹具或部署配置中。
 
@@ -29,16 +29,16 @@ flowchart LR
     Adapter --> Strategy
 ```
 
-两种录制模式复用现有 CTP `DataClient` 和同一套后台录制任务。store 维护历史 Bar 和合约定义，并提供历史查询接口。CTP Adapter 负责 Nautilus 的标准请求和响应，Nautilus Catalog 是 store 内部的持久化实现。第三方 SDK 只出现在盘后数据准备入口。Native MD 的投影规则、交易日历的解释和策略缓存继续由现有组件负责。第三方字段与时间对照依据见 [历史行情研究](ctp-historical-market-data.md)。
+独立录制和宿主启用的客户端录制均复用现有 CTP `DataClient` 和同一套后台录制任务。store 维护历史 Bar 和合约定义，并提供历史查询接口。CTP Adapter 负责 Nautilus 的标准请求和响应，Nautilus Catalog 是 store 内部的持久化实现。第三方 SDK 只出现在盘后数据准备入口。Native MD 的投影规则、交易日历的解释和策略缓存继续由现有组件负责。第三方字段与时间对照依据见 [历史行情研究](ctp-historical-market-data.md)。
 
 ## 2. 盘中录制
 
-**录制不得妨碍策略热路径。** 两种模式分别服务于全市场录制和策略实际订阅行情的留样。
+**录制不得妨碍策略热路径。** 独立录制由命令配置订阅范围。客户端录制随宿主现有的行情订阅运行。
 
 - **独立录制。** `ctp-md-store record` 以只读行情进程运行，使用自己的会话，覆盖配置范围内柜台可订阅的全市场合约。录制进程订阅 `CtpTick`，复用现有 Adapter 的连接、订阅和恢复机制，可独立于策略启动和停止。
-- **策略随录。** 复用策略的行情会话，范围限定为策略实际订阅并收到的行情。复用该会话的快照，在进入 Nautilus Core 前旁路投递给后台写盘任务。录制不发起额外订阅，不经过 Core 的逐帧录制 Actor 回调。Bar 聚合由现有路径执行一次。策略节点可显式启用此模式，启用前须通过延迟和故障隔离验收。
+- **客户端录制。** 宿主可在创建 CTP DataClient 时启用。录制范围由该客户端的实际订阅决定，多位消费者可以共享同一条行情流。Adapter 在进入 Nautilus Core 前非阻塞投递给后台写盘任务，Bar 聚合由现有路径执行一次。
 
-策略随录对每个已接纳的原生快照和已发布的标准 Bar 至多尝试一次非阻塞投递。策略订阅 `CtpTick` 时共用已有快照，其他订阅使用原生字段在后台构造持久化快照。队列首次溢出时记录缺口并关闭随录入口，写完已接纳的前缀。写盘失败会结束 recorder，宿主可在收尾时取得错误。失败的运行不封口，策略行情继续沿原路径交付。
+客户端对每个已接纳的原生快照和已发布的标准 Bar 至多尝试一次非阻塞投递。有 `CtpTick` 订阅时共用已有快照，其他订阅使用原生字段在后台构造持久化快照。队列首次溢出时记录缺口并关闭录制入口，写完已接纳的前缀。运行中的写盘失败记入日志并留下未封口的运行，行情继续沿原路径交付。
 
 两种模式均使用 Native 合约定义核对交易所、交割身份和生命周期。数据按合约和交易日使用，夜盘归其业务交易日。落盘沿用 Nautilus 的合约分区和时间索引，快照保留交易日、源标签、接收时刻和原始顺序。行情连接的断线和重连记录在事件日志中，用于定位受影响的时间段。同一交易日内重连前后的数据仍按原合约和交易日读取。队列溢出、写盘失败和异常退出保留未封口状态，原生订阅拒绝沿用 Adapter 日志。
 
@@ -82,19 +82,19 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 `ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 提供写盘、恢复和 Catalog 查询。`bin` 提供 `record`、`reconcile` 和 `aggregate`。
 
-编译依赖方向为 `ctp-md-store → nautilus_ctp`。独立录制复用 `nautilus_ctp` 的行情客户端，Bar 聚合作业复用其回放。`nautilus_ctp` 可单独构建。构建 `ctp-md-store` 时，Cargo 构建或复用所需的 `nautilus_ctp`。录制队列的接入接口由 `nautilus_ctp` 提供，写盘端由 `ctp-md-store` 的 `lib` 实现。两库由策略宿主在构建 `LiveNode` 时连接，共用同一个 CTP DataClient 和同一套 CTP SDK feature。接入无需更改 Nautilus Core 或 ctp2rs。
+编译依赖方向为 `ctp-md-store → nautilus_ctp`。Adapter 的 `md-store` Cargo feature 提供共用的存储库，CLI 复用同一份录制、查询、对账和聚合实现。独立录制使用原有行情客户端，聚合作业使用原有 Adapter 回放。宿主启用客户端录制时，使用 `md-store` 和对应的 SDK feature。
 
 | 位置 | 职责 |
 | --- | --- |
-| `tools/ctp-md-store/src/lib.rs` | 历史查询和后台录制的库入口，供 Adapter 接入和 CLI 使用 |
+| `tools/ctp-md-store/src/lib.rs` | 重新导出 Adapter 的存储接口，供现有 Rust 调用方使用 |
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`aggregate` 命令及配置读取 |
-| `tools/ctp-md-store/src/record.rs` | 独立模式订阅 `CtpTick`，接入共用录制写盘任务 |
-| `tools/ctp-md-store/src/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
-| `tools/ctp-md-store/src/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
-| [CTP 行情处理路径](../../src/data.rs) | 策略随录在 Core 入口前的非阻塞旁路 |
-| `tools/ctp-md-store/src/reconcile.rs` | 盘后 Tick 对照、补齐、最终 Tick 文件与 Tick 日志 |
-| `tools/ctp-md-store/src/aggregate.rs` | 从最终 Tick 文件回放一次并生成多个周期的标准 Bar |
-| `tools/ctp-md-store/src/publish.rs` | Nautilus Bar 分区的原子发布和异常恢复 |
+| `src/md_store/record.rs` | 独立录制宿主和 DataClient 后台写盘生命周期 |
+| `src/md_store/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
+| `src/md_store/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
+| [CTP 行情处理路径](../../src/data.rs) | DataClient 在 Core 入口前的非阻塞录制投递 |
+| `src/md_store/reconcile.rs` | 盘后 Tick 对照、补齐、最终 Tick 文件与 Tick 日志 |
+| `src/md_store/aggregate.rs` | 从最终 Tick 文件回放一次并生成多个周期的标准 Bar |
+| `src/md_store/publish.rs` | Nautilus Bar 分区的原子发布和异常恢复 |
 | `tools/ctp-md-store/tests/` | 多合约录制、盘中查询、缺口、对账差异恢复和标准 Adapter 消费验证 |
 | [Goldminer](../../tools/goldminer/README.md) | 盘后第三方下载、字段解析和验证依据 |
 
@@ -173,20 +173,18 @@ let client = client.with_history_source(source);
 
 策略使用正常的 `request_bars`，可沿用既有 `update_subscriptions`。例如，指定截止时点并请求最近 200 根分钟 Bar，收到完成响应后按是否存在失败原因决定是否启用依赖预热的策略逻辑。
 
-### 5.5 策略宿主接入随录
+### 5.5 客户端行情录制
 
-宿主通过 `ctp_md_store::record::StrategyRecording` 启动后台 writer，指定数据目录、交易日历和非零队列容量。把它的发送端交给原有 CTP factory，需要历史预热时可同时配置 `StoreHistory`。
+宿主为 `nautilus-ctp` 启用 `md-store` Cargo feature，然后在 `LiveNode` 注册 CTP DataClient 时使用以下工厂。录制沿用该客户端的交易日历和订阅。
 
 ```rust
-let recording = StrategyRecording::start(&store_dir, calendar, queue_capacity)?;
-let factory = CtpDataClientFactory::with_history_source(history)
-    .with_recording(recording.sender());
-// 将 factory 用于 LiveNode 现有的 add_data_client_with_routing 调用。
-let result = node.run().await;
-let recording_result = recording.finish(result.is_ok());
+let factory = CtpDataClientFactory::enable_recording();
+// 在现有 CTP 注册点使用 Box::new(factory)。
 ```
 
-只随录时用 `CtpDataClientFactory::with_recording(recording.sender())`。每个录制句柄接到一个行情客户端。宿主在节点停止后调用 `finish` 并处理录制结果。录制缺口保存在 `runs/<录制编号>/events.jsonl`，写失败在日志仍可写时记入同一文件。策略请求扩展 Bar 时，store 仍只保存其支持周期的标准 Bar 核心字段。
+同时使用历史源时，调用 `CtpDataClientFactory::with_history_source(source).enable_recording()`。
+
+数据保存在 `$NAUTILUS_PATH/ctp-md-store/<ClientId>/`。未设置 `NAUTILUS_PATH` 时使用当前目录下的 `ctp-md-store/<ClientId>/`。后台队列固定为 8192 条。MD worker 启动时打开录制，结束时排空并关闭，正常停止会封口。前置切换沿用同一次录制。打开目录或写盘失败会记录错误，行情客户端继续服务。运行中的写盘失败和队列缺口可从 `runs/<录制编号>/events.jsonl` 核对。
 
 ## 6. 开发计划与阶段验收
 
@@ -199,7 +197,7 @@ let recording_result = recording.finish(result.is_ok());
 | 2 Live 预热与 Backtest | 将 store 的历史查询接入 CTP DataClient 与回放适配入口 | LiveNode 和实际 Nautilus 回测消费者通过标准请求读取同一份 Catalog。验证指定区间、历史不足、部分覆盖、首根实时 Bar 和无重复交付。保留现有本地历史来源的调用兼容性 |
 | 3 盘后 Tick 对账 | 收盘后核对指定合约和业务交易日的实采及第三方 Tick，生成最终 Tick 文件和 Tick 日志 | 验证时间推导、重数、未决差异和对账期间的历史查询 |
 | 4 多周期与第三方 Tick 实样 | 独立作业从一份最终 Tick 文件单次回放生成多周期 Bar，验证第三方 Tick 对照资格以及日线和周线最终性 | 验证 `1m`、`5m`、`15m`、`30m`、`60m`、`1d` 的时段边界、缺口传递和标准预热。通过真实来源核对日终统计，周线以完整且已确认的交易周为准 |
-| 5 策略随录 | 在 Core 入站前为实际订阅的行情接入有界非阻塞队列，共用独立录制的后台 writer | 固定输入、订阅及策略配置，对比开关前后的策略收件延迟、尾延迟和分配。验证聚合只执行一次，队列饱和、慢盘和写失败时策略仍按原路径接收行情，录制缺口可核查 |
+| 5 客户端行情录制 | 在 Core 入站前为实际订阅的行情接入有界非阻塞队列，共用独立录制的后台 writer | 固定输入、订阅及策略配置，对比开关前后的策略收件延迟、尾延迟和分配。验证聚合只执行一次，队列饱和、慢盘和写失败时策略仍按原路径接收行情，录制缺口可核查 |
 
 ### 6.1 锁定版接口结论
 

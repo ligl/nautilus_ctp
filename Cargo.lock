@@ -2742,6 +2742,7 @@ dependencies = [
  "nautilus-trading",
  "rstest",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

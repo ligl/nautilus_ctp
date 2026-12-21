@@ -1,9 +1,9 @@
 //! Tick data shared by the independent reconciliation and aggregation jobs.
 
+use crate::market_data::{CtpMarketDataLevel, CtpTick};
 use anyhow::Result;
 use jiff::{Timestamp, civil::Date, tz};
 use nautilus_core::UnixNanos;
-use nautilus_ctp::market_data::{CtpMarketDataLevel, CtpTick};
 use nautilus_model::instruments::FuturesContract;
 use serde::{Deserialize, Serialize};
 

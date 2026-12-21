@@ -9,6 +9,7 @@ mod publication;
 mod observation;
 mod periods;
 pub mod replay;
+#[cfg_attr(not(feature = "md-store"), allow(dead_code))]
 pub mod recording;
 mod bar_schedule;
 mod trade_ticks;
@@ -87,7 +88,8 @@ pub(crate) struct CtpDataClient {
     client_id: ClientId,
     config: CtpDataClientConfig,
     history: Option<history::LiveHistory>,
-    recording: Option<RecordingSender>,
+    #[cfg(feature = "md-store")]
+    recording_enabled: bool,
     provider: Option<CtpInstrumentProvider>,
     cache: CacheView,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
@@ -312,7 +314,8 @@ impl CtpDataClient {
             client_id,
             config,
             history: None,
-            recording: None,
+            #[cfg(feature = "md-store")]
+            recording_enabled: false,
             provider,
             cache,
             definitions: BTreeMap::new(),
@@ -332,8 +335,9 @@ impl CtpDataClient {
         self
     }
 
-    pub(crate) fn with_recording(mut self, recording: RecordingSender) -> Self {
-        self.recording = Some(recording);
+    #[cfg(feature = "md-store")]
+    pub(crate) fn enable_recording(mut self) -> Self {
+        self.recording_enabled = true;
         self
     }
 
@@ -671,6 +675,20 @@ impl DataClient for CtpDataClient {
         .inspect_err(|error| {
             log::error!("CTP MD bootstrap failed for {}: {error:#}", self.client_id);
         })?;
+        #[cfg(feature = "md-store")]
+        let recording = if self.recording_enabled {
+            match crate::md_store::record::ClientRecording::start(
+                self.client_id, self.config.calendar.clone(),
+            ).await {
+                Ok(recording) => Some(recording),
+                Err(error) => {
+                    log::error!("Could not start CTP recording for {}: {error:#}", self.client_id);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let bootstrap = (|| -> Result<DataPublisher> {
             let pending = self.pending_definitions(&mut definitions, &missing)?;
             session.ensure_valid()?;
@@ -682,29 +700,38 @@ impl DataClient for CtpDataClient {
                     ))
                     .map_err(|_| anyhow::anyhow!("Nautilus instrument receiver closed"))?;
             }
-            let mut publisher = DataPublisher::new(sender)?;
-            publisher.recording = self.recording.clone();
-            if let Some(recording) = &publisher.recording && recording.is_active() {
-                recording.offer(
-                    get_atomic_clock_realtime().get_time_ns(),
-                    RecordingEvent::Definitions(definitions.values().cloned().collect()),
-                );
-            }
-            Ok(publisher)
+            DataPublisher::new(sender)
         })();
         let publisher = match bootstrap {
             Ok(publisher) => publisher,
             Err(error) => {
-                session
-                    .close()
-                    .await
-                    .with_context(|| format!("CTP MD bootstrap failed: {error:#}"))?;
+                let release = session.close().await;
+                #[cfg(feature = "md-store")]
+                if let Some(recording) = recording && let Err(error) = recording.finish(false).await {
+                    log::error!("CTP recording shutdown failed for {}: {error:#}", self.client_id);
+                }
+                release.with_context(|| format!("CTP MD bootstrap failed: {error:#}"))?;
                 return Err(error);
             }
+        };
+        #[cfg(feature = "md-store")]
+        let publisher = {
+            let mut publisher = publisher;
+            if let Some(recording) = &recording {
+                let sender = recording.sender();
+                sender.offer(
+                    get_atomic_clock_realtime().get_time_ns(),
+                    RecordingEvent::Definitions(definitions.values().cloned().collect()),
+                );
+                publisher.recording = Some(sender);
+            }
+            publisher
         };
         self.dispatcher_correlation = Some(publisher.correlation());
         self.definitions = definitions.clone();
         let (commands, requests) = watch::channel(Some(SubscriptionSet::new()));
+        #[cfg(feature = "md-store")]
+        let recording_shutdown = recording.as_ref().map(|_| requests.clone());
         let (ack, shutdown_ack) = watch::channel(false);
         let connected = Arc::clone(&self.connected);
         let cancellation = self.tasks.cancellation_token();
@@ -729,6 +756,14 @@ impl DataClient for CtpDataClient {
             .await;
             connected.store(false, Ordering::Release);
             status.update(false);
+            #[cfg(feature = "md-store")]
+            if let Some(recording) = recording {
+                let clean = result.is_ok() && (cancellation.is_cancelled()
+                    || recording_shutdown.as_ref().is_some_and(|requests| requests.borrow().is_none()));
+                if let Err(error) = recording.finish(clean).await {
+                    log::error!("CTP recording shutdown failed for {}: {error:#}", status.client_id());
+                }
+            }
             if let Err(error) = result {
                 log::warn!("CTP MD stopped: {error:#}");
             }

@@ -1506,7 +1506,7 @@ OpenCTP 原生 LiveNode 夹具受既有 SDK 兼容问题阻塞。全仓回归、
 
 ### ctp-md-store 阶段 5：策略随录（2026-12-21）
 
-基线 `d3fd3b4`。宿主可把 `StrategyRecording` 的有界队列接到现有 CTP DataClient factory。MD worker 仅留存处于现有订阅准入范围的快照和同一生产路径收出的标准 Bar。队列首次溢出后关闭录制入口，后台提交已接纳的前缀并记录首个缺口。落盘失败由录制句柄返回，运行保留未封口。入口及停机顺序见 [ctp-md-store 设计](../design/ctp-md-store.md#55-策略宿主接入随录)。
+基线 `d3fd3b4`。宿主可把 `StrategyRecording` 的有界队列接到现有 CTP DataClient factory。MD worker 仅留存处于现有订阅准入范围的快照和同一生产路径收出的标准 Bar。队列首次溢出后关闭录制入口，后台提交已接纳的前缀并记录首个缺口。落盘失败由录制句柄返回，运行保留未封口。入口及停机顺序见 [ctp-md-store 设计](../design/ctp-md-store.md#55-客户端行情录制)。
 
 | 锁定依赖离线验证 | 实际结果 |
 | --- | --- |
@@ -1536,3 +1536,11 @@ OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测�
 定向用例验证两条同源时刻的补齐 Tick 保持推导接收时间和顺序。同一文件在独立 Catalog 一次写入 `1m`、`5m`，可重复聚合。未决样本没有最终 Tick 文件，覆盖短区间时仅发布完整 Bar。Backtest 策略用标准 `request_bars` 读到独立聚合作业更新的 Bar，成交量由 2 手变为 3 手。用例还覆盖原子发布前后中断和旧格式恢复。
 
 锁定依赖下，CTP 和 OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项。本地 Native LiveNode 与 Backtest 共用 Catalog 的夹具用例每个 SDK 另通过 1 项。无 SDK 的 `store` 通过 2 项。三种配置的 `cargo check --locked --offline --all-targets` 通过。本轮未执行全仓回归或连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-split-jobs/`。
+
+### ctp-md-store 客户端录制生命周期（2026-12-21）
+
+基线 `ac3d3d9`。宿主通过 `CtpDataClientFactory::enable_recording()` 为客户端启用录制。MD worker 管理录制的启动、前置切换、队列排空和停止，正常关机在 `LiveNode` 运行返回前完成封口。默认数据根目录沿用 `NAUTILUS_PATH`，目录按客户端 ID 区分。独立 `record --config` 保留原有调用方式。可选 `md-store` feature 让 CLI 和 Adapter 使用同一份存储实现。用法见 [客户端行情录制](../design/ctp-md-store.md#55-客户端行情录制)。
+
+原厂 CTP 和 OpenCTP 的本地 SDK 夹具分别通过正常停止、目录打开失败、运行中写盘失败三项。正常案在 `LiveNode` 返回后核对封口、最后一条 socket 状态、两个合约各三条实采快照和一根与策略交付一致的 Bar。两个失败案均继续交付行情，写盘失败留下未封口记录。双 SDK 的 Backtest 历史查询各通过 1 项。
+
+原厂 CTP 的录制准入与队列溢出用例和缺口日志用例各通过 1 项。锁定依赖下，`ctp-md-store` 的 CTP、OpenCTP 和无 SDK 配置均通过 `cargo check --locked --offline --all-targets`。本轮未运行全仓回归，未连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-client-recording/`。

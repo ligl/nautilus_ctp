@@ -1,12 +1,15 @@
 //! Bounded, best-effort transport from the MD worker to a host-owned recorder.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{SyncSender, TrySendError},
+};
+
+#[cfg(any(feature = "md-store", test))]
 use std::{
     num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
-    },
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     time::Duration,
 };
 
@@ -16,6 +19,7 @@ use nautilus_model::{data::Bar, identifiers::InstrumentId, instruments::FuturesC
 use crate::market_data::{CtpTick, RawMarketData};
 
 /// Creates a bounded recording queue for one live CTP client.
+#[cfg(any(feature = "md-store", test))]
 pub fn recording_channel(capacity: NonZeroUsize) -> (RecordingSender, RecordingReceiver) {
     let (sender, receiver) = mpsc::sync_channel(capacity.get());
     let state = Arc::new(RecordingState::default());
@@ -72,11 +76,13 @@ impl RecordingSender {
     }
 }
 
+#[cfg(any(feature = "md-store", test))]
 pub struct RecordingReceiver {
     receiver: Receiver<RecordingEvent>,
     state: Arc<RecordingState>,
 }
 
+#[cfg(any(feature = "md-store", test))]
 impl RecordingReceiver {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<RecordingEvent, RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
@@ -98,6 +104,7 @@ impl RecordingReceiver {
     }
 }
 
+#[cfg(any(feature = "md-store", test))]
 impl Drop for RecordingReceiver {
     fn drop(&mut self) {
         self.state.stopped.store(true, Ordering::Release);

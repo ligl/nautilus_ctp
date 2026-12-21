@@ -20,8 +20,8 @@ mod data;
 pub use data::replay;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub use data::history_source;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
-pub use data::recording;
+#[cfg(all(feature = "md-store", any(feature = "openctp", feature = "ctp")))]
+pub(crate) use data::recording;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 mod execution;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
@@ -29,6 +29,8 @@ pub mod factories;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub mod provider;
 pub mod market_data;
+#[cfg(feature = "md-store")]
+pub mod md_store;
 
 // The test executable chooses the same allocator as Nautilus CLI. A normal
 // rlib has no allocator declaration and inherits the final host binary.

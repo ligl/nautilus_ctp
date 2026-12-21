@@ -10,15 +10,15 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
-use nautilus_common::{clients::DataClient, clock::VirtualClock, messages::data::SubscribeBars};
-use nautilus_core::UnixNanos;
-use nautilus_ctp::{
+use crate::{
     calendar::TradingCalendar,
     exchange::split_future_id,
     history_source::bar_windows_for_day,
     replay::{CtpBarClosePolicy, CtpReplayDataClient},
 };
+use anyhow::{Context, Result, ensure};
+use nautilus_common::{clients::DataClient, clock::VirtualClock, messages::data::SubscribeBars};
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{Bar, BarType, Data},
     identifiers::ClientId,
@@ -26,7 +26,7 @@ use nautilus_model::{
 };
 use serde::Serialize;
 
-use crate::{
+use super::{
     Store,
     publish::{self, Change},
     tick_file::{Tick, TickFile},

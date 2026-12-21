@@ -13,6 +13,7 @@ unsafe_op_in_unsafe_fn = "deny"
 hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
 arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
+md-store = ["arrow", "dep:rustix"]
 # Stable SDK-family names; the ABI version is selected by ctp2rs features below.
 default = ["ctp"]
 openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
@@ -44,6 +45,9 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "sync"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"], optional = true }
 
 [dev-dependencies]
 nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }

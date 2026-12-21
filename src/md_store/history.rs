@@ -1,14 +1,14 @@
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
-use nautilus_ctp::{
+use crate::{
     calendar::TradingCalendar,
     exchange::split_future_id,
     history_source::{BarHistoryQuery, BarHistoryResult, BarHistorySource, bar_window_ends},
 };
+use anyhow::{Context, Result, ensure};
 use nautilus_model::data::Bar;
 
-use crate::{Store, validate_bar_type};
+use super::{Store, validate_bar_type};
 
 const MAX_ROWS: usize = 4096;
 

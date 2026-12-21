@@ -16,7 +16,6 @@ use crate::{
     data::CtpDataClient,
     execution::CtpExecutionClient,
     history_source::BarHistorySource,
-    recording::RecordingSender,
 };
 
 /// Constructs the configured read-only CTP data client.
@@ -28,16 +27,14 @@ impl CtpDataClientFactory {
     pub fn with_history_source(source: Arc<dyn BarHistorySource>) -> CtpDataClientOptions {
         CtpDataClientOptions {
             history: Some(source),
-            recording: None,
+            ..Default::default()
         }
     }
 
-    /// Attach a bounded recording queue without adding to the native subscriptions.
-    pub fn with_recording(recording: RecordingSender) -> CtpDataClientOptions {
-        CtpDataClientOptions {
-            history: None,
-            recording: Some(recording),
-        }
+    /// Records this client's subscribed market data for the lifetime of its MD worker.
+    #[cfg(feature = "md-store")]
+    pub fn enable_recording() -> CtpDataClientOptions {
+        CtpDataClientOptions::default().enable_recording()
     }
 }
 
@@ -62,14 +59,17 @@ impl DataClientFactory for CtpDataClientFactory {
 }
 
 /// Optional host facilities for the standard CTP factory.
+#[derive(Default)]
 pub struct CtpDataClientOptions {
     history: Option<Arc<dyn BarHistorySource>>,
-    recording: Option<RecordingSender>,
+    #[cfg(feature = "md-store")]
+    recording: bool,
 }
 
 impl CtpDataClientOptions {
-    pub fn with_recording(mut self, recording: RecordingSender) -> Self {
-        self.recording = Some(recording);
+    #[cfg(feature = "md-store")]
+    pub fn enable_recording(mut self) -> Self {
+        self.recording = true;
         self
     }
 }
@@ -94,8 +94,9 @@ impl DataClientFactory for CtpDataClientOptions {
         if let Some(history) = &self.history {
             client = client.with_history_source(history.clone());
         }
-        if let Some(recording) = &self.recording {
-            client = client.with_recording(recording.clone());
+        #[cfg(feature = "md-store")]
+        if self.recording {
+            client = client.enable_recording();
         }
         Ok(Box::new(client))
     }
