@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 use arrow::{
-    array::{Array, Decimal128Array, UInt64Array},
+    array::{Array, UInt64Array},
     datatypes::{Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
@@ -196,33 +196,33 @@ fn parse_metadata(
     ))
 }
 
-impl DecodeDataFromRecordBatch for CtpBar {
-    fn decode_data_batch(
+impl CtpBar {
+    /// Projects only the standard columns of a CtpBar record batch.
+    pub(crate) fn decode_bar_batch(
         metadata: &HashMap<String, String>,
-        batch: RecordBatch,
-    ) -> Result<Vec<Data>, EncodingError> {
+        batch: &RecordBatch,
+    ) -> Result<Vec<Bar>, EncodingError> {
         let (bar_type, price_precision, size_precision) = parse_metadata(metadata)?;
         let schema = batch.schema();
         for field in Self::get_schema(None).fields() {
+            if field.name() == "open_interest" {
+                continue;
+            }
             let index = schema.index_of(field.name())?;
             if schema.field(index) != field.as_ref() || batch.column(index).null_count() != 0 {
                 return Err(EncodingError::ParseError(
                     "CtpBar schema",
-                    format!(
-                        "{} must have its declared type and contain no nulls",
-                        field.name()
-                    ),
+                    field.name().to_owned(),
                 ));
             }
         }
-        let batch = record_batch_with_u64_timestamps(&batch)?;
+        let batch = record_batch_with_u64_timestamps(batch)?;
         let price = |field| extract_decimal_column(&batch, field);
-        let open: &Decimal128Array = price("open")?;
+        let open = price("open")?;
         let high = price("high")?;
         let low = price("low")?;
         let close = price("close")?;
         let volume = price("volume")?;
-        let interest = price("open_interest")?;
         let time = |field: &'static str| {
             batch
                 .column_by_name(field)
@@ -231,10 +231,9 @@ impl DecodeDataFromRecordBatch for CtpBar {
         };
         let event = time("ts_event")?;
         let init = time("ts_init")?;
-        let kind = Self::data_type(bar_type);
         (0..batch.num_rows())
             .map(|row| {
-                let bar = Bar {
+                Self::checked_projection(Bar {
                     bar_type,
                     open: decode_required_decimal_price(open, price_precision, "open", row)?,
                     high: decode_required_decimal_price(high, price_precision, "high", row)?,
@@ -248,23 +247,60 @@ impl DecodeDataFromRecordBatch for CtpBar {
                     )?,
                     ts_event: event.value(row).into(),
                     ts_init: init.value(row).into(),
-                };
-                let open_interest =
-                    decode_required_decimal_quantity(interest, 0, "open_interest", row)?;
-                let bar = Self::checked_projection(bar)
-                    .and_then(|bar| Self::new(bar, open_interest))
-                    .map_err(|error| {
-                        EncodingError::ParseError("CtpBar", format!("row {row}: {error}"))
-                    })?;
-                Ok(Data::Custom(CustomData::new(Arc::new(bar), kind.clone())))
+                })
+                .map_err(|error| EncodingError::ParseError("CtpBar", format!("row {row}: {error}")))
             })
             .collect()
+    }
+
+    pub(crate) fn decode_ctp_bar_batch(
+        metadata: &HashMap<String, String>,
+        batch: &RecordBatch,
+    ) -> Result<Vec<Self>, EncodingError> {
+        let interest = extract_decimal_column(batch, "open_interest")?;
+        if interest.data_type() != &fixed_decimal_data_type()
+            || batch
+                .schema()
+                .field_with_name("open_interest")?
+                .is_nullable()
+        {
+            return Err(EncodingError::ParseError(
+                "open_interest",
+                "Expected required decimal column".into(),
+            ));
+        }
+        Self::decode_bar_batch(metadata, batch)?
+            .into_iter()
+            .enumerate()
+            .map(|(row, bar)| {
+                let quantity = decode_required_decimal_quantity(interest, 0, "open_interest", row)?;
+                Self::new(bar, quantity).map_err(|error| {
+                    EncodingError::ParseError("CtpBar", format!("row {row}: {error}"))
+                })
+            })
+            .collect()
+    }
+}
+
+impl DecodeDataFromRecordBatch for CtpBar {
+    fn decode_data_batch(
+        metadata: &HashMap<String, String>,
+        batch: RecordBatch,
+    ) -> Result<Vec<Data>, EncodingError> {
+        Ok(Self::decode_ctp_bar_batch(metadata, &batch)?
+            .into_iter()
+            .map(|bar| {
+                let kind = Self::data_type(bar.bar_type);
+                Data::Custom(CustomData::new(Arc::new(bar), kind))
+            })
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::Decimal128Array;
 
     #[test]
     fn arrow_and_catalog_preserve_canonical_partitions() {
@@ -327,6 +363,7 @@ mod tests {
             assert!(CtpBar::decode_data_batch(&metadata, actual_null).is_err());
             let missing = batch.project(&[0, 1, 2, 3, 4, 6, 7]).unwrap();
             assert!(CtpBar::decode_data_batch(&metadata, missing).is_err());
+
             use nautilus_serialization::arrow::{FIXED_DECIMAL_PRECISION, FIXED_DECIMAL_SCALE};
             for bad in [-10_i128.pow(FIXED_DECIMAL_SCALE as u32), 1, i128::MAX] {
                 let invalid = Decimal128Array::from(vec![bad])

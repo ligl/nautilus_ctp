@@ -4,6 +4,7 @@ use crate::{
     calendar::TradingCalendar,
     exchange::split_future_id,
     history_source::{BarHistoryQuery, BarHistoryResult, BarHistorySource, bar_window_ends},
+    market_data::CtpBar,
 };
 use anyhow::{Context, Result, ensure};
 use nautilus_model::data::Bar;
@@ -23,11 +24,12 @@ impl StoreHistory {
         Self { root, calendar }
     }
 
-    fn coverage(
+    fn coverage<T>(
         &self,
         store: &mut Store,
         query: BarHistoryQuery,
-        bars: &[Bar],
+        bars: &[T],
+        event: impl Fn(&T) -> nautilus_core::UnixNanos,
     ) -> Result<Option<String>> {
         let start = match query.start {
             Some(start) => start,
@@ -42,13 +44,13 @@ impl StoreHistory {
                         requested
                     )));
                 }
-                bars[0].ts_event
+                event(&bars[0])
             }
         };
         let end = if query.start.is_some()
             && query.limit.is_some_and(|limit| bars.len() == limit.get())
         {
-            bars.last().expect("nonzero request limit").ts_event
+            event(bars.last().expect("nonzero request limit"))
         } else {
             query.end
         };
@@ -60,16 +62,16 @@ impl StoreHistory {
             .context("CTP store has no calendar for the requested exchange")?;
         let missing = bar_window_ends(exchange, &definition, query.bar_type, start, end)?
             .into_iter()
-            .find(|window| {
-                bars.binary_search_by_key(window, |bar| bar.ts_event)
-                    .is_err()
-            });
+            .find(|window| bars.binary_search_by_key(window, &event).is_err());
         Ok(missing.map(|missing| format!("CTP history coverage is unverified at {missing}")))
     }
-}
 
-impl BarHistorySource for StoreHistory {
-    fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult> {
+    fn history<T>(
+        &self,
+        query: BarHistoryQuery,
+        read: impl FnOnce(&mut Store) -> Result<Vec<T>>,
+        event: impl Fn(&T) -> nautilus_core::UnixNanos,
+    ) -> Result<BarHistoryResult<T>> {
         validate_bar_type(query.bar_type)?;
         ensure!(
             (query.start.is_some() || query.limit.is_some())
@@ -78,18 +80,47 @@ impl BarHistorySource for StoreHistory {
             "Invalid CTP store history request"
         );
         let mut store = Store::open(&self.root)?;
-        let bars = store.select_bars(
-            query.bar_type,
-            query.start,
-            query.end,
-            query.available_at,
-            query.limit.map(|limit| limit.get()),
-            Some(MAX_ROWS),
-        )?;
-        let incomplete = match self.coverage(&mut store, query, &bars) {
+        let bars = read(&mut store)?;
+        let incomplete = match self.coverage(&mut store, query, &bars, event) {
             Ok(outcome) => outcome,
             Err(error) => Some(format!("CTP history coverage is unverified: {error:#}")),
         };
         Ok(BarHistoryResult { bars, incomplete })
+    }
+}
+
+impl BarHistorySource for StoreHistory {
+    fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult> {
+        self.history(
+            query,
+            |store| {
+                store.select_bars(
+                    query.bar_type,
+                    query.start,
+                    query.end,
+                    query.available_at,
+                    query.limit.map(|limit| limit.get()),
+                    Some(MAX_ROWS),
+                )
+            },
+            |bar: &Bar| bar.ts_event,
+        )
+    }
+
+    fn ctp_bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult<CtpBar>> {
+        self.history(
+            query,
+            |store| {
+                store.select_ctp_bars(
+                    query.bar_type,
+                    query.start,
+                    query.end,
+                    query.available_at,
+                    query.limit.map(|limit| limit.get()),
+                    Some(MAX_ROWS),
+                )
+            },
+            |bar: &CtpBar| bar.ts_event,
+        )
     }
 }

@@ -9,11 +9,11 @@ use nautilus_common::{
     cache::{Cache, CacheConfig},
     clock::VirtualClock,
     component::Component,
-    live::runner::{replace_data_event_sender, set_data_event_sender},
     messages::data::{DataCommand, DataResponseEnvelope},
     msgbus::{self, MessageBus, TypedIntoHandler, switchboard::MessagingSwitchboard},
     nautilus_actor,
     runner::{SyncDataCommandSender, set_data_cmd_sender},
+    timer::TimeEventHandler,
 };
 use nautilus_core::UUID4;
 use nautilus_data::{client::DataClientAdapter, engine::DataEngine};
@@ -75,7 +75,7 @@ use nautilus_model::{
 };
 
 use super::*;
-use crate::market_data::{CtpBarHistory, CtpHistoryRow, CtpHistorySeries};
+use crate::md_store::{Recording, StoreHistory};
 
 const MINUTE: u64 = 60_000_000_000;
 
@@ -239,11 +239,15 @@ fn advance(
     id: InstrumentId,
     time: &str,
     volume: i32,
-) {
+) -> Vec<TimeEventHandler> {
     let mut raw = worker_test_frame("20261008", time, volume, ());
     raw.open_interest = Some(0.0);
     let ts = raw.ts_init;
-    clock.borrow_mut().advance_time(ts, true);
+    let handlers = {
+        let mut clock = clock.borrow_mut();
+        let events = clock.advance_time(ts, true);
+        clock.match_handlers(events)
+    };
     for data in feed
         .ingest(raw.into_tick(id, Some(ts)))
         .unwrap()
@@ -252,6 +256,7 @@ fn advance(
     {
         engine.borrow_mut().process_data(data);
     }
+    handlers
 }
 
 #[test]
@@ -259,8 +264,6 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     let trader = TraderId::from("TRADER-001");
     let _bus = MessageBus::new(trader, UUID4::new(), None, None).register_message_bus();
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));
-    let (sender, mut responses) = tokio::sync::mpsc::unbounded_channel();
-    set_data_event_sender(sender);
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::new(
         Some(CacheConfig {
@@ -291,8 +294,8 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
     let start = at("09:01:00");
     let end = at("09:02:00");
-    let previous_close = trade_snapshot("20260930", "20260930", "15:00:00", 0, 3100).received;
-    let extended_close = trade_snapshot("20260929", "20260929", "15:00:00", 0, 3100).received;
+    let previous_close = trade_snapshot("20260929", "20260929", "15:00:00", 0, 3100).received;
+    let extended_close = trade_snapshot("20260930", "20260930", "15:00:00", 0, 3100).received;
     let start_time =
         |time: UnixNanos| jiff::Timestamp::from_nanosecond(i128::from(time.as_u64())).unwrap();
     let make = |kind, ts, price: &str| {
@@ -304,37 +307,20 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
         .unwrap()
     };
     let fixture = [make(kind, start, "3000"), make(kind, end, "3150")];
-    let approved = vec![
-        CtpHistorySeries {
-            bar_type: kind,
-            source: "controlled continuous minute fixture".into(),
-            start,
-            end,
-            rows: fixture
-                .iter()
-                .cloned()
-                .map(CtpHistoryRow::Extended)
-                .collect(),
-        },
-        CtpHistorySeries {
-            bar_type: daily,
-            source: "controlled day fixture".into(),
-            start: extended_close,
-            end: previous_close,
-            rows: vec![
-                CtpHistoryRow::Extended(make(daily, extended_close, "3150")),
-                CtpHistoryRow::Standard(make(daily, previous_close, "3150").bar()),
-            ],
-        },
-    ];
-    let local = tempfile::NamedTempFile::new().unwrap();
-    serde_json::to_writer(local.as_file(), &approved).unwrap();
-    let history = CtpBarHistory::read_approved(
-        local.reopen().unwrap(),
-        NonZeroUsize::new(8192).unwrap(),
-        NonZeroUsize::new(12).unwrap(),
-    )
-    .unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let calendar = Arc::new(test_calendar());
+    let mut recorder = Recording::start(local.path(), calendar.clone()).unwrap();
+    recorder
+        .instruments(vec![instrument.clone().into()])
+        .unwrap();
+    for bar in fixture
+        .into_iter()
+        .chain([make(daily, extended_close, "3150")])
+    {
+        recorder.bar(bar).unwrap();
+    }
+    recorder.finish(true).unwrap();
+    let history = Arc::new(StoreHistory::new(local.path().to_owned(), calendar.clone()));
     let (client, feed) = replay::CtpReplayDataClient::new(
         client_id,
         vec![instrument.clone()],
@@ -351,7 +337,7 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
             Some(id.venue),
             false,
             false,
-            Box::new(client.with_bar_history(Arc::new(history))),
+            Box::new(client.with_history_source(history)),
         ),
         Some(id.venue),
     );
@@ -390,7 +376,7 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
         ("09:01:00", 2),
         ("09:02:02", 3),
     ] {
-        advance(&clock, &feed, &engine, id, time, volume);
+        assert!(advance(&clock, &feed, &engine, id, time, volume).is_empty());
     }
     assert_eq!(extended().bar_count, 0);
     assert_eq!(extended().custom_count, 2);
@@ -401,6 +387,25 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     assert_eq!(cache.borrow().custom_data_history(&key).len(), 1);
     assert_eq!(extended().automatic.borrow().count, 0);
     standard().subscribe_bars(kind, Some(client_id), None);
+    let handlers_at_now = || {
+        let mut clock = clock.borrow_mut();
+        let now = clock.timestamp_ns();
+        let events = clock.advance_time(now, true);
+        clock.match_handlers(events)
+    };
+    standard()
+        .request_bars(
+            kind,
+            Some(start_time(start)),
+            Some(start_time(end)),
+            None,
+            Some(client_id),
+            None,
+        )
+        .unwrap();
+    for handler in handlers_at_now() {
+        handler.run();
+    }
     let requested = extended()
         .request_data(
             key.clone(),
@@ -412,36 +417,14 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
         )
         .unwrap();
     extended().request = Some(requested);
-    standard()
-        .request_bars(
-            kind,
-            Some(start_time(start)),
-            Some(start_time(end)),
-            None,
-            Some(client_id),
-            None,
-        )
-        .unwrap();
-    let drain = |responses: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| {
-        while let Ok(event) = responses.try_recv() {
-            match event {
-                DataEvent::Response(response) => engine.borrow_mut().response(response),
-                DataEvent::RequestFailed(failed) => engine.borrow_mut().request_failed(failed),
-                _ => panic!("unexpected historical event"),
-            }
-        }
-    };
-    // Keep auto-indicator order deterministic while holding the custom response
-    // to exercise real-time buffering during its outstanding request.
-    let custom_response = responses.try_recv().unwrap();
-    drain(&mut responses);
-    advance(&clock, &feed, &engine, id, "09:03:00", 4);
+    // Keep the virtual response pending while exercising the live buffering path.
+    let handlers = advance(&clock, &feed, &engine, id, "09:03:00", 4);
     assert_eq!(extended().buffered.len(), 1);
     assert_eq!(peer().custom_count, 2);
-    let DataEvent::Response(response) = custom_response else {
-        panic!("expected typed history");
-    };
-    engine.borrow_mut().response(response);
+    assert_eq!(handlers.len(), 1);
+    for handler in handlers {
+        handler.run();
+    }
     assert!(extended().ready);
     assert!(extended().core.pending_requests().is_empty());
     assert_eq!(standard().historical_bars, 2);
@@ -465,8 +448,8 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     let daily_history = standard()
         .request_bars(
             daily,
-            Some(start_time(previous_close)),
-            Some(start_time(previous_close)),
+            Some(start_time(extended_close)),
+            Some(start_time(extended_close)),
             None,
             Some(client_id),
             None,
@@ -493,7 +476,9 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
         )
         .unwrap();
     peer().request = Some(missing);
-    drain(&mut responses);
+    for handler in handlers_at_now() {
+        handler.run();
+    }
     assert_eq!(peer().responses.last(), Some(&(missing, false)));
     assert!(peer().failed && !peer().ready);
     assert!(peer().core.pending_requests().is_empty());
@@ -510,26 +495,18 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     assert!(extended().core.pending_requests().is_empty());
     // The standalone backtest runner has no live data-event channel.
     // Its virtual-clock callback must deliver after Core releases the command.
-    let (closed_sender, closed_receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    drop(closed_receiver);
-    replace_data_event_sender(closed_sender);
     let virtual_request = standard()
         .request_bars(
             daily,
-            Some(start_time(previous_close)),
-            Some(start_time(previous_close)),
+            Some(start_time(extended_close)),
+            Some(start_time(extended_close)),
             None,
             Some(client_id),
             None,
         )
         .unwrap();
     assert!(standard().core.is_pending_request(&virtual_request));
-    let handlers = {
-        let mut clock = clock.borrow_mut();
-        let now = clock.timestamp_ns();
-        let events = clock.advance_time(now, true);
-        clock.match_handlers(events)
-    };
+    let handlers = handlers_at_now();
     assert_eq!(handlers.len(), 1);
     for handler in handlers {
         handler.run();
@@ -539,7 +516,7 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
 
     let latest_custom = cache.borrow().custom_data(&key).unwrap().clone();
     extended().unsubscribe_data(key.clone(), Some(client_id), None);
-    advance(&clock, &feed, &engine, id, "09:04:00", 5);
+    assert!(advance(&clock, &feed, &engine, id, "09:04:00", 5).is_empty());
     assert_eq!(cache.borrow().bar(&kind).unwrap().ts_event, at("09:04:00"));
     assert_eq!(cache.borrow().custom_data(&key), Some(&latest_custom));
     assert_eq!(standard().automatic.borrow().count, 4);
@@ -764,11 +741,18 @@ mod live_history_overlap {
                 .context("Unexpected or duplicate historical request completion")?;
             ensure!(response.completed(), "Unexpected partial history response");
             match (kind, response.response()) {
-                (HistoryKind::Uncovered, None) => {
+                (HistoryKind::Uncovered, Some(DataResponse::Data(payload))) => {
+                    ensure!(
+                        payload
+                            .data
+                            .downcast_ref::<Vec<CustomData>>()
+                            .is_some_and(|rows| rows.len() == 2),
+                        "Uncovered request must retain the two visible CtpBars"
+                    );
                     ensure!(
                         response
                             .failure_reason()
-                            .is_some_and(|reason| reason.contains("outside approved coverage")),
+                            .is_some_and(|reason| reason.contains("coverage is unverified")),
                         "Uncovered request must fail"
                     );
                 }
@@ -872,11 +856,23 @@ mod live_history_overlap {
         std::fs::write(
             exchange.join("schedule.toml"),
             format!(
-                "schema_version = 1\nexchange = \"SHFE\"\ntimezone = \"Asia/Shanghai\"\n[schedules.FIXTURE]\nday = [{{ start = {}, end = {}, phase = \"auction_matching\" }}, {{ start = {}, end = {}, phase = \"continuous\" }}]\n[[assignments]]\nschedule = \"FIXTURE\"\nproducts = [\"RB\", \"HC\"]\nvalid_from = {date}\nvalid_until = {next_date}\n",
+                concat!(
+                    "schema_version = 1\nexchange = \"SHFE\"\ntimezone = \"Asia/Shanghai\"\n",
+                    "[schedules.HISTORY]\nday = [{{ start = {}, end = {}, phase = \"continuous\" }}]\n",
+                    "[[assignments]]\nschedule = \"HISTORY\"\nproducts = [\"RB\", \"HC\"]\nvalid_from = {}\nvalid_until = {}\n",
+                    "[schedules.FIXTURE]\nday = [{{ start = {}, end = {}, phase = \"auction_matching\" }}, {{ start = {}, end = {}, phase = \"continuous\" }}]\n",
+                    "[[assignments]]\nschedule = \"FIXTURE\"\nproducts = [\"RB\", \"HC\"]\nvalid_from = {}\nvalid_until = {}\n",
+                ),
+                at(open - 182)?.time(),
+                auction.time(),
+                previous_date,
+                date,
                 auction.time(),
                 opening.time(),
                 opening.time(),
                 closing.time(),
+                date,
+                next_date,
             ),
         )?;
         std::fs::write(
@@ -893,32 +889,31 @@ mod live_history_overlap {
             (kinds[1], Price::from("3050"), 20_u64),
         ]
         .map(|(kind, price, oi)| {
-            [open - 62, open - 2].map(|end| {
+            [open - 86_400 - 62, open - 86_400 - 2].map(|end| {
                 let ts = UnixNanos::from(end * SECOND);
                 let window = Bar::new(kind, price, price, price, price, Quantity::from(1), ts, ts);
-                CtpBar::new(window, Quantity::from(oi + u64::from(end == open - 2))).unwrap()
+                CtpBar::new(
+                    window,
+                    Quantity::from(oi + u64::from(end == open - 86_400 - 2)),
+                )
+                .unwrap()
             })
         });
-        let history = CtpBarHistory::from_approved(
-            expected
-                .iter()
-                .map(|rows| CtpHistorySeries {
-                    bar_type: rows[0].bar_type,
-                    source: "controlled two-contract fixture".into(),
-                    start: rows[0].ts_event,
-                    end: rows[1].ts_event,
-                    rows: rows.iter().cloned().map(CtpHistoryRow::Extended).collect(),
-                })
-                .collect(),
-            NonZeroUsize::new(2).unwrap(),
-        )?;
-        let calendar = TradingCalendar::load(&calendar)?;
+        let calendar = Arc::new(TradingCalendar::load(&calendar)?);
         for product in ["RB", "HC"] {
             calendar
                 .exchange(CtpExchange::Shfe)
                 .context("Fixture calendar is missing SHFE")?
                 .validate_coverage(product, date, date)?;
         }
+        let history_root = directory.join("history-store");
+        let mut recorder = Recording::start(&history_root, calendar.clone())?;
+        recorder.instruments(instruments.iter().cloned().map(Into::into).collect())?;
+        for bar in expected.iter().flatten() {
+            recorder.bar(*bar)?;
+        }
+        recorder.finish(true)?;
+        let history = Arc::new(StoreHistory::new(history_root, calendar.clone()));
         let config = CtpDataClientConfig {
             front: CtpFrontConfig {
                 library,
@@ -932,10 +927,9 @@ mod live_history_overlap {
             },
             instrument_query: None,
             instrument_ids: instruments.iter().map(|instrument| instrument.id).collect(),
-            bar_history: Some(Arc::new(history)),
             connect_timeout: Duration::from_secs(5),
             market_data_mode: CtpMarketDataMode::Live,
-            calendar: Arc::new(calendar),
+            calendar,
         };
         let routing = config.routing();
         let mut node = LiveNode::builder(
@@ -950,7 +944,7 @@ mod live_history_overlap {
         })
         .add_data_client_with_routing(
             Some(CLIENT.into()),
-            Box::new(CtpDataClientFactory),
+            Box::new(CtpDataClientFactory::with_history_source(history)),
             Box::new(config),
             routing,
         )?

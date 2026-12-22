@@ -1,5 +1,6 @@
 //! Local CTP recording and canonical Nautilus Catalog access.
 
+mod bar_files;
 mod publish;
 mod snapshot;
 mod writer;
@@ -28,13 +29,29 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarType, NautilusDataType},
+    data::{Bar, BarType, HasTsInit},
     enums::{BarAggregation, PriceType},
     identifiers::InstrumentId,
 };
 use nautilus_persistence::backend::parquet::{
     catalog::ParquetDataCatalog, paths::parse_filename_timestamps,
 };
+
+use crate::market_data::CtpBar;
+
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+fn default_root() -> PathBuf {
+    std::env::var_os("NAUTILUS_PATH")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+pub(crate) fn default_history(
+    calendar: std::sync::Arc<crate::calendar::TradingCalendar>,
+) -> StoreHistory {
+    StoreHistory::new(default_root(), calendar)
+}
 
 const FILE_BATCH_SIZE: usize = 64;
 
@@ -115,6 +132,62 @@ impl Store {
         limit: Option<usize>,
         max_rows: Option<usize>,
     ) -> Result<Vec<Bar>> {
+        self.select(
+            bar_type,
+            start,
+            end,
+            available_at,
+            limit,
+            max_rows,
+            bar_files::read_standard,
+            |bar| bar.ts_event,
+        )
+    }
+
+    /// Reads the full CTP Bar, including open interest.
+    pub fn ctp_bars(
+        &mut self,
+        kind: BarType,
+        start: UnixNanos,
+        end: UnixNanos,
+        available_at: UnixNanos,
+    ) -> Result<Vec<CtpBar>> {
+        self.select_ctp_bars(kind, Some(start), end, available_at, None, None)
+    }
+
+    pub(crate) fn select_ctp_bars(
+        &mut self,
+        kind: BarType,
+        start: Option<UnixNanos>,
+        end: UnixNanos,
+        available_at: UnixNanos,
+        limit: Option<usize>,
+        max_rows: Option<usize>,
+    ) -> Result<Vec<CtpBar>> {
+        self.select(
+            kind,
+            start,
+            end,
+            available_at,
+            limit,
+            max_rows,
+            bar_files::read_extended,
+            |bar| bar.ts_event,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn select<T: HasTsInit>(
+        &mut self,
+        bar_type: BarType,
+        start: Option<UnixNanos>,
+        end: UnixNanos,
+        available_at: UnixNanos,
+        limit: Option<usize>,
+        max_rows: Option<usize>,
+        read: impl Fn(&Self, &str, BarType) -> Result<Vec<T>>,
+        event: impl Fn(&T) -> UnixNanos,
+    ) -> Result<Vec<T>> {
         ensure!(
             start.is_none_or(|start| start <= end),
             "Bar range starts after its end"
@@ -128,61 +201,44 @@ impl Store {
             "CTP history limit exceeds store capacity"
         );
         let _reading = publish::read_lock(&self.state)?;
-        let mut files = self.catalog.query_files(
-            &NautilusDataType::Bar.into(),
-            Some(vec![bar_type.to_string()]),
-            start,
-            Some(available_at),
-        )?;
+        let mut files = bar_files::files(self, bar_type, start, Some(available_at))?;
         // The largest ts_init in a file bounds its largest possible ts_event.
         let upper = |file: &str| parse_filename_timestamps(file).map_or(u64::MAX, |(_, end)| end);
         let recent = start.is_none();
         if recent {
             files.sort_unstable_by_key(|file| std::cmp::Reverse(upper(file)));
         }
-        let filter = format!(
-            "CAST(ts_event AS BIGINT) >= {} AND CAST(ts_event AS BIGINT) <= {}",
-            start.unwrap_or_default().as_u64(),
-            end.as_u64(),
-        );
-        let mut rows = BTreeMap::new();
+        let start = start.unwrap_or_default();
+        let mut rows = BTreeMap::<UnixNanos, T>::new();
         for group in files.chunks(FILE_BATCH_SIZE) {
             if recent
                 && rows.len() == capacity
                 && rows
                     .first_key_value()
-                    .is_some_and(|(first, _): (&UnixNanos, &Bar)| first.as_u64() > upper(&group[0]))
+                    .is_some_and(|(first, _)| first.as_u64() > upper(&group[0]))
             {
                 break;
             }
-            for bar in self
-                .catalog
-                .query::<Bar>()
-                .files(group.to_vec())
-                .optimize_file_loading(false)
-                .maybe_start(start)
-                .end(available_at)
-                .where_clause(&filter)
-                .execute()?
-            {
-                ensure!(
-                    bar.bar_type == bar_type && bar.ts_event <= bar.ts_init,
-                    "Invalid Bar for {bar_type} in CTP Catalog"
-                );
-                ensure!(
-                    rows.insert(bar.ts_event, bar).is_none(),
-                    "Duplicate CTP Bar window at {} for {bar_type}",
-                    bar.ts_event
-                );
-                if rows.len() > capacity {
+            for file in group {
+                for bar in read(self, file, bar_type)? {
+                    let at = event(&bar);
+                    if !(start..=end).contains(&at) || bar.ts_init() > available_at {
+                        continue;
+                    }
                     ensure!(
-                        limit.is_some(),
-                        "CTP history response exceeds {capacity} rows"
+                        rows.insert(at, bar).is_none(),
+                        "Duplicate CTP Bar window at {at} for {bar_type}"
                     );
-                    if recent {
-                        rows.pop_first();
-                    } else {
-                        rows.pop_last();
+                    if rows.len() > capacity {
+                        ensure!(
+                            limit.is_some(),
+                            "CTP history response exceeds {capacity} rows"
+                        );
+                        if recent {
+                            rows.pop_first();
+                        } else {
+                            rows.pop_last();
+                        }
                     }
                 }
             }

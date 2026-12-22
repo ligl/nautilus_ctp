@@ -10,12 +10,12 @@ use std::{
 use crate::{
     calendar::TradingCalendar,
     common::enums::{CtpExchange, split_future_id},
-    market_data::CtpTick,
+    market_data::{CtpBar, CtpTick},
 };
 use anyhow::{Context, Result, ensure};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarType, NautilusDataType},
+    data::BarType,
     identifiers::{ClientId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
 };
@@ -34,7 +34,7 @@ use nautilus_persistence::{
 use serde::Serialize;
 
 use super::{
-    RecordedTick, Store,
+    RecordedTick, Store, bar_files,
     publish::{self, now},
     snapshot, validate_bar_type,
 };
@@ -45,7 +45,7 @@ pub struct Recording {
     raw: StreamingDataSink,
     calendar: Arc<TradingCalendar>,
     products: BTreeMap<InstrumentId, (CtpExchange, String)>,
-    last_bar: BTreeMap<BarType, (Bar, UnixNanos)>,
+    last_bar: BTreeMap<BarType, (CtpBar, UnixNanos)>,
     bar_epoch: Option<String>,
     run_id: UUID4,
     run_dir: PathBuf,
@@ -242,8 +242,8 @@ impl Recording {
         Ok(())
     }
 
-    /// Writes a standard Bar closed by the existing CTP producer.
-    pub fn bar(&mut self, bar: Bar) -> Result<()> {
+    /// Writes a CTP Bar closed by the existing CTP producer.
+    pub fn bar(&mut self, bar: CtpBar) -> Result<()> {
         let kind = bar.bar_type;
         validate_bar_type(kind)?;
         ensure!(
@@ -266,11 +266,10 @@ impl Recording {
         let previous_init = if let Some((last, last_init)) = self.last_bar.get(&kind) {
             if last.ts_event == bar.ts_event {
                 ensure!(
-                    last.open == bar.open
-                        && last.high == bar.high
-                        && last.low == bar.low
-                        && last.close == bar.close
-                        && last.volume == bar.volume,
+                    CtpBar {
+                        ts_init: bar.ts_init,
+                        ..*last
+                    } == bar,
                     "Conflicting Bar {kind} at {}",
                     bar.ts_event
                 );
@@ -288,9 +287,7 @@ impl Recording {
         if bar.ts_init <= previous_init && append_to_receipt_file(&mut self.store, bar)? {
             self.last_bar.insert(kind, (bar, previous_init));
         } else {
-            self.store
-                .catalog
-                .write_to_parquet(&[bar], None, None, None)?;
+            bar_files::write(&self.store.catalog, &[bar], None, None)?;
             self.last_bar
                 .insert(kind, (bar, bar.ts_init.max(previous_init)));
         }
@@ -334,14 +331,9 @@ impl Recording {
     }
 }
 
-fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
+fn append_to_receipt_file(store: &mut Store, bar: CtpBar) -> Result<bool> {
     let at = bar.ts_init;
-    let mut files = store.catalog.query_files(
-        &NautilusDataType::Bar.into(),
-        Some(vec![bar.bar_type.to_string()]),
-        Some(at),
-        Some(at),
-    )?;
+    let mut files = bar_files::files(store, bar.bar_type, Some(at), Some(at))?;
     let Some(file) = files.pop() else {
         return Ok(false);
     };
@@ -349,12 +341,7 @@ fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
     let (start, end) =
         parse_filename_timestamps(&file).context("Unexpected CTP Parquet filename")?;
     let destination = store.root.join("catalog").join(&file);
-    let mut rows = store
-        .catalog
-        .query::<Bar>()
-        .files(vec![file])
-        .optimize_file_loading(false)
-        .execute()?;
+    let mut rows = bar_files::read_extended(store, &file, bar.bar_type)?;
     rows.push(bar);
     rows.sort_by_key(|bar| (bar.ts_init, bar.ts_event));
     let temporary = tempfile::tempdir_in(&store.state)?;
@@ -366,11 +353,11 @@ fn append_to_receipt_file(store: &mut Store, bar: Bar) -> Result<bool> {
                 .context("Staging path must be UTF-8")?,
         )
         .build()?;
-    let staged_file = temporary.path().join(staged.write_to_parquet(
+    let staged_file = temporary.path().join(bar_files::write(
+        &staged,
         &rows,
         Some(start.into()),
         Some(end.into()),
-        None,
     )?);
     File::open(&staged_file)?.sync_all()?;
     let _publication = publish::publication_lock(&store.state)?;
@@ -439,30 +426,17 @@ fn marker(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn last_bar(store: &mut Store, kind: BarType) -> Result<Option<(Bar, UnixNanos)>> {
-    let mut files = store.catalog.query_files(
-        &NautilusDataType::Bar.into(),
-        Some(vec![kind.to_string()]),
-        None,
-        None,
-    )?;
-    // Reconciliation can insert an old event with a new publication time.
-    // Find the latest event independently from the latest init timestamp.
+fn last_bar(store: &mut Store, kind: BarType) -> Result<Option<(CtpBar, UnixNanos)>> {
+    let mut files = bar_files::files(store, kind, None, None)?;
     let upper = |file: &str| parse_filename_timestamps(file).map_or(u64::MAX, |(_, end)| end);
     files.sort_unstable_by_key(|file| std::cmp::Reverse(upper(file)));
-    let mut latest: Option<Bar> = None;
+    let mut latest: Option<CtpBar> = None;
     let mut latest_init = UnixNanos::default();
     for file in files {
         if latest.is_some_and(|bar| bar.ts_event.as_u64() > upper(&file)) {
             break;
         }
-        for bar in store
-            .catalog
-            .query::<Bar>()
-            .files(vec![file])
-            .optimize_file_loading(false)
-            .execute()?
-        {
+        for bar in bar_files::read_extended(store, &file, kind)? {
             latest_init = latest_init.max(bar.ts_init);
             if latest.is_none_or(|last| last.ts_event < bar.ts_event) {
                 latest = Some(bar);

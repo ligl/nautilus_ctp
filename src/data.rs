@@ -310,10 +310,14 @@ impl CtpDataClient {
             .transpose()?;
         ensure_custom_data_json_registered::<CtpTick>()?;
         CtpBar::register_json()?;
+        #[cfg(feature = "md-store")]
+        let history = Some(history::LiveHistory::new(Arc::new(crate::md_store::default_history(config.calendar.clone()))));
+        #[cfg(not(feature = "md-store"))]
+        let history = None;
         Ok(Self {
             client_id,
             config,
-            history: None,
+            history,
             #[cfg(feature = "md-store")]
             recording_enabled: false,
             provider,
@@ -884,16 +888,18 @@ impl DataClient for CtpDataClient {
         if let Some(history) = &self.history {
             return history.request(
                 &self.tasks, self.client_id,
-                self.clock.borrow().timestamp_ns(), request, |kind| self.validate_history_series(kind),
+                self.clock.borrow().timestamp_ns(), history::StoreRequest::Standard(request), |kind| self.validate_history_series(kind),
             );
         }
-        history::request_bars(self.config.bar_history.as_deref(), self.client_id,
-            self.clock.borrow().timestamp_ns(), request, None, |kind| self.validate_history_series(kind))
+        history::missing_store(request.request_id, None, self.clock.borrow().timestamp_ns())
     }
 
     fn request_data(&self, request: RequestCustomData) -> Result<()> {
-        history::request_data(self.config.bar_history.as_deref(), self.client_id,
-            self.clock.borrow().timestamp_ns(), request, None, |kind| self.validate_history_series(kind))
+        if let Some(history) = &self.history {
+            return history.request(&self.tasks, self.client_id, self.clock.borrow().timestamp_ns(),
+                history::StoreRequest::Extended(request), |kind| self.validate_history_series(kind));
+        }
+        history::missing_store(request.request_id, None, self.clock.borrow().timestamp_ns())
     }
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> {
@@ -1050,15 +1056,23 @@ impl<'a, Admission: Copy + Ord> InstrumentData<'a, Admission> {
                             return Ok(false);
                         }
                         bars.record_bar();
-                        let Some(data_type) = &self.desired.bars[kind].custom else { continue };
+                        let custom = &self.desired.bars[kind].custom;
+                        let recording = self.recording.as_ref().filter(|sender| sender.is_active());
                         if let Some(contracts) = open_interest {
-                            let quantity = Quantity::from_mantissa_exponent_checked(contracts, 0, 0)?;
-                            let extension = CtpBar::new(bar, quantity)?;
-                            if !publish(Data::Custom(CustomData::new(Arc::new(extension), data_type.as_ref().clone())))? {
-                                return Ok(false);
+                            if custom.is_some() || recording.is_some() {
+                                let quantity = Quantity::from_mantissa_exponent_checked(contracts, 0, 0)?;
+                                let extension = CtpBar::new(bar, quantity)?;
+                                if let Some(recording) = recording {
+                                    recording.offer(bar.ts_init, RecordingEvent::Bar(extension));
+                                }
+                                if let Some(data_type) = custom {
+                                    if !publish(Data::Custom(CustomData::new(Arc::new(extension), data_type.as_ref().clone())))? {
+                                        return Ok(false);
+                                    }
+                                    bars.record_extension(true);
+                                }
                             }
-                            bars.record_extension(true);
-                        } else {
+                        } else if custom.is_some() || recording.is_some() {
                             bars.record_extension(false);
                             log::debug!("CTP bar {kind} at {} has missing or invalid final open interest", bar.ts_event);
                         }
@@ -1758,7 +1772,7 @@ impl MarketSnapshot {
 
 // Both locked fixed-point quantity limits are exact integers below 2^53.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn whole_contracts(value: f64) -> Option<u64> {
+pub(crate) fn whole_contracts(value: f64) -> Option<u64> {
     if (0.0..=QUANTITY_MAX).contains(&value) && value.fract() == 0.0 {
         Some(value as u64)
     } else {

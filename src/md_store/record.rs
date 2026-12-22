@@ -23,7 +23,7 @@ use crate::{
         CtpTraderConfig,
     },
     factories::CtpDataClientFactory,
-    market_data::CtpTick,
+    market_data::{CtpBar, CtpTick},
     recording::{RecordingEvent, RecordingSender, recording_channel},
 };
 use anyhow::{Context, Result, ensure};
@@ -41,7 +41,7 @@ use nautilus_live::{
     node::{LiveNode, LiveNodeHandle},
 };
 use nautilus_model::{
-    data::{Bar, BarType, CustomData},
+    data::{BarType, CustomData},
     identifiers::{ClientId, InstrumentId},
     instruments::InstrumentAny,
 };
@@ -61,10 +61,7 @@ pub(crate) struct ClientRecording {
 
 impl ClientRecording {
     pub(crate) async fn start(client_id: ClientId, calendar: Arc<TradingCalendar>) -> Result<Self> {
-        let root = match std::env::var_os("NAUTILUS_PATH") {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
-            _ => std::env::current_dir()?,
-        };
+        let root = super::default_root();
         let (sender, receiver) = recording_channel(NonZeroUsize::new(8192).unwrap());
         let clean = Arc::new(AtomicBool::new(false));
         let worker_clean = clean.clone();
@@ -318,7 +315,6 @@ fn data_config(
         }),
         credentials,
         instrument_ids: config.instruments.clone(),
-        bar_history: None,
         connect_timeout: Duration::from_secs(5),
         market_data_mode: CtpMarketDataMode::Live,
         calendar,
@@ -339,8 +335,7 @@ fn data_config(
 
 enum Input {
     Definitions(Vec<InstrumentAny>),
-    Snapshot(CustomData),
-    Bar(Bar),
+    Data(CustomData),
     Socket(UnixNanos, bool),
     Adapter(RecordingEvent),
     Finish {
@@ -401,14 +396,14 @@ impl DataActor for RecorderActor {
             self.subscribe_data(CtpTick::data_type(id), Some(self.client_id), None);
         }
         for bar in self.bars.clone() {
-            self.subscribe_bars(bar, Some(self.client_id), None);
+            self.subscribe_data(CtpBar::data_type(bar), Some(self.client_id), None);
         }
         Ok(())
     }
 
     fn on_stop(&mut self) -> Result<()> {
         for bar in self.bars.clone() {
-            self.unsubscribe_bars(bar, Some(self.client_id), None);
+            self.unsubscribe_data(CtpBar::data_type(bar), Some(self.client_id), None);
         }
         for id in self.instruments.clone() {
             self.unsubscribe_data(CtpTick::data_type(id), Some(self.client_id), None);
@@ -417,11 +412,7 @@ impl DataActor for RecorderActor {
     }
 
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
-        self.ingress.send(Input::Snapshot(data.clone()))
-    }
-
-    fn on_bar(&mut self, bar: &Bar) -> Result<()> {
-        self.ingress.send(Input::Bar(*bar))
+        self.ingress.send(Input::Data(data.clone()))
     }
 }
 
@@ -455,15 +446,17 @@ fn pump_events(
     loop {
         match receive(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Definitions(definitions)) => recording.instruments(definitions)?,
-            Ok(Input::Snapshot(data)) => {
-                let tick = data
-                    .data
-                    .as_any()
-                    .downcast_ref::<CtpTick>()
-                    .context("Recording actor received an unexpected custom payload")?;
-                recording.snapshot(tick.clone())?;
+            Ok(Input::Data(data)) => {
+                let data = data.data.as_any();
+                if let Some(bar) = data.downcast_ref::<CtpBar>() {
+                    recording.bar(*bar)?;
+                } else {
+                    let tick = data
+                        .downcast_ref::<CtpTick>()
+                        .context("Recording actor received an unexpected custom payload")?;
+                    recording.snapshot(tick.clone())?;
+                }
             }
-            Ok(Input::Bar(bar)) => recording.bar(bar)?,
             Ok(Input::Socket(at, connected)) => recording.socket(at, connected)?,
             Ok(Input::Adapter(event)) => match event {
                 RecordingEvent::Definitions(definitions) => {

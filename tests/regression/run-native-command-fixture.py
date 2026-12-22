@@ -59,7 +59,7 @@ def resolve_headers(family, override=None):
 def run_read_only_example(family, env, directory, library):
     """Run the public example against the same isolated MD and Trader SDK."""
     build = subprocess.run(
-        ["cargo", "build", "--locked", "--offline", "--no-default-features", "--features", family,
+        ["cargo", "build", "--locked", "--offline", "--no-default-features", "--features", f"{family},md-store",
          "--example", "ctp_livenode", "--message-format=json-render-diagnostics"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
     )
@@ -69,13 +69,26 @@ def run_read_only_example(family, env, directory, library):
         and message["target"]["name"] == "ctp_livenode" and message["executable"]
     )
 
+    test_build = subprocess.run(
+        ["cargo", "test", "--locked", "--offline", "--no-default-features", "--features",
+         f"{family},md-store", "--example", "ctp_livenode", "--no-run", "--message-format=json"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
+    )
+    seed_executable = next(
+        message["executable"] for line in test_build.stdout.splitlines()
+        if (message := json.loads(line)).get("reason") == "compiler-artifact"
+        and message.get("profile", {}).get("test") and message.get("executable")
+    )
+
     opening = int(time.time()) + 20
     closing = opening + 7
     zone = ZoneInfo("Asia/Shanghai")
     start = datetime.fromtimestamp(opening, zone)
     end = datetime.fromtimestamp(closing, zone)
     auction = start - timedelta(seconds=2)
-    if auction.date() != end.date():
+    history_open = start - timedelta(seconds=140)
+    history_close = start - timedelta(seconds=20)
+    if history_open.date() != end.date():
         raise RuntimeError("Example fixture requires a session contained within one Shanghai civil date")
     dates = (start.date() - timedelta(days=1), start.date(), start.date() + timedelta(days=1))
     calendar = directory / "calendar"
@@ -90,6 +103,10 @@ def run_read_only_example(family, env, directory, library):
         )
     (exchange / "schedule.toml").write_text(
         'schema_version = 1\nexchange = "SHFE"\ntimezone = "Asia/Shanghai"\n'
+        '[schedules.HISTORY]\n'
+        f'day = [{{ start = {history_open.time()}, end = {history_close.time()}, phase = "continuous" }}]\n'
+        '[[assignments]]\nschedule = "HISTORY"\nproducts = ["RB", "HC"]\n'
+        f'valid_from = {dates[0]}\nvalid_until = {start.date()}\n'
         '[schedules.FIXTURE]\n'
         f'day = [{{ start = {auction.time()}, end = {start.time()}, phase = "auction_matching" }}, '
         f'{{ start = {start.time()}, end = {end.time()}, phase = "continuous" }}]\n'
@@ -102,18 +119,14 @@ def run_read_only_example(family, env, directory, library):
     # for both subscriptions before emitting its synthetic session.
     (directory / "requests").touch()
 
-    history_start, history_end = opening - 80, opening - 20
+    history_start, history_end = opening - 86_400 - 80, opening - 86_400 - 20
     bar_type = "rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL"
-    stamps = [seconds * 10**9 for seconds in (history_start, history_end)]
-    history = directory / "history.json"
-    history.write_text(json.dumps([{
-        "bar_type": bar_type, "source": "isolated read-only example fixture",
-        "start": stamps[0], "end": stamps[-1],
-        "rows": [{"kind": "standard", "data": {
-            "bar_type": bar_type, "open": "3000", "high": "3000", "low": "3000", "close": "3000",
-            "volume": "1", "ts_event": stamp, "ts_init": stamp,
-        }} for stamp in stamps],
-    }]))
+    subprocess.run(
+        [seed_executable, "seed_history_catalog", "--exact", "--ignored"],
+        cwd=directory, check=True,
+        env=dict(env, NAUTILUS_PATH=str(directory), CTP_FIXTURE_HISTORY_START=str(history_start),
+                 CTP_FIXTURE_HISTORY_END=str(history_end)),
+    )
     config = directory / "config/test-environments/ctp-production.local.toml"
     config.parent.mkdir(parents=True)
     production_config = dict(
@@ -123,11 +136,11 @@ def run_read_only_example(family, env, directory, library):
         broker_id="0000", user_id="fixture", password="local-fixture-password",
         app_id="fixture", auth_code="fixture-auth",
         account_id="CTP-TEST", investor_id="investor", native_account_id="funds",
-        calendar=str(calendar), history=str(history), instruments=["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"],
+        calendar=str(calendar), instruments=["rb2701-XSGE.CTP", "hc2701-XSGE.CTP"],
         bar_type=bar_type, history_start_unix_secs=history_start, history_end_unix_secs=history_end,
         expected_history_bars=2, observation_secs=38,
     )
-    child_env = dict(env, CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
+    child_env = dict(env, NAUTILUS_PATH=str(directory), CTP_FIXTURE_MD_HISTORY_DIR=str(directory), CTP_FIXTURE_LOGIN_DAY=day,
                      CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:2",
                      CTP_FIXTURE_SEND_SCENARIO="read-only-example")
 
@@ -472,7 +485,7 @@ def main():
         if args.md_history_overlap:
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                 "--features", args.family, "--lib",
+                 "--features", f"{args.family},md-store", "--lib",
                  "data::tests::ctp_bar_core::live_history_overlap::native_two_contracts_during_history_requests",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=dict(env, CTP_FIXTURE_MD_HISTORY_DIR=directory),

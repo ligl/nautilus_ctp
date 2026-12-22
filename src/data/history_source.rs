@@ -1,4 +1,4 @@
-//! Standard Bar history supplied by the host that owns the persisted data.
+//! Standard Bar and CtpBar history supplied by the host that owns the persisted data.
 
 use std::num::NonZeroUsize;
 
@@ -8,7 +8,10 @@ use nautilus_core::UnixNanos;
 use nautilus_model::data::{Bar, BarType};
 use nautilus_model::instruments::FuturesContract;
 
-use crate::calendar::{ExchangeCalendar, TradingSession};
+use crate::{
+    calendar::{ExchangeCalendar, TradingSession},
+    market_data::CtpBar,
+};
 
 use super::bar_schedule::{BarDayPlan, MINUTE};
 use super::bars::{BarPeriod, period};
@@ -24,14 +27,15 @@ pub struct BarHistoryQuery {
 }
 
 #[derive(Debug)]
-pub struct BarHistoryResult {
-    pub bars: Vec<Bar>,
+pub struct BarHistoryResult<T = Bar> {
+    pub bars: Vec<T>,
     /// Explains unverified coverage or a shortfall. The rows can still be used.
     pub incomplete: Option<String>,
 }
 
 pub trait BarHistorySource: Send + Sync + 'static {
     fn bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult>;
+    fn ctp_bars(&self, query: BarHistoryQuery) -> Result<BarHistoryResult<CtpBar>>;
 }
 
 /// Planned start and end of each Bar window associated with a business day.

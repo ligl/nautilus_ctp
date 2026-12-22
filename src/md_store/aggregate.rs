@@ -12,23 +12,26 @@ use std::{
 
 use crate::{
     calendar::TradingCalendar,
+    data::whole_contracts,
     exchange::split_future_id,
     history_source::bar_windows_for_day,
+    market_data::CtpBar,
     replay::{CtpBarClosePolicy, CtpReplayDataClient},
 };
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{clients::DataClient, clock::VirtualClock, messages::data::SubscribeBars};
+use nautilus_common::{
+    clients::DataClient, clock::VirtualClock, messages::data::SubscribeCustomData,
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarType, Data},
+    data::{BarType, Data},
     identifiers::ClientId,
     instruments::{Instrument, InstrumentAny},
 };
 use serde::Serialize;
 
 use super::{
-    Store,
-    publish::{self, Change},
+    Store, publish,
     tick_file::{Tick, TickFile},
     validate_bar_type,
 };
@@ -112,7 +115,7 @@ pub fn aggregate(
     }
     let mut results = Vec::with_capacity(kinds.len());
     for &kind in kinds {
-        let previous = store.bars(kind, file.start, file.end, UnixNanos::from(u64::MAX))?;
+        let previous = store.ctp_bars(kind, file.start, file.end, UnixNanos::from(u64::MAX))?;
         let previous_by_end: BTreeMap<_, _> =
             previous.iter().map(|bar| (bar.ts_event, *bar)).collect();
         let mut missing = expected.remove(&kind).expect("requested series");
@@ -127,20 +130,14 @@ pub fn aggregate(
         for &bar in bars.get(&kind).into_iter().flatten() {
             missing.remove(&bar.ts_event);
             match previous_by_end.get(&bar.ts_event) {
-                None => {
-                    result.inserted += 1;
-                    changes.push(Change::Insert(bar));
-                }
-                Some(before) => {
-                    if let Some(change) = Change::between(*before, bar) {
-                        result.updated += 1;
-                        changes.push(change);
-                    }
-                }
+                None => result.inserted += 1,
+                Some(before) if *before != bar => result.updated += 1,
+                Some(_) => continue,
             }
+            changes.push(bar);
         }
         result.missing_windows = missing.into_iter().collect();
-        publish::publish(&mut store, kind, &previous, changes)?;
+        publish::publish(&mut store, kind, &previous_by_end, &changes)?;
         results.push(result);
     }
     Ok(results)
@@ -152,7 +149,7 @@ fn replay(
     kinds: &[BarType],
     first: UnixNanos,
     expected: &BTreeMap<BarType, BTreeSet<UnixNanos>>,
-) -> Result<BTreeMap<BarType, Vec<Bar>>> {
+) -> Result<BTreeMap<BarType, Vec<CtpBar>>> {
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     clock.borrow_mut().advance_time(first, true);
     let client_id = ClientId::from("CTP-AGGREGATE");
@@ -163,21 +160,28 @@ fn replay(
         clock.clone(),
     )?;
     client.start()?;
-    client.subscribe_bars(SubscribeBars::new(
-        kinds.to_vec(),
-        Some(client_id),
-        Some(file.instrument.id.venue),
-        Default::default(),
-        first,
-        None,
-        None,
-    ))?;
-    let mut bars = BTreeMap::<BarType, Vec<Bar>>::new();
+    for &kind in kinds {
+        client.subscribe(SubscribeCustomData::new(
+            Some(client_id),
+            Some(file.instrument.id.venue),
+            CtpBar::data_type(kind),
+            Default::default(),
+            first,
+            None,
+            None,
+        ))?;
+    }
+    let mut bars = BTreeMap::<BarType, Vec<CtpBar>>::new();
     let mut collect = |batch: Vec<Data>| -> Result<()> {
         for item in batch {
-            let Data::Bar(bar) = item else {
-                anyhow::bail!("Unexpected Adapter replay data");
+            let Data::Custom(custom) = item else {
+                continue;
             };
+            let bar = *custom
+                .data
+                .as_any()
+                .downcast_ref::<CtpBar>()
+                .context("Unexpected Adapter replay data")?;
             let windows = expected
                 .get(&bar.bar_type)
                 .context("Unexpected Adapter Bar series")?;
@@ -203,7 +207,8 @@ fn replay(
                 ensure!(
                     file.start <= tick.ts_event
                         && tick.ts_init >= tick.ts_event
-                        && tick.ts_event.as_u64() % 1_000_000 == 0,
+                        && tick.ts_event.as_u64() % 1_000_000 == 0
+                        && whole_contracts(tick.open_interest as f64) == Some(tick.open_interest),
                     "Invalid recovered Tick timestamp"
                 );
                 tick.into_bar_input(&file.instrument, &day)?

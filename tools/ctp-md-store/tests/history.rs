@@ -38,7 +38,7 @@ use nautilus_ctp::{
     config::{CtpCredentials, CtpDataClientConfig, CtpFrontConfig, CtpMarketDataMode},
     factories::CtpDataClientFactory,
     instruments::{CtpInstrument, parse_shfe_future},
-    market_data::CtpTick,
+    market_data::{CtpBar, CtpTick},
     replay::CtpReplayDataClient,
 };
 use nautilus_data::client::DataClientAdapter;
@@ -174,11 +174,17 @@ impl Fixture {
         for (index, offsets) in [(0, [300, 240]), (1, [300, 180])] {
             for offset in offsets {
                 let end = open - DAY - offset * SECOND;
-                writer.bar(bar(fixture.kind(index), end, end + 2 * SECOND))?;
+                writer.bar(CtpBar::new(
+                    bar(fixture.kind(index), end, end + 2 * SECOND),
+                    Quantity::from(1000),
+                )?)?;
             }
         }
         let close = open - DAY - 120 * SECOND;
-        writer.bar(bar(daily(fixture.kind(0)), close, close + 2 * SECOND))?;
+        writer.bar(CtpBar::new(
+            bar(daily(fixture.kind(0)), close, close + 2 * SECOND),
+            Quantity::from(1000),
+        )?)?;
         writer.finish(true)?;
         Ok(fixture)
     }
@@ -192,7 +198,7 @@ impl Fixture {
     fn record_next_bar(&self, bar: Bar) -> Result<()> {
         let mut writer = Recording::start(&self.store, self.calendar.clone())?;
         writer.instruments(self.instruments.iter().cloned().map(Into::into).collect())?;
-        writer.bar(bar)?;
+        writer.bar(CtpBar::new(bar, Quantity::from(1000))?)?;
         writer.finish(true)
     }
 
@@ -299,6 +305,7 @@ enum Request {
     Gap,
     Shortfall,
     Daily,
+    Extended,
 }
 
 fn daily(kind: BarType) -> BarType {
@@ -314,13 +321,14 @@ struct Evidence {
     warmup_before_live: bool,
     live_snapshot_latency_ns: Vec<u64>,
     warmup_last_volume: Option<Quantity>,
+    extended: Vec<CtpBar>,
 }
 
 impl Evidence {
     fn check(&self, open: u64) -> Result<()> {
         let ends =
             |offsets: [u64; 2]| offsets.map(|offset| UnixNanos::from(open - DAY - offset * SECOND));
-        assert_eq!(self.history.len(), 4, "{self:?}");
+        assert_eq!(self.history.len(), 5, "{self:?}");
         let (warmup, failure) = &self.history[&Request::Warmup];
         assert_eq!(warmup, &ends([300, 240]));
         assert_eq!(failure, &None);
@@ -337,6 +345,15 @@ impl Evidence {
         assert_eq!(
             self.live.iter().map(|bar| bar.ts_event).collect::<Vec<_>>(),
             [UnixNanos::from(open + 7 * SECOND)]
+        );
+        assert_eq!(
+            self.history[&Request::Extended],
+            (ends([300, 240]).to_vec(), None)
+        );
+        assert!(
+            self.extended
+                .iter()
+                .all(|bar| bar.open_interest == Quantity::from(1000))
         );
         assert!(self.warmup_before_live, "{self:?}");
         Ok(())
@@ -360,7 +377,7 @@ nautilus_actor!(Probe);
 impl Probe {
     fn finish_if_ready(&self) {
         let evidence = self.evidence.borrow();
-        if evidence.history.len() == 4
+        if evidence.history.len() == 5
             && evidence.live.len() == 1
             && let Some(handle) = &self.handle
         {
@@ -417,17 +434,43 @@ impl DataActor for Probe {
             client,
             None,
         )?;
+        let extended = self.request_data(
+            CtpBar::data_type(self.kinds[0]),
+            self.client,
+            Some(at(300)?),
+            Some(at(240)?),
+            None,
+            None,
+        )?;
         self.expected.extend([
             (warmup, Request::Warmup),
             (gap, Request::Gap),
             (shortfall, Request::Shortfall),
             (daily, Request::Daily),
+            (extended, Request::Extended),
         ]);
         Ok(())
     }
 
     fn on_historical_bars(&mut self, bars: &[Bar]) -> Result<()> {
         self.historical.extend(bars.iter().map(|bar| bar.ts_event));
+        Ok(())
+    }
+
+    fn on_historical_data(&mut self, data: &dyn std::any::Any) -> Result<()> {
+        let rows = data
+            .downcast_ref::<Vec<CustomData>>()
+            .context("Expected historical CtpBar payload")?;
+        let mut evidence = self.evidence.borrow_mut();
+        for row in rows {
+            let bar = row
+                .data
+                .as_any()
+                .downcast_ref::<CtpBar>()
+                .context("Expected CtpBar")?;
+            assert_eq!(row.data_type, CtpBar::data_type(self.kinds[0]));
+            evidence.extended.push(*bar);
+        }
         Ok(())
     }
 
@@ -450,6 +493,26 @@ impl DataActor for Probe {
             .expected
             .remove(response.correlation_id())
             .context("Unmatched history response")?;
+        if request == Request::Extended {
+            let Some(DataResponse::Data(payload)) = response.response() else {
+                anyhow::bail!("Expected CtpBar payload: {:?}", response.failure_reason());
+            };
+            assert_eq!(payload.client_id, self.client);
+            assert_eq!(payload.data_type, CtpBar::data_type(self.kinds[0]));
+            let mut evidence = self.evidence.borrow_mut();
+            assert_eq!(
+                payload.end,
+                evidence.extended.iter().map(|bar| bar.ts_init).max()
+            );
+            let events = evidence.extended.iter().map(|bar| bar.ts_event).collect();
+            evidence.history.insert(
+                request,
+                (events, response.failure_reason().map(str::to_owned)),
+            );
+            drop(evidence);
+            self.finish_if_ready();
+            return Ok(());
+        }
         let Some(DataResponse::Bars(payload)) = response.response() else {
             anyhow::bail!("Expected Bar payload: {:?}", response.failure_reason());
         };
@@ -533,6 +596,7 @@ fn backtest_actor_reads_partial_and_complete_store_history() -> Result<()> {
         tick.action_day = day.strftime("%Y%m%d").to_string();
         tick.trading_day = tick.action_day.clone();
         reference.push(ReferenceTick {
+            open_interest: Some(1000.0),
             timestamp: time.into(),
             volume,
             last_price: tick.last_price,
@@ -617,9 +681,9 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
         match scenario.as_str() {
             "healthy" | "renamed" => {}
             "disk-error" => {
-                std::fs::create_dir_all(recording_base.join("catalog/data"))?;
+                std::fs::create_dir_all(recording_base.join("catalog/data/custom"))?;
                 std::fs::write(
-                    recording_base.join("catalog/data/bars"),
+                    recording_base.join("catalog/data/custom/CtpBar"),
                     b"fixture blocks Bar directory",
                 )?;
             }
@@ -653,7 +717,6 @@ fn live_and_backtest_read_the_same_store() -> Result<()> {
                     .map(|instrument| instrument.id)
                     .collect(),
                 calendar: fixture.calendar.clone(),
-                bar_history: None,
                 connect_timeout: Duration::from_secs(5),
                 market_data_mode: CtpMarketDataMode::Live,
             };

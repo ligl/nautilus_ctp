@@ -2740,6 +2740,7 @@ dependencies = [
  "nautilus-portfolio",
  "nautilus-serialization",
  "nautilus-trading",
+ "parquet",
  "rstest",
  "rust_decimal",
  "rustix",

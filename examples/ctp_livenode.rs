@@ -13,10 +13,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 mod read_only {
-    use std::{
-        cell::RefCell, fs::File, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc,
-        time::Duration,
-    };
+    use std::{cell::RefCell, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
     use anyhow::{Context, Result, bail, ensure};
     use clap::Parser;
@@ -36,7 +33,6 @@ mod read_only {
             CtpFrontConfig, CtpMarketDataMode, CtpTraderConfig,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
-        market_data::CtpBarHistory,
     };
     use nautilus_live::{
         config::LiveExecutionEngineConfig,
@@ -92,7 +88,6 @@ mod read_only {
         native_account_id: String,
         calendar: PathBuf,
         instruments: Vec<InstrumentId>,
-        history: PathBuf,
         bar_type: BarType,
         history_start_unix_secs: i64,
         history_end_unix_secs: i64,
@@ -339,11 +334,6 @@ mod read_only {
             instrument_query: Some(trader),
             instrument_ids: config.instruments.clone(),
             calendar: Arc::new(TradingCalendar::load(&config.calendar)?),
-            bar_history: Some(Arc::new(CtpBarHistory::read_approved(
-                File::open(config.history)?,
-                NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
-                NonZeroUsize::new(4096).unwrap(),
-            )?)),
             connect_timeout: Duration::from_secs(5),
             market_data_mode: CtpMarketDataMode::Live,
         };
@@ -416,4 +406,53 @@ mod read_only {
         println!("Read-only LiveNode finished");
         Ok(())
     }
+}
+
+#[cfg(all(test, any(feature = "ctp", feature = "openctp")))]
+#[test]
+#[ignore = "seeds the isolated read-only SDK fixture Catalog"]
+fn seed_history_catalog() -> anyhow::Result<()> {
+    use std::{path::PathBuf, sync::Arc};
+
+    use nautilus_ctp::{
+        calendar::TradingCalendar,
+        instruments::{CtpInstrument, parse_shfe_future},
+        market_data::CtpBar,
+        md_store::Recording,
+    };
+    use nautilus_model::{
+        data::Bar,
+        types::{Price, Quantity},
+    };
+
+    let root = PathBuf::from(std::env::var_os("NAUTILUS_PATH").expect("fixture data directory"));
+    let calendar = TradingCalendar::load(&root.join("calendar"))?;
+    let mut writer = Recording::start(&root, Arc::new(calendar))?;
+    let instrument = parse_shfe_future(
+        CtpInstrument {
+            instrument_id: "rb2701",
+            exchange_id: "SHFE",
+            product_id: "rb",
+            product_class: "1",
+            delivery_year: 2027,
+            delivery_month: 1,
+            open_date: "20260116",
+            expire_date: "20270115",
+            volume_multiple: 10,
+            price_tick: "1".parse()?,
+        },
+        0.into(),
+        0.into(),
+    )?;
+    let kind = format!("{}-1-MINUTE-LAST-EXTERNAL", instrument.id).parse()?;
+    writer.instruments(vec![instrument.into()])?;
+    let price = Price::from("3000");
+    for key in ["CTP_FIXTURE_HISTORY_START", "CTP_FIXTURE_HISTORY_END"] {
+        let at = (std::env::var(key)?.parse::<u64>()? * 1_000_000_000).into();
+        writer.bar(CtpBar::new(
+            Bar::new(kind, price, price, price, price, Quantity::from(1), at, at),
+            Quantity::from(1000),
+        )?)?;
+    }
+    writer.finish(true)
 }

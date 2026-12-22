@@ -14,9 +14,9 @@ use std::{
 };
 
 use nautilus_core::UnixNanos;
-use nautilus_model::{data::Bar, identifiers::InstrumentId, instruments::FuturesContract};
+use nautilus_model::{identifiers::InstrumentId, instruments::FuturesContract};
 
-use crate::market_data::{CtpTick, RawMarketData};
+use crate::market_data::{CtpBar, CtpTick, RawMarketData};
 
 /// Creates a bounded recording queue for one live CTP client.
 #[cfg(any(feature = "md-store", test))]
@@ -116,7 +116,7 @@ impl Drop for RecordingReceiver {
 pub enum RecordingEvent {
     Definitions(Vec<FuturesContract>),
     Snapshot(RecordingSnapshot),
-    Bar(Bar),
+    Bar(CtpBar),
     Socket { at: UnixNanos, connected: bool },
 }
 

@@ -1,8 +1,7 @@
 //! Simulated matching evidence for the historical CtpBar loader.
 use super::*;
-use std::{num::NonZeroUsize, path::Path};
+use std::path::Path;
 
-use nautilus_ctp::market_data::{CtpBarHistory, CtpHistoryRow, CtpHistorySeries};
 use nautilus_model::{enums::OrderSide, events::OrderFilled};
 use nautilus_trading::{
     nautilus_strategy,
@@ -200,21 +199,10 @@ pub fn run(paired: bool, from_driver: bool) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?
     } else if paired {
-        let history = CtpBarHistory::from_approved(
-            vec![CtpHistorySeries {
-                bar_type: kind,
-                start: current.ts_event,
-                end: future.ts_event,
-                source: "controlled backtest fixture".into(),
-                rows: vec![
-                    CtpHistoryRow::Standard(current.bar()),
-                    CtpHistoryRow::Extended(current.clone()),
-                    CtpHistoryRow::Extended(future.clone()),
-                ],
-            }],
-            NonZeroUsize::new(10).unwrap(),
-        )?;
-        history.backtest_data(kind, current.ts_event, future.ts_event, future.ts_init)?
+        [current, future]
+            .into_iter()
+            .flat_map(CtpBar::into_backtest_data)
+            .collect()
     } else {
         [current.clone(), future]
             .into_iter()

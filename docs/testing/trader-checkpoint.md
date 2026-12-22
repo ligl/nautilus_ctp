@@ -1550,3 +1550,13 @@ OpenCTP 使用在锁定 6.7.2 头文件下编译的隔离 MD 夹具，适配测�
 基线 `fd30798`。以 `NAUTILUS_PATH` 为数据根目录，行情位于 `catalog/`，CTP 的锁、运行日志、对账日志和暂存位于 `ctp-md-store/`。`ClientId` 写入运行日志。显式 store 同样采用这两个并列目录。
 
 CTP 和 OpenCTP 各通过两次顺序录制及一次独立 Backtest 查询。第二次换用不同的 `ClientId`，用例从同一个 Catalog 合并查询到同合约的六条 Tick 和两根 Bar，两个运行日志分别保留各自的 ID。原厂 CTP 的 `reconcile` 和 `store` 定向用例各通过 3 项，覆盖 Tick 成品、多周期聚合、发布与录制异常恢复。CTP、OpenCTP、无 SDK 的 `cargo check --locked --offline --all-targets` 均通过。未执行全仓回归或连接柜台。证据在 `test_data/local/evidence/validation/ctp-md-store-catalog-path/`。
+
+### ctp-md-store 统一 CtpBar 历史（2026-12-22）
+
+基线 `64c5076`。锁定的 CTP 和 OpenCTP 行情回调结构分别提供累计成交量 `Volume` 和持仓量 `OpenInterest`。盘中录制和盘后聚合只持久化 `CtpBar`，成交量和持仓量均为必填字段。Tick 对账核对 `open_interest`，补齐记录使用第三方源经归一化的实际持仓量。
+
+`request_bars` 在同一 CtpBar Parquet 分区只读取 OHLCV 和两个时间列，直接构造标准 `Bar`。`request_data(CtpBar::data_type(...))` 返回完整 `CtpBar`。两条路径按 `ts_event` 选窗口并按 `ts_init` 限制可用性，Live 走有界后台查询，Replay 走虚拟时钟响应。启用 `md-store` 时，Live 和 Replay 默认使用 Nautilus Catalog。JSON 历史加载与回退已移除。现行契约见 [ctp-md-store 历史接入](../design/ctp-md-store.md#4-live-预热和-backtest)。
+
+原厂 CTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项，隔离 SDK 的 LiveNode 与 Backtest 同库查询通过 1 项。Adapter 定向用例另通过 Arrow/Parquet 编解码 1 项、收线持仓量 6 项、Core 预热及回放 1 项、实时行情与历史查询并发 1 项。`tools/market-replay` 的锁定离线构建检查通过。证据在 `test_data/local/evidence/validation/ctp-md-store-ctp-bar/`。
+
+OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项，隔离 SDK 的 LiveNode 与 Backtest 同库查询通过 1 项。无 SDK 的 `store` 通过 2 项。三种构建的 `ctp-md-store` 均通过 `cargo check --locked --offline --all-targets`。原厂 CTP 的只读 LiveNode 示例首次遇到原生 MD 夹具释放超时，重跑通过全部场景，包括 Catalog 预热、预热不足拒绝和账户默认值。项目布局及定向格式检查通过。未执行全仓回归，未连接柜台。

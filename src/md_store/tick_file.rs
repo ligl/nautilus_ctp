@@ -28,6 +28,7 @@ pub(crate) struct RecoveredTick {
     pub ts_event: UnixNanos,
     pub ts_init: UnixNanos,
     pub volume: i32,
+    pub open_interest: u64,
     pub last_price: Option<f64>,
     pub turnover: Option<f64>,
 }
@@ -59,7 +60,7 @@ impl RecoveredTick {
             lowest_price: None,
             volume: self.volume,
             turnover: self.turnover,
-            open_interest: None,
+            open_interest: Some(self.open_interest as f64),
             close_price: None,
             settlement_price: None,
             upper_limit_price: None,

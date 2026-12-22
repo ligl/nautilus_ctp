@@ -13,7 +13,7 @@ unsafe_op_in_unsafe_fn = "deny"
 hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
 arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
-md-store = ["arrow", "dep:rustix"]
+md-store = ["arrow", "dep:parquet", "dep:rustix"]
 # Stable SDK-family names; the ABI version is selected by ctp2rs features below.
 default = ["ctp"]
 openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
@@ -29,6 +29,7 @@ nautilus-indicators = { git = "https://github.com/nautechsystems/nautilus_trader
 nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, optional = true }
 
 arrow = { version = "60.2.0", default-features = false, optional = true }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"], optional = true }
 nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, features = ["arrow"], optional = true }
 nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, optional = true }
 
@@ -65,3 +66,7 @@ tokio = { version = "1", features = ["test-util"] }
 [[bin]]
 name = "ctp-calendar"
 path = "bin/ctp_calendar.rs"
+
+[[example]]
+name = "ctp_livenode"
+required-features = ["md-store"]

@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     calendar::{TradingCalendar, TradingSession},
+    data::whole_contracts,
     exchange::split_future_id,
 };
 use anyhow::{Context, Result, ensure};
@@ -44,6 +45,7 @@ pub struct Reference {
 pub struct ReferenceTick {
     pub timestamp: UnixNanos,
     pub volume: i32,
+    pub open_interest: Option<f64>,
     pub last_price: Option<f64>,
     pub turnover: Option<f64>,
 }
@@ -206,6 +208,7 @@ pub fn reconcile(
             .all(|tick| reference.start <= tick.timestamp
                 && tick.timestamp <= reference.end
                 && tick.volume >= 0
+                && tick.open_interest.and_then(whole_contracts).is_some()
                 && tick.last_price.is_none_or(f64::is_finite)
                 && tick.turnover.is_none_or(f64::is_finite))
             && reference
@@ -236,6 +239,7 @@ pub fn reconcile(
             Some(ReferenceTick {
                 timestamp,
                 volume: row.tick.volume,
+                open_interest: row.tick.open_interest,
                 last_price: row.tick.last_price,
                 turnover: row.tick.turnover,
             })
@@ -271,6 +275,7 @@ pub fn reconcile(
             selected.push(ReferenceTick {
                 timestamp,
                 volume: row.tick.volume,
+                open_interest: row.tick.open_interest,
                 last_price: row.tick.last_price,
                 turnover: row.tick.turnover,
             });
@@ -281,6 +286,7 @@ pub fn reconcile(
             selected.push(ReferenceTick {
                 timestamp: tick.ts_event,
                 volume: tick.volume,
+                open_interest: Some(tick.open_interest as f64),
                 last_price: tick.last_price,
                 turnover: tick.turnover,
             });

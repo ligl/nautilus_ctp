@@ -23,7 +23,6 @@ struct ReplayState {
 /// the host engine before starting. The client and feed have one shared state.
 pub struct CtpReplayDataClient {
     client_id: ClientId,
-    history: Option<Arc<crate::market_data::CtpBarHistory>>,
     history_source: Option<Arc<dyn history_source::BarHistorySource>>,
     history_responses: history::ReplayResponses,
     state: Rc<RefCell<ReplayState>>,
@@ -72,20 +71,17 @@ impl CtpReplayDataClient {
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
         }
         let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false, retired_bars: BTreeMap::new() }));
+        #[cfg(feature = "md-store")]
+        let history_source = Some(Arc::new(crate::md_store::default_history(calendar)) as Arc<dyn history_source::BarHistorySource>);
+        #[cfg(not(feature = "md-store"))]
+        let history_source = None;
         Ok((
             Self {
-                client_id, history: None, history_source: None, state: state.clone(), clock: clock.clone(),
+                client_id, history_source, state: state.clone(), clock: clock.clone(),
                 history_responses: history::ReplayResponses::new(client_id, clock.clone()),
             },
             CtpReplayFeed { state, clock },
         ))
-    }
-
-    /// Attaches explicitly approved local history before registering the client.
-    #[must_use]
-    pub fn with_bar_history(mut self, history: Arc<crate::market_data::CtpBarHistory>) -> Self {
-        self.history = Some(history);
-        self
     }
 
     /// Supplies standard Bar history for deterministic requests during replay.
@@ -251,18 +247,21 @@ impl DataClient for CtpReplayDataClient {
         let now = self.clock.borrow().timestamp_ns();
         if let Some(source) = &self.history_source {
             return history::request_replay_source(
-                source.as_ref(), self.client_id, now, request, &self.history_responses,
+                source.as_ref(), self.client_id, now, history::StoreRequest::Standard(request), &self.history_responses,
                 |kind| self.validate_history_series(kind),
             );
         }
-        history::request_bars(self.history.as_deref(), self.client_id,
-            now, request, Some(&self.history_responses), |kind| self.validate_history_series(kind))
+        history::missing_store(request.request_id, Some(&self.history_responses), now)
     }
 
     fn request_data(&self, request: RequestCustomData) -> Result<()> {
         let now = self.clock.borrow().timestamp_ns();
-        history::request_data(self.history.as_deref(), self.client_id,
-            now, request, Some(&self.history_responses), |kind| self.validate_history_series(kind))
+        if let Some(source) = &self.history_source {
+            return history::request_replay_source(source.as_ref(), self.client_id, now,
+                history::StoreRequest::Extended(request), &self.history_responses,
+                |kind| self.validate_history_series(kind));
+        }
+        history::missing_store(request.request_id, Some(&self.history_responses), now)
     }
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, true, false) }

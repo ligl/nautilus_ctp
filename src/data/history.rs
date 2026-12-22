@@ -16,19 +16,15 @@ use nautilus_common::{
     msgbus::{self, switchboard::MessagingSwitchboard},
     timer::TimeEventCallback,
 };
-use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
-    data::{BarType, CustomData},
-    enums::BarAggregation,
+    data::{BarType, CustomData, DataType},
     identifiers::ClientId,
 };
 use tokio::sync::Semaphore;
 
-use crate::{
-    exchange::ctp_venue,
-    market_data::{CtpBar, CtpBarHistory},
-};
+use crate::{exchange::ctp_venue, market_data::CtpBar};
 
 use super::history_source::{BarHistoryQuery, BarHistorySource};
 
@@ -52,10 +48,10 @@ impl LiveHistory {
         tasks: &TaskGroup,
         client_id: ClientId,
         now: UnixNanos,
-        request: RequestBars,
+        request: StoreRequest,
         validate: impl FnOnce(BarType) -> Result<()>,
     ) -> Result<()> {
-        let request_id = request.request_id;
+        let request_id = request.id();
         let sender = try_get_data_event_sender()
             .filter(|sender| !sender.is_closed())
             .context("Nautilus data event runner is unavailable")?;
@@ -106,11 +102,11 @@ pub(super) fn request_replay_source(
     source: &dyn BarHistorySource,
     client_id: ClientId,
     now: UnixNanos,
-    request: RequestBars,
+    request: StoreRequest,
     replay: &ReplayResponses,
     validate: impl FnOnce(BarType) -> Result<()>,
 ) -> Result<()> {
-    let request_id = request.request_id;
+    let request_id = request.id();
     let event = match SourceRequest::new(request, client_id, now, validate) {
         Ok(prepared) => prepared.execute(source),
         Err(error) => failed(request_id, format!("{error:#}")),
@@ -118,28 +114,66 @@ pub(super) fn request_replay_source(
     replay.enqueue(now, event)
 }
 
+pub(super) enum StoreRequest {
+    Standard(RequestBars),
+    Extended(RequestCustomData),
+}
+
+impl StoreRequest {
+    fn id(&self) -> UUID4 {
+        match self {
+            Self::Standard(request) => request.request_id,
+            Self::Extended(request) => request.request_id,
+        }
+    }
+}
+
 struct SourceRequest {
     query: BarHistoryQuery,
-    request: RequestBars,
+    request_id: UUID4,
+    data_type: Option<DataType>,
+    requested_end: Option<UnixNanos>,
+    params: Option<Params>,
     client_id: ClientId,
     now: UnixNanos,
 }
 
 impl SourceRequest {
     fn new(
-        request: RequestBars,
+        request: StoreRequest,
         client_id: ClientId,
         now: UnixNanos,
         validate: impl FnOnce(BarType) -> Result<()>,
     ) -> Result<Self> {
-        let bar_type = request.single_bar_type()?;
+        let request_id = request.id();
+        let (bar_type, data_type, start, end, limit, ts_init, params) = match request {
+            StoreRequest::Standard(request) => (
+                request.single_bar_type()?,
+                None,
+                request.start,
+                request.end,
+                request.limit,
+                request.ts_init,
+                request.params,
+            ),
+            StoreRequest::Extended(request) => (
+                CtpBar::parse_data_type(&request.data_type)?,
+                Some(request.data_type),
+                request.start,
+                request.end,
+                request.limit,
+                request.ts_init,
+                request.params,
+            ),
+        };
         super::bars::period(bar_type, bar_type.instrument_id())?;
         validate(bar_type)?;
-        let start = timestamp(request.start)?;
-        let available_at = request.ts_init.min(now);
-        let end = timestamp(request.end)?.unwrap_or(available_at);
+        let start = timestamp(start)?;
+        let requested_end = timestamp(end)?;
+        let available_at = ts_init.min(now);
+        let end = requested_end.unwrap_or(available_at);
         ensure!(
-            start.is_some() || request.limit.is_some(),
+            start.is_some() || limit.is_some(),
             "Specify a history start or record limit"
         );
         ensure!(
@@ -151,71 +185,115 @@ impl SourceRequest {
                 bar_type,
                 start,
                 end,
-                limit: request.limit,
+                limit,
                 available_at,
             },
-            request,
+            request_id,
+            data_type,
+            requested_end,
+            params,
             client_id,
             now,
         })
     }
 
     fn execute(self, source: &dyn BarHistorySource) -> DataEvent {
-        let request_id = self.request.request_id;
-        match self.response(source) {
-            Ok(event) => event,
-            Err(error) => failed(request_id, format!("{error:#}")),
-        }
+        let request_id = self.request_id;
+        self.response(source)
+            .unwrap_or_else(|error| failed(request_id, format!("{error:#}")))
     }
 
     fn response(self, source: &dyn BarHistorySource) -> Result<DataEvent> {
-        let result = source.bars(self.query)?;
-        let query = self.query;
-        ensure!(
-            query
-                .limit
-                .is_none_or(|limit| result.bars.len() <= limit.get())
-                && result
+        let (response, incomplete, has_data) = if let Some(data_type) = &self.data_type {
+            let result = source.ctp_bars(self.query)?;
+            let end = self.response_end(
+                result
                     .bars
-                    .windows(2)
-                    .all(|pair| pair[0].ts_event < pair[1].ts_event)
-                && result.bars.iter().all(|bar| bar.bar_type == query.bar_type
-                    && query.start.is_none_or(|start| start <= bar.ts_event)
-                    && bar.ts_event <= query.end
-                    && bar.ts_event <= bar.ts_init
-                    && bar.ts_init <= query.available_at),
-            "CTP history source returned rows outside the requested series or bounds",
-        );
-        let has_data = !result.bars.is_empty();
-        let request_id = self.request.request_id;
-        // The request selects Bar window labels. Core trims the response
-        // using ts_init, so retain a selected close published after its label.
-        let response_end = timestamp(self.request.end)?.map(|end| {
-            result
+                    .iter()
+                    .map(|bar| (bar.bar_type, bar.ts_event, bar.ts_init)),
+            )?;
+            let has_data = !result.bars.is_empty();
+            let rows = result
                 .bars
-                .iter()
-                .map(|bar| bar.ts_init)
-                .max()
-                .map_or(end, |last| end.max(last))
-        });
-        let response = DataResponse::Bars(BarsResponse::new(
-            request_id,
-            self.client_id,
-            query.bar_type,
-            result.bars,
-            query.start,
-            response_end,
-            self.now,
-            self.request.params,
-        ));
-        Ok(match result.incomplete {
+                .into_iter()
+                .map(|bar| CustomData::new(Arc::new(bar), data_type.clone()))
+                .collect::<Vec<_>>();
+            (
+                DataResponse::Data(CustomDataResponse::new(
+                    self.request_id,
+                    self.client_id,
+                    Some(ctp_venue()),
+                    data_type.clone(),
+                    rows,
+                    self.query.start,
+                    end,
+                    self.now,
+                    self.params,
+                )),
+                result.incomplete,
+                has_data,
+            )
+        } else {
+            let result = source.bars(self.query)?;
+            let end = self.response_end(
+                result
+                    .bars
+                    .iter()
+                    .map(|bar| (bar.bar_type, bar.ts_event, bar.ts_init)),
+            )?;
+            let has_data = !result.bars.is_empty();
+            (
+                DataResponse::Bars(BarsResponse::new(
+                    self.request_id,
+                    self.client_id,
+                    self.query.bar_type,
+                    result.bars,
+                    self.query.start,
+                    end,
+                    self.now,
+                    self.params,
+                )),
+                result.incomplete,
+                has_data,
+            )
+        };
+        Ok(match incomplete {
             Some(reason) => DataEvent::RequestFailed(DataRequestFailed {
-                request_id,
+                request_id: self.request_id,
                 reason,
                 response: has_data.then_some(response),
             }),
             None => DataEvent::Response(response),
         })
+    }
+
+    fn response_end(
+        &self,
+        rows: impl Iterator<Item = (BarType, UnixNanos, UnixNanos)>,
+    ) -> Result<Option<UnixNanos>> {
+        let mut previous = None;
+        let mut last_receipt = UnixNanos::default();
+        let mut count = 0;
+        for (kind, event, init) in rows {
+            ensure!(
+                kind == self.query.bar_type
+                    && previous.is_none_or(|previous| previous < event)
+                    && self.query.start.is_none_or(|start| start <= event)
+                    && event <= self.query.end
+                    && event <= init
+                    && init <= self.query.available_at,
+                "CTP history source returned rows outside the requested series or bounds"
+            );
+            previous = Some(event);
+            last_receipt = last_receipt.max(init);
+            count += 1;
+        }
+        ensure!(
+            self.query.limit.is_none_or(|limit| count <= limit.get()),
+            "CTP history source exceeded the requested limit"
+        );
+        // Core trims response rows by ts_init. Keep delayed closes already selected by ts_event.
+        Ok(self.requested_end.map(|end| end.max(last_receipt)))
     }
 }
 
@@ -227,83 +305,6 @@ fn failed(request_id: UUID4, reason: impl std::fmt::Display) -> DataEvent {
     })
 }
 
-pub(super) fn request_bars(
-    history: Option<&CtpBarHistory>,
-    client_id: ClientId,
-    now: UnixNanos,
-    request: RequestBars,
-    replay: Option<&ReplayResponses>,
-    validate: impl FnOnce(BarType) -> Result<()>,
-) -> Result<()> {
-    respond(request.request_id, now, replay, || {
-        let kind = request.single_bar_type()?;
-        validate_period(kind)?;
-        validate(kind)?;
-        let history = history.context("No approved local CTP Bar history configured")?;
-        let start = timestamp(request.start)?;
-        let end = timestamp(request.end)?;
-        let data = history.bars(kind, start, end.unwrap_or(now), request.limit, now)?;
-        Ok(DataResponse::Bars(BarsResponse::new(
-            request.request_id,
-            client_id,
-            kind,
-            data,
-            start,
-            end,
-            now,
-            request.params,
-        )))
-    })
-}
-
-pub(super) fn request_data(
-    history: Option<&CtpBarHistory>,
-    client_id: ClientId,
-    now: UnixNanos,
-    request: RequestCustomData,
-    replay: Option<&ReplayResponses>,
-    validate: impl FnOnce(BarType) -> Result<()>,
-) -> Result<()> {
-    respond(request.request_id, now, replay, || {
-        let kind = CtpBar::parse_data_type(&request.data_type)?;
-        validate_period(kind)?;
-        validate(kind)?;
-        let history = history.context("No approved local CTP Bar history configured")?;
-        let start = timestamp(request.start)?;
-        let end = timestamp(request.end)?;
-        let data: Vec<_> = history
-            .ctp_bars(kind, start, end.unwrap_or(now), request.limit, now)?
-            .into_iter()
-            .map(|bar| CustomData::new(Arc::new(bar), request.data_type.clone()))
-            .collect();
-        Ok(DataResponse::Data(CustomDataResponse::new(
-            request.request_id,
-            client_id,
-            Some(ctp_venue()),
-            request.data_type,
-            data,
-            start,
-            end,
-            now,
-            request.params,
-        )))
-    })
-}
-
-fn validate_period(kind: BarType) -> Result<()> {
-    let spec = kind.spec();
-    ensure!(
-        spec.step.get() == 1
-            && matches!(
-                spec.aggregation,
-                BarAggregation::Minute | BarAggregation::Day
-            ),
-        "Approved CTP history supports 1m and 1d windows"
-    );
-    super::bars::period(kind, kind.instrument_id())?;
-    Ok(())
-}
-
 fn timestamp(value: Option<Timestamp>) -> Result<Option<UnixNanos>> {
     value
         .map(try_datetime_to_unix_nanos)
@@ -311,24 +312,20 @@ fn timestamp(value: Option<Timestamp>) -> Result<Option<UnixNanos>> {
         .map_err(Into::into)
 }
 
-fn respond(
+pub(super) fn missing_store(
     request_id: UUID4,
-    now: UnixNanos,
     replay: Option<&ReplayResponses>,
-    prepare: impl FnOnce() -> Result<DataResponse>,
+    now: UnixNanos,
 ) -> Result<()> {
-    let event = match prepare() {
-        Ok(response) => DataEvent::Response(response),
-        Err(error) => failed(request_id, format!("{error:#}")),
-    };
-    if let Some(sender) = try_get_data_event_sender().filter(|sender| !sender.is_closed()) {
-        return sender
-            .send(event)
-            .map_err(|_| anyhow::anyhow!("Nautilus data event receiver closed"));
+    let event = failed(request_id, "CTP store history is not configured");
+    if let Some(replay) = replay {
+        return replay.enqueue(now, event);
     }
-    replay
+    try_get_data_event_sender()
+        .filter(|sender| !sender.is_closed())
         .context("Nautilus data event runner is unavailable")?
-        .enqueue(now, event)
+        .send(event)
+        .map_err(|_| anyhow::anyhow!("Nautilus data event receiver closed"))
 }
 
 /// BacktestEngine drains the virtual clock after releasing its request

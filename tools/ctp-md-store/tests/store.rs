@@ -5,6 +5,7 @@ use std::{fs, io::Write, path::Path, process::Command};
 use anyhow::Result;
 use ctp_md_store::{Recording, Store};
 use nautilus_core::UnixNanos;
+use nautilus_ctp::market_data::CtpBar;
 use nautilus_model::types::Quantity;
 
 use support::{NIGHT, SECOND, bar, calendar, instruments, kind, snapshot};
@@ -25,10 +26,10 @@ fn stores_intraday_bars_and_recovers_snapshot_order_across_partitions() -> Resul
 
     let pre = bar(&first, NIGHT + 60 * SECOND, NIGHT + 62 * SECOND);
     let post = bar(&first, NIGHT + 180 * SECOND, NIGHT + 242 * SECOND);
-    writer.bar(pre)?;
+    writer.bar(CtpBar::new(pre, Quantity::from(1000))?)?;
     writer.socket((NIGHT + 65 * SECOND).into(), false)?;
     writer.socket((NIGHT + 123 * SECOND).into(), true)?;
-    writer.bar(post)?;
+    writer.bar(CtpBar::new(post, Quantity::from(1000))?)?;
     let mut reader = Store::open(root.path())?;
     assert!(
         reader
@@ -80,16 +81,20 @@ fn stores_intraday_bars_and_recovers_snapshot_order_across_partitions() -> Resul
 
     let mut writer = Recording::start(root.path(), calendar())?;
     writer.instruments(vec![first.clone().into()])?;
-    writer.bar(post)?;
+    writer.bar(CtpBar::new(post, Quantity::from(1000))?)?;
     let mut conflict = post;
     conflict.volume = Quantity::from(2);
-    assert!(writer.bar(conflict).is_err());
+    assert!(
+        writer
+            .bar(CtpBar::new(conflict, Quantity::from(1000))?)
+            .is_err()
+    );
     let same_time = bar(
         &first,
         post.ts_event.as_u64() + 60 * SECOND,
         post.ts_init.as_u64(),
     );
-    writer.bar(same_time)?;
+    writer.bar(CtpBar::new(same_time, Quantity::from(1000))?)?;
     assert_eq!(
         reader.bars(
             kind(&first),
@@ -215,7 +220,7 @@ fn adapter_aggregation_keeps_only_complete_windows_across_disconnect() -> Result
             let Data::Bar(bar) = entry else {
                 panic!("Expected Bar")
             };
-            writer.bar(bar)?;
+            writer.bar(CtpBar::new(bar, Quantity::from(1000))?)?;
         }
         Ok(())
     };

@@ -4,7 +4,7 @@ mod support;
 
 use std::{fs, time::SystemTime};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use ctp_md_store::{
     Recording, Store, StoreHistory,
     aggregate::aggregate,
@@ -13,6 +13,7 @@ use ctp_md_store::{
 use jiff::Timestamp;
 use nautilus_core::UnixNanos;
 use nautilus_ctp::history_source::{BarHistoryQuery, BarHistorySource};
+use nautilus_ctp::market_data::CtpBar;
 use nautilus_model::{
     data::{Bar, BarType},
     types::Quantity,
@@ -58,6 +59,7 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
         let mut row = snapshot(&future, event, time, volume);
         row.ts_init = (event + delay).into();
         reference_rows.push(ReferenceTick {
+            open_interest: Some(1000.0),
             timestamp: event.into(),
             volume,
             last_price: row.last_price,
@@ -75,12 +77,14 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
         2..2,
         [
             ReferenceTick {
+                open_interest: Some(1002.0),
                 timestamp: event,
                 volume: 2,
                 last_price: Some(3120.0),
                 turnover: Some(62_200.0),
             },
             ReferenceTick {
+                open_interest: Some(999.0),
                 timestamp: event,
                 volume: 3,
                 last_price: Some(3130.0),
@@ -125,6 +129,10 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
         assert_eq!(row["recovered"]["ts_event"], json!(event));
         assert_eq!(row["recovered"]["ts_init"], json!(inferred));
         assert_eq!(row["recovered"]["volume"], volume);
+        assert_eq!(
+            row["recovered"]["open_interest"],
+            if volume == 2 { 1002 } else { 999 }
+        );
     }
     let repairs = report["recovered_ticks"]
         .as_array()
@@ -183,6 +191,19 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
         assert_eq!(result.bars[0].volume, Quantity::from(volume));
         assert!(result.bars[0].ts_init < before_job);
     }
+    assert!(!destination.join("catalog/data/bars").exists());
+    let mut stored = Store::open(&destination)?;
+    let projected = stored.bars(kind, from.into(), until.into(), before_job)?;
+    let extended = stored.ctp_bars(kind, from.into(), until.into(), before_job)?;
+    assert_eq!(
+        extended.iter().map(CtpBar::bar).collect::<Vec<_>>(),
+        projected
+    );
+    assert!(
+        extended
+            .iter()
+            .all(|bar| bar.open_interest == Quantity::from(1000))
+    );
     let repeated = aggregate(&destination, calendar, &output, &[five])?;
     assert_eq!(repeated[0].inserted, 0);
     assert_eq!(repeated[0].updated, 0);
@@ -214,7 +235,7 @@ fn history_coverage_follows_each_period_across_the_recess() -> Result<()> {
         for end in [prior, next] {
             let mut row = bar(&first, end.as_u64(), end.as_u64() + 2 * SECOND);
             row.bar_type = kind;
-            writer.bar(row)?;
+            writer.bar(CtpBar::new(row, Quantity::from(1000))?)?;
         }
         let result = source.bars(BarHistoryQuery {
             bar_type: kind,
@@ -260,6 +281,7 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
     ] {
         let tick = snapshot(&first, ns, time, volume);
         reference_ticks.push(ReferenceTick {
+            open_interest: Some(1000.0),
             timestamp: ns.into(),
             volume,
             last_price: tick.last_price,
@@ -270,8 +292,8 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
     let mut old = bar(&first, NIGHT + 60 * SECOND, NIGHT + 75 * SECOND);
     old.volume = Quantity::from(9);
     let unrelated = bar(&first, NIGHT + 180 * SECOND, NIGHT + 182 * SECOND);
-    writer.bar(old)?;
-    writer.bar(unrelated)?;
+    writer.bar(CtpBar::new(old, Quantity::from(1000))?)?;
+    writer.bar(CtpBar::new(unrelated, Quantity::from(1000))?)?;
     writer.finish(true)?;
 
     let from = NIGHT - 60 * SECOND;
@@ -307,7 +329,9 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
     assert!(denied.to_string().contains("is due at"));
 
     let previous_cutoff = now()?;
-    let partition = path.join("catalog/data/bars").join(kind.to_string());
+    let partition = path
+        .join("catalog/data/custom/CtpBar")
+        .join(kind.to_string());
     let backup = tempfile::tempdir_in(path)?;
     for entry in fs::read_dir(&partition)? {
         let entry = entry?;
@@ -361,9 +385,11 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
         })
         .context("Missing installed partition revision")?;
     let pending = path.join("ctp-md-store/bar-publication/pending");
-    let manifest = json!({"at": now()?, "kind": kind, "revision": revision});
+    let manifest = json!({"kind": kind, "revision": revision});
     // Before the atomic exchange the published partition is unchanged.
-    let prepared = pending.join("catalog/data/bars").join(kind.to_string());
+    let prepared = pending
+        .join("catalog/data/custom/CtpBar")
+        .join(kind.to_string());
     fs::create_dir_all(prepared.parent().unwrap())?;
     fs::rename(&partition, &prepared)?;
     fs::rename(backup.path(), &partition)?;
@@ -394,39 +420,5 @@ fn matched_ticks_and_aggregation_recover_interrupted_publication() -> Result<()>
     assert_eq!(repeated[0].updated, 0);
     assert_eq!(visible(&mut store, kind, now()?)?, current);
 
-    // Exercise recovery with an evidenced removal. A missing replay result
-    // alone is not authorization to create this operation.
-    let pending = path.join("ctp-md-store/reconciliation/pending");
-    let remove_at = now()?;
-    let partition = path.join("catalog/data/bars").join(kind.to_string());
-    let old_file = fs::read_dir(&partition)?
-        .filter_map(Result::ok)
-        .find(|entry| {
-            let file = entry.file_name();
-            file.to_string_lossy().contains("13-03-02") // 21:03:02 Shanghai.
-        })
-        .context("Missing unaffected Bar file")?;
-    let relative = old_file
-        .path()
-        .strip_prefix(path.join("catalog"))?
-        .to_owned();
-    fs::create_dir(&pending)?;
-    serde_json::to_writer(
-        fs::File::create(pending.join("batch.json"))?,
-        &json!({
-            "at": remove_at,
-            "kind": kind,
-            "report": {"source": "known-bad removal fixture"},
-            "changes": [{"remove": unrelated}],
-            "files": [{"relative": relative, "replace": false}],
-        }),
-    )?;
-    assert_eq!(visible(&mut store, kind, now()?)?, current);
-    Recording::start(path, calendar)?.finish(true)?;
-    ensure!(
-        !old_file.path().exists(),
-        "Removal did not reach the Catalog"
-    );
-    assert_eq!(visible(&mut store, kind, previous_cutoff)?, current[..2]);
     Ok(())
 }

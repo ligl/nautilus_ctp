@@ -92,6 +92,7 @@ fn unique_positions(
         tick.volume == row.volume
             && tick.last_price == row.last_price
             && tick.turnover == row.turnover
+            && tick.open_interest == row.open_interest
     };
     let mut forward = reference.iter().enumerate();
     let positions = indexes
@@ -172,6 +173,9 @@ fn recover_between(
             )
         };
         let elapsed = (u128::from(receipt_span) * offset / width) as u64;
+        let Some(open_interest) = row.open_interest.and_then(crate::data::whole_contracts) else {
+            return;
+        };
         let receipt = (first + elapsed).max(row.timestamp.as_u64());
         if receipt > last {
             return;
@@ -182,6 +186,7 @@ fn recover_between(
                 ts_event: row.timestamp,
                 ts_init: receipt.into(),
                 volume: row.volume,
+                open_interest,
                 last_price: row.last_price,
                 turnover: row.turnover,
             },

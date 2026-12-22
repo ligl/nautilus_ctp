@@ -57,9 +57,6 @@ impl DataPublisher {
         if self.batch_size == BATCH_SIZE && !self.send_marker()? {
             return Ok(false);
         }
-        if let (Some(recording), Data::Bar(bar)) = (&self.recording, &data) {
-            recording.offer(bar.ts_init, RecordingEvent::Bar(*bar));
-        }
         if self.sender.send(DataEvent::Data(data)).is_err() {
             return Ok(false);
         }

@@ -124,7 +124,6 @@ async fn existing_host_instrument_needs_no_trader_and_is_not_republished() {
     let id = future.id;
     host.borrow_mut().add_instrument(future.into()).unwrap();
     let mut config = CtpDataClientConfig {
-        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -197,7 +196,6 @@ fn mixed_instrument_bootstrap_rechecks_cache_before_publication() {
     let hc_id = hc.id;
     host.borrow_mut().add_instrument(rb.clone().into()).unwrap();
     let config = CtpDataClientConfig {
-        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -269,7 +267,6 @@ async fn live_client_rejects_unknown_product_and_uncovered_date_before_native_co
         let mut clock = VirtualClock::new();
         clock.advance_time(trade_snapshot(day, day, "09:00:00", 0, 3100).received, true);
         let config = CtpDataClientConfig {
-            bar_history: None,
             front: crate::config::CtpFrontConfig {
                 library: "unused".into(),
                 addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5339,7 +5336,6 @@ fn client_rejects_missing_exchange_calendar_before_native_connect() {
     let id = instrument().id;
     let other: InstrumentId = "m2701-XDCE.CTP".parse().unwrap();
     let config = CtpDataClientConfig {
-        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5368,7 +5364,6 @@ async fn live_shutdown_with_retained_intent_requires_host_reset() {
     let id = instrument().id;
     let client_id = ClientId::from("CTP");
     let config = CtpDataClientConfig {
-        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -5438,7 +5433,6 @@ fn standard_bar_commands_track_each_subscription_independently() {
 
     let id = instrument().id;
     let config = CtpDataClientConfig {
-        bar_history: None,
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
             addresses: vec!["tcp://127.0.0.1:1".into()],
@@ -7200,6 +7194,7 @@ fn ctp_bar_outputs_share_windows_and_keep_last_admitted_oi(
     assert!(market.desired.native_instance.is_none());
 }
 
+#[cfg(feature = "md-store")]
 #[path = "history_tests.rs"]
 mod ctp_bar_core;
 

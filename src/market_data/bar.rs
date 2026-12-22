@@ -17,7 +17,7 @@ use nautilus_model::{
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// A finalized CTP OHLCV window with its last admitted market open interest.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct CtpBar {
     pub bar_type: BarType,
     pub open: Price,
@@ -205,12 +205,6 @@ impl BarFields {
             ts_init: self.ts_init,
         })
     }
-}
-
-pub(super) fn deserialize_bar<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bar, D::Error> {
-    BarFields::deserialize(deserializer)?
-        .validate()
-        .map_err(serde::de::Error::custom)
 }
 
 impl<'de> Deserialize<'de> for CtpBar {

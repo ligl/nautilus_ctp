@@ -2686,6 +2686,7 @@ dependencies = [
  "nautilus-network",
  "nautilus-persistence",
  "nautilus-serialization",
+ "parquet",
  "rust_decimal",
  "rustix",
  "serde",

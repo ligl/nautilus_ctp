@@ -26,9 +26,8 @@ password = ""
 # Supply a calendar covering the instruments and trading dates you will use.
 calendar = "config/calendar"
 instruments = ["rb2701-XSGE.CTP"]
-history = "test_data/local/approved-ctp-history.json"
 bar_type = "rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL"
-# Replace both bounds with Unix seconds from the approved manifest's window range.
+# Replace both bounds with window ends in the Nautilus Catalog, in Unix seconds.
 history_start_unix_secs = 0
 history_end_unix_secs = 0
 expected_history_bars = 2
