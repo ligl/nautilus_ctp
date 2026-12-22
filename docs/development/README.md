@@ -1,14 +1,10 @@
-# Development
+# 工程开发
 
-面向工程实现、构建与维护的规范。源码与 Cargo.lock 决定实际构建版本；历史选型、升级记录不能替代当前 pin。
+| 入口 | 内容 |
+|---|---|
+| [开发原则](ctp-adapter-development.md) | Nautilus 消费者契约、工程约束与维护规则 |
+| [依赖与 SDK](ctp-binding-selection.md) | 当前锁定 revision、原厂与 TTS ABI、运行库证据 |
+| [测试环境](test-environments.md) | 原厂仿真、API 测试、TTS 和隔离夹具各自能验证什么 |
+| [测试入口](../testing/README.md) | 离线回归、外部证据和未执行事项 |
 
-| 文档 | 职责 |
-| --- | --- |
-| [开发原则](ctp-adapter-development.md) | Rust、公开 API、所有权、测试与维护 |
-| [SDK binding 选型](ctp-binding-selection.md) | 历史选型证据，不是当前版本表 |
-| [测试环境](test-environments.md) | 环境配置及使用边界 |
-| [2026-12-08 依赖升级记录](dependency-upgrade-20261208.md) | 历史升级候选、锁定与验证依据；当前回归见 S/R 记录 |
-
-构建与回归：[testing](../testing/README.md)。
-
-[返回文档总索引](../README.md)
+[旧依赖升级研究（固定版本）](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/development/dependency-upgrade-20261208.md)仅用于解释当时选择，当前构建以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。[返回文档导航](../README.md)。

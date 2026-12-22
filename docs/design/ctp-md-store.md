@@ -72,7 +72,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 `request_bars` 和 `request_data` 都从 store 查询。启用 `md-store` 后，Live 和 Replay 默认使用 `$NAUTILUS_PATH/catalog/`，宿主可显式注入其他 `StoreHistory`。store 提供上述周期的外部 LAST Bar，`60m` 使用 Nautilus 的 `1-HOUR` 规格，单次最多返回 4096 根。
 
-明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。`ts_event` 决定窗口标签，`ts_init` 表示 Bar 的可用时间。查询始终读取已发布的 Catalog，无需先运行对账。
+明确指定区间时，仅返回窗口结束时间落在该区间的可用 Bar。附带 `limit` 时取区间内最早的记录，上限为 `limit`。仅使用 `limit` 时，从请求截止时取最近的记录，再按时间正序返回。store 根据现有收线规则和交易日历检查预期窗口，覆盖未证实或最近记录数量不足时，用 Nautilus 的失败响应交付已找到的 Bar。交易日历确认闭市的区间可正常返回空结果。`ts_event` 决定窗口标签，`ts_init` 表示 Bar 的可用时间。查询始终读取已发布的 Catalog，无需先运行对账。标准 Live Bar 在持仓量无效时仍可正常发布，但该窗口不会作为 CtpBar 写入，不保证在标准历史请求中可见。失败响应可携带部分数据，不应将收到它当成完整预热。
 
 锁定版 Nautilus Core 用响应的时间范围筛选 `ts_init`。若已选中的收线 Bar 在窗口结束后才发布，Adapter 将响应的上界调整到这些记录的实际发布时间。实际选取仍受原请求窗口和请求时点约束，Bar 的两个时间字段保持原值。
 
@@ -100,6 +100,8 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 ### 5.2 独立运行
 
+`record` 会连接真实行情与合约查询前置，只可在独立明确授权的环境使用。离线历史读取、对账与合成回放不需要连接前置。
+
 独立录制通过一个只注册行情客户端的 LiveNode 运行。启动时复用 CTP Provider 只读查询合约定义，因此需要配置 Trader SDK 和查询前置。将下面的字段填入本机的 `test_data/local/ctp-md-store.local.toml`。路径相对于启动目录。 `instruments` 填写需要录制原始行情的 Nautilus 合约 ID，`minute_bars` 从中选择由现有 Adapter 支持生成分钟 Bar 的合约。仅录制快照时可省略 `minute_bars`。
 
 ```toml
@@ -125,7 +127,7 @@ cargo run --locked --manifest-path tools/ctp-md-store/Cargo.toml -- \
   record --config test_data/local/ctp-md-store.local.toml
 ```
 
-默认构建原厂 CTP。使用 OpenCTP 时在 `--` 前加 `--no-default-features --features openctp`，当前原生 ABI 验收状态见 checkpoint。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
+默认构建原厂 CTP。使用 OpenCTP 时在 `--` 前加 `--no-default-features --features openctp`，[SDK 证据边界](../development/ctp-binding-selection.md)区分静态检查、夹具与柜台实测。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
 
 `catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、`CtpBar` 和按合约分区的原始快照。`ctp-md-store/staging/live/` 是原始快照提交前的暂存区。`ctp-md-store/runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 
@@ -186,24 +188,8 @@ let factory = CtpDataClientFactory::enable_recording();
 
 行情使用 Nautilus 的 `$NAUTILUS_PATH/catalog/`。CTP 的运行日志和暂存放在旁边的 `$NAUTILUS_PATH/ctp-md-store/`。未设置 `NAUTILUS_PATH` 时，两者都位于当前目录。`ClientId` 记录在运行日志中，变更客户端 ID 后行情仍使用同一个 Catalog。后台队列固定为 8192 条。MD worker 启动时打开录制，结束时排空并关闭，正常停止会封口。前置切换沿用同一次录制。打开目录或写盘失败会记录错误，行情客户端继续服务。运行中的写盘失败和队列缺口可从 `ctp-md-store/runs/<录制编号>/events.jsonl` 核对。
 
-## 6. 开发计划与阶段验收
+<a id="6-开发计划与阶段验收"></a>
 
-每阶段单独验证、记录并提交，完成后停在该阶段。实际结果见 [阶段 0](../testing/trader-checkpoint.md#ctp-md-store-阶段-0基线与接口验证)、[阶段 1](../testing/trader-checkpoint.md#ctp-md-store-阶段-1独立录制和盘中分钟-bar)和 [阶段 2](../testing/trader-checkpoint.md#ctp-md-store-阶段-2live-预热和-backtest)的验证记录。
+## 验证与未证范围
 
-| 阶段 | 交付 | 验收 |
-| --- | --- | --- |
-| 0 基线与接口 | 核对锁定版 Nautilus 的 writer、Catalog、标准历史请求和回放入口，复跑已有回归并验证原始快照往返 | 无 SDK 的 Arrow/Catalog 验证、双 SDK 的历史预热和回放定向验证、官方 writer 快照往返。标明既有回归阻塞及仍待实测的路径 |
-| 1 独立录制与盘中分钟 Bar | 新建 store crate 的库和独立录制命令，复用现有行情会话与聚合，录制快照并把已收线的标准 `1m` Bar 写入 Catalog，提供 store 内部查询 | 用至少两个配置合约验证跨自然日夜盘、重数与顺序、分段封口及异常恢复。验证当日收线落盘即查、断线前后可用窗口可查，跨缺口的部分聚合不冒充完整 Bar |
-| 2 Live 预热与 Backtest | 将 store 的历史查询接入 CTP DataClient 与回放适配入口 | LiveNode 和实际 Nautilus 回测消费者通过标准请求读取同一份 Catalog。验证指定区间、历史不足、部分覆盖、首根实时 Bar 和无重复交付。保留现有本地历史来源的调用兼容性 |
-| 3 盘后 Tick 对账 | 收盘后核对指定合约和业务交易日的实采及第三方 Tick，生成最终 Tick 文件和 Tick 日志 | 验证时间推导、重数、未决差异和对账期间的历史查询 |
-| 4 多周期与第三方 Tick 实样 | 独立作业从一份最终 Tick 文件单次回放生成多周期 Bar，验证第三方 Tick 对照资格以及日线和周线最终性 | 验证 `1m`、`5m`、`15m`、`30m`、`60m`、`1d` 的时段边界、缺口传递和标准预热。通过真实来源核对日终统计，周线以完整且已确认的交易周为准 |
-| 5 客户端行情录制 | 在 Core 入站前为实际订阅的行情接入有界非阻塞队列，共用独立录制的后台 writer | 固定输入、订阅及策略配置，对比开关前后的策略收件延迟、尾延迟和分配。验证聚合只执行一次，队列饱和、慢盘和写失败时策略仍按原路径接收行情，录制缺口可核查 |
-
-### 6.1 锁定版接口结论
-
-- 原始快照的录制类型使用显式的合约分区标识。保留 `CtpTick` 的原始字段和接收时间，并在一次录制进程运行内另记接收序号供跨合约还原。现有策略订阅标识继续由 Adapter 管理。
-- 采用官方 Parquet streaming writer。配置提交成功后清理 Feather 暂存。进程异常终止后的可读边界取决于实际写入的批次，分段恢复和重复写入防护在阶段 1 做故障验证。
-- 标准历史请求由 Nautilus Core 按原 ClientId 路由。Adapter 保留请求 ID、参数和原区间，后台执行 store 查询。查询按 Bar 的 `ts_event` 核对窗口，按 `ts_init` 约束可见性。Catalog 的文件索引和查询时间边界基于 `ts_init`，store 需以此为读盘条件再应用窗口语义。
-- 锁定版 `DataRequestFailed` 支持携带部分 `DataResponse`。覆盖已确认时返回标准响应，覆盖有缺口时携带区间内已有的 Bar 并报告失败，读取失败或不可用时报告失败。回放沿用已有的虚拟时钟响应机制。
-
-先完成离线闭环。连接柜台及第三方在线下载按实际环境和已授权范围执行。真实行情容量、第三方 Tick 对照资格和日线最终性各自依据实际结果验收。
+标准和扩展读取必须对同一 BarType、窗口时间和可见时刻给出相容结果。已知闭市可以正常返回空；期间缺口、记录不足、无有效持仓量或读取错误不能伪装成完整历史。独立进程回放、录制与查询的测试入口见 [store tests](../../tools/ctp-md-store/tests)，精确条件和证据见[阶段记录](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/trader-checkpoint.md)。单日收线不证明结算最终性，周线仍不在当前入库范围。

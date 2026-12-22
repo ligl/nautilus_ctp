@@ -4,12 +4,12 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| [architecture](architecture/README.md) | 领域模型、整体架构、模块边界、Trader 最终目标规范 |
+| [architecture](architecture/README.md) | 领域模型、跨层责任边界与现行实施契约 |
 | [design](design/README.md) | 各领域详细契约、对应源码及验证入口 |
 | [development](development/README.md) | 开发规则、SDK、依赖与运行环境 |
-| [testing](testing/README.md) | 长期测试入口、阶段门禁、性能证据和历史索引 |
+| [testing](testing/README.md) | 测试入口、当前验收边界和可追溯证据 |
 
-持仓量 Bar 的设计及实测入口见 [CtpBar 验收](testing/data-acceptance.md#ctpbar-离线实施与验收)。
+持仓量 Bar 及历史数据接入见 [历史存储设计](design/ctp-md-store.md)，验收见 [Data 验收](testing/data-acceptance.md)。
 
 ## 阅读顺序
 
@@ -21,9 +21,9 @@
 ## 文档维护契约
 
 - 同一领域仅维护一个现行详细契约；总架构只规定跨领域约束及尚未独立成篇的目标。索引只导航，不复制规则。
-- 历史研究、验收计划和当前实现不能相互替代。若验证推翻设计，应修订现行契约，并保留可追溯的历史依据。
+- 历史研究、验收计划和当前实现不能相互替代。若验证推翻设计，直接修订现行契约；逐轮实施过程、旧任务提示和过去版本的修订记录在 Git 历史中查阅，不在现行契约中累积。
 - 每次验证记录实际提交、环境、输入、判据、结果与未执行项。EXIT_0 不等于生产验收，DEFERRED 不计通过。
-- 移动文档同步维护链接；保留历史固定提交链接与原始测试数据；移动可执行 fixture 时同步修改所有调用方。
+- 移动或退役文档时同步维护文档链接和标题锚点。保留必要的原始实证来源、固定 Git 提交链接及本机证据索引；Git 历史不替代未提交的原始 capture 或结算证据。
 - 不从旧报告推导生产能力，不修改 Nautilus Core 绕过证据门禁。
 
-当前进度见 [S/R 阶段记录](testing/trader-checkpoint.md)。
+当前验收见 [检查点](testing/trader-checkpoint.md) 和 [上线清单](testing/production-readiness.md)；旧研究和证据入口见 [历史索引](testing/history.md)。
