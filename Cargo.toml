@@ -13,17 +13,17 @@ unsafe_op_in_unsafe_fn = "deny"
 hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
 arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
-md-store = ["arrow", "dep:parquet", "dep:rustix"]
+md-store = ["arrow", "dep:parquet", "dep:rustix", "dep:tempfile"]
 # Stable SDK-family names; the ABI version is selected by ctp2rs features below.
 default = ["ctp"]
-openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
-ctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
+openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-live", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
+ctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-live", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
 
 # All Nautilus dependencies use the exact same immutable revision.
 [dependencies]
 nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", optional = true }
 nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 nautilus-indicators = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", optional = true }
 nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3", default-features = false, optional = true }
@@ -43,7 +43,7 @@ log = { version = "0.4", optional = true }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["macros", "sync"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
@@ -61,6 +61,7 @@ nautilus-infrastructure = { git = "https://github.com/nautechsystems/nautilus_tr
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
 
 rstest = { version = "0.29", default-features = false }
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
