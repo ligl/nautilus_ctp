@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+high-precision = ["nautilus-ctp/high-precision", "nautilus-model/high-precision"]
+
 [dependencies]
 anyhow = "1"
 rust_decimal = "1"

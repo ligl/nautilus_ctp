@@ -9,6 +9,7 @@ publish = false
 unsafe_op_in_unsafe_fn = "deny"
 
 [features]
+high-precision = ["nautilus-model/high-precision"]
 # Opt-in unit-test allocator instrumentation; no production allocator changes.
 hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]

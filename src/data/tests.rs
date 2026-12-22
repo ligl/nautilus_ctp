@@ -7120,7 +7120,13 @@ fn later_auction_prefix_preserves_only_proven_parent_coverage(
 fn ctp_open_interest_accepts_only_exact_contract_counts() {
     for value in [0.0, 1.0, 100.0, QUANTITY_MAX] {
         let contracts = whole_contracts(value).unwrap();
-        assert_eq!(Quantity::from_mantissa_exponent_checked(contracts, 0, 0).unwrap().as_f64(), value);
+        let quantity = Quantity::from_mantissa_exponent_checked(contracts, 0, 0).unwrap();
+        // These whole-contract SDK inputs are exactly representable; do not round
+        // the scaled Nautilus raw value back through f64 to test that fact.
+        assert_eq!(
+            quantity.as_decimal(),
+            Decimal::from_f64_retain(value).unwrap()
+        );
     }
     for value in [-1.0, -f64::MIN_POSITIVE, 1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
         f64::MAX, QUANTITY_MAX + 1.0, u64::MAX as f64] {

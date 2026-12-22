@@ -77,11 +77,14 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 | `openctp` | OpenCTP TTS | 6.7.2 |
 | `--no-default-features` | 无原生 SDK | — |
 
+`high-precision` 与 SDK 家族独立，默认关闭。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
+
 两种 SDK feature 互斥，不使用 `--all-features`。当前锁定 NautilusTrader [0.71.0 / 930aa1a2](https://github.com/nautechsystems/nautilus_trader/commit/930aa1a20ced4b7498718ba423657df951c94fa3)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。新版 OpenCTP 使用 6.7.2 工厂 ABI（MD 三参、Trader 一参），不接受旧 TTS 6.7.11 或原厂 6.7.2 的版本串。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参）。两套隔离夹具均已验证；TTS 供方包只完成静态核对，尚未证实实际动态加载、释放或前置连接。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
 
 ```bash
 cargo build --locked --offline
 cargo build --locked --offline --no-default-features --features openctp
+cargo build --locked --offline --no-default-features --features ctp,high-precision
 cargo test --locked --offline --no-default-features
 ```
 

@@ -303,6 +303,75 @@ mod tests {
     use arrow::array::Decimal128Array;
 
     #[test]
+    fn catalog_decimals_decode_only_if_exact_at_active_model_precision() {
+        use arrow::datatypes::DataType as ArrowType;
+        use nautilus_model::types::fixed::FIXED_PRECISION;
+        use rust_decimal::Decimal;
+
+        // The local opt-in must enable the locked Nautilus model feature.
+        // The converse is not required: a host may unify the model feature.
+        #[cfg(feature = "high-precision")]
+        assert_eq!(FIXED_PRECISION, 16);
+
+        CtpBar::register_arrow().unwrap();
+        let sample = super::super::tests::sample("1-MINUTE", 37);
+        let seed = CtpBar::encode_batch(&sample.metadata(), &[&sample]).unwrap();
+        let schema = seed.schema();
+        for name in PRICES.into_iter().chain(["volume", "open_interest"]) {
+            let field = schema.field_with_name(name).unwrap();
+            assert_eq!(field.data_type(), &ArrowType::Decimal128(38, 16));
+            assert!(!field.is_nullable());
+        }
+
+        // Both fixtures are authored at the on-disk scale, not via a Price
+        // constructor which might reject or round before exercising the reader.
+        let hundred = 100_i128 * 10_i128.pow(16);
+        for (precision, stored) in [(9_u8, hundred + 10_000_000), (16, hundred + 1)] {
+            let mut metadata = sample.metadata();
+            metadata.insert(KEY_PRICE_PRECISION.to_owned(), precision.to_string());
+            let prices = Arc::new(
+                Decimal128Array::from(vec![stored])
+                    .with_precision_and_scale(38, 16)
+                    .unwrap(),
+            );
+            let mut columns = seed.columns().to_vec();
+            for field in PRICES {
+                columns[schema.index_of(field).unwrap()] = prices.clone();
+            }
+            let batch = RecordBatch::try_new(
+                Arc::new(CtpBar::get_schema(Some(metadata.clone()))),
+                columns,
+            )
+            .unwrap();
+            let result = CtpBar::decode_ctp_bar_batch(&metadata, &batch);
+            if precision > FIXED_PRECISION {
+                assert!(
+                    result.is_err(),
+                    "an unrepresentable catalog price must not round"
+                );
+                continue;
+            }
+
+            let bars = result.unwrap();
+            let [bar] = bars.as_slice() else {
+                panic!("expected one CtpBar")
+            };
+            for price in [bar.open, bar.high, bar.low, bar.close] {
+                assert_eq!(price.precision, precision);
+                assert_eq!(
+                    price.as_decimal(),
+                    Decimal::from_i128_with_scale(stored, 16)
+                );
+            }
+            assert_eq!(bar.open_interest, sample.open_interest);
+            assert_eq!(
+                CtpBar::encode_batch(&bar.metadata(), &[bar]).unwrap(),
+                batch
+            );
+        }
+    }
+
+    #[test]
     fn arrow_and_catalog_preserve_canonical_partitions() {
         CtpBar::register_arrow().unwrap();
         let dir = tempfile::tempdir().unwrap();
