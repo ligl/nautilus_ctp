@@ -2065,21 +2065,31 @@ private:
     std::jthread worker_;
 };
 
-void report_read_only_sdk_mode(const char* api, bool production_mode) {
+void report_read_only_factory(const char* api, const char* detail) {
     if (is_read_only_example()) {
-        std::printf("Fixture %s production_mode=%s\n", api, production_mode ? "true" : "false");
+        std::printf("Fixture %s factory%s\n", api, detail);
         std::fflush(stdout);
     }
 }
 }
 
+#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool production_mode) {
-    report_read_only_sdk_mode("Trader", production_mode);
+    report_read_only_factory("Trader", production_mode ? " production_mode=true" : " production_mode=false");
+#else
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
+    report_read_only_factory("Trader", "");
+#endif
     return new FixtureTrader;
 }
 
+#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool production_mode) {
-    report_read_only_sdk_mode("MD", production_mode);
+    report_read_only_factory("MD", production_mode ? " production_mode=true" : " production_mode=false");
+#else
+CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool) {
+    report_read_only_factory("MD", "");
+#endif
     return new FixtureMd;
 }
 

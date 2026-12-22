@@ -121,7 +121,11 @@ private:
 };
 }
 
+#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+#else
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
+#endif
     return new ProviderFixture;
 }
 const char* CThostFtdcTraderApi::GetApiVersion() { return FIXTURE_VERSION; }

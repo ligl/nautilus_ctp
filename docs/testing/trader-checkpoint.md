@@ -1560,3 +1560,20 @@ CTP 和 OpenCTP 各通过两次顺序录制及一次独立 Backtest 查询。第
 原厂 CTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项，隔离 SDK 的 LiveNode 与 Backtest 同库查询通过 1 项。Adapter 定向用例另通过 Arrow/Parquet 编解码 1 项、收线持仓量 6 项、Core 预热及回放 1 项、实时行情与历史查询并发 1 项。`tools/market-replay` 的锁定离线构建检查通过。证据在 `test_data/local/evidence/validation/ctp-md-store-ctp-bar/`。
 
 OpenCTP 的 `reconcile`、`history`、`store` 分别通过 3、1、3 项，隔离 SDK 的 LiveNode 与 Backtest 同库查询通过 1 项。无 SDK 的 `store` 通过 2 项。三种构建的 `ctp-md-store` 均通过 `cargo check --locked --offline --all-targets`。原厂 CTP 的只读 LiveNode 示例首次遇到原生 MD 夹具释放超时，重跑通过全部场景，包括 Catalog 预热、预热不足拒绝和账户默认值。项目布局及定向格式检查通过。未执行全仓回归，未连接柜台。
+
+### OpenCTP 6.7.2 ABI 与双 SDK 通用夹具对齐（2026-12-23）
+
+基线 `a45710d5`，锁定 `ctp2rs@c116be6813aded017e155e36daf77d3dda84b33a` 不变。原厂 CTP 继续使用 6.7.13，OpenCTP 使用 6.7.2 头文件。此前 TTS 配置记录的是 ctp2rs 内的原厂 6.7.2 库（版本 `v6.7.2_20230913 10:48:10.4926`），不等同于 OpenCTP TTS。另有 ctp2rs TTS 示例库，不能仅凭路径认定与供方下载包相同。
+
+从 [OpenCTP TTS 下载页](http://openctp.cn/TTS-CTPAPI.html) 获取 [6.7.2 下载包](http://openctp.cn/download/CTPAPI/TTS/tts_6.7.2.zip)，ZIP 完整性检查通过；实测 SHA-256 为 `2e03acaf1c608e10ae6a2ed339f884d3be3a77fb98fcd99ba50bdf4fbe2276dd`。下载使用 HTTP，该摘要记录本次获取的字节，不是供方签名或来源认证。
+
+| Linux x86-64 库 | SHA-256 | 静态导出的工厂 |
+| --- | --- | --- |
+| MD | `3bad22baec4c179b66e98e59bb1c2c881f94ffc7230ba54f4fd1a7c2ed683e3c` | `CreateFtdcMdApi(char const*, bool, bool)` |
+| Trader | `d941a86d5c5126dc52766e30f8a89822f198569c9d955dc67cf6cd0f1af5b` | `CreateFtdcTraderApi(char const*)` |
+
+两库字符串均包含 `openctp-tts v6.7.2`，均导出对应 `GetApiVersion`。供方包与锁定 6.7.2 四份头文件的文本字节不同，但在同一 C++ 预处理条件下，MD（22,343 个 token）、Trader（26,446 个 token）预处理 token 序列及宏定义完全一致。以上为静态检查，不代表完整二进制 ABI、动态加载或前置连接验收。
+
+运行时版本门禁改为 OpenCTP 明确家族前缀 `openctp-tts v6.7.2`，拒绝原厂 6.7.2、旧 TTS 6.7.11 及相近但不同版本；原厂 6.7.13 行为保持。旧 OpenCTP 回调静默期行为暂不改变，其原有证据只来自 6.7.11，不能作为 6.7.2 真实释放行为的验收。两套通用 SDK 夹具按各自锁定头文件声明生成工厂，原厂 CTP 保持 MD 四参、Trader 二参及 `production_mode` true/false 断言；OpenCTP 6.7.2 工厂无此参数，仅验证实际进入工厂的次数，不宣称向 SDK 转发了此参数。无效配置仍须在进入任一工厂前拒绝。OpenCTP 夹具版本明确标为 `openctp-tts v6.7.2_fixture`，不是实际供方库回报。
+
+本轮云端使用锁定 commit 的两族各四份原编码头文件，逐文件核对 Git blob。Session 和 Provider 夹具各在 CTP、OpenCTP 编译通过，共 4 项；独立复验在 GCC 14.2 以原有 Python 编译入口外部注入 `-Werror`，4 项均无警告，静态符号核对均仅导出相应 ABI 的工厂，版本标签和原厂独有的模式诊断一致。Python evidence 回归以 `-W error` 运行 18 项通过，四个修改后的 Python 文件语法检查通过。独立审查确认旧日志和辅助函数没有其他仓内消费者。云端冷环境无 Rust 工具链与锁定 Cargo 缓存，Rust 版本门禁测试、Native LiveNode / Provider 业务回归、项目全量与 store 回归留待 qcore 锁定离线运行。真实 SDK 未加载，未连接真实或模拟柜台；生产发送权限不变。

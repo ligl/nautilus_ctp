@@ -168,16 +168,21 @@ def run_read_only_example(family, env, directory, library):
         assert result.stdout.count("Fixture Trader entered ReqQryInstrument") == 2
         assert result.stdout.count("Fixture Trader released") == 2
         assert result.stdout.count("CTP MD native shutdown confirmed for CTP") == 1
-        assert result.stdout.count(f"Fixture Trader production_mode={production_mode}") == 2
-        assert result.stdout.count(f"Fixture MD production_mode={production_mode}") == md_attempts
+        assert result.stdout.count("Fixture Trader factory") == 2
+        assert result.stdout.count("Fixture MD factory") == md_attempts
+        if family == "ctp":
+            assert result.stdout.count(f"Fixture Trader factory production_mode={production_mode}") == 2
+            assert result.stdout.count(f"Fixture MD factory production_mode={production_mode}") == md_attempts
+        else:
+            assert "factory production_mode=" not in result.stdout
         assert result.stdout.count("Fixture Trader registered tcp://127.0.0.1:1") == 2
         assert result.stdout.count("Fixture MD registered tcp://127.0.0.1:1") == 1
 
     missing = run_example()
     assert missing.returncode != 0
     assert "Cannot read local CTP configuration config/test-environments/ctp-production.local.toml" in missing.stdout
-    assert "Fixture Trader production_mode=" not in missing.stdout
-    assert "Fixture MD production_mode=" not in missing.stdout
+    assert "Fixture Trader factory" not in missing.stdout
+    assert "Fixture MD factory" not in missing.stdout
 
     for field in ("production_mode", "password", "auth_code"):
         incomplete = production_config.copy()
@@ -186,13 +191,13 @@ def run_read_only_example(family, env, directory, library):
         expected = ("Set both app_id and auth_code" if field == "auth_code"
                     else "Invalid read-only LiveNode TOML")
         assert rejected.returncode != 0 and expected in rejected.stdout, field
-        assert "Fixture Trader production_mode=" not in rejected.stdout
-        assert "Fixture MD production_mode=" not in rejected.stdout
+        assert "Fixture Trader factory" not in rejected.stdout
+        assert "Fixture MD factory" not in rejected.stdout
 
     malformed = run_example(dict(production_config, password=["local-fixture-password"]))
     assert malformed.returncode != 0 and "Invalid read-only LiveNode TOML" in malformed.stdout
-    assert "Fixture Trader production_mode=" not in malformed.stdout
-    assert "Fixture MD production_mode=" not in malformed.stdout
+    assert "Fixture Trader factory" not in malformed.stdout
+    assert "Fixture MD factory" not in malformed.stdout
 
     for overrides, expected in (
         ({"md_fronts": ["udp://127.0.0.1:1"]}, "Invalid CTP front address"),
@@ -201,8 +206,8 @@ def run_read_only_example(family, env, directory, library):
     ):
         rejected = run_example(dict(production_config, **overrides))
         assert rejected.returncode != 0 and expected in rejected.stdout
-        assert "Fixture Trader production_mode=" not in rejected.stdout
-        assert "Fixture MD production_mode=" not in rejected.stdout
+        assert "Fixture Trader factory" not in rejected.stdout
+        assert "Fixture MD factory" not in rejected.stdout
 
     result = run_example(production_config)
     assert result.returncode == 0
@@ -250,7 +255,10 @@ def run_read_only_example(family, env, directory, library):
 
     print("Read-only LiveNode rejects insufficient warmup: PASS", flush=True)
     print("Read-only LiveNode account defaults: PASS", flush=True)
-    print("Read-only LiveNode SDK mode configuration: PASS", flush=True)
+    if family == "ctp":
+        print("Read-only LiveNode SDK factory production_mode forwarding: PASS", flush=True)
+    else:
+        print("Read-only LiveNode OpenCTP factories without production_mode: PASS", flush=True)
     print("Read-only LiveNode TOML credentials: PASS", flush=True)
     print("Read-only LiveNode front address syntax: PASS", flush=True)
     print("Read-only LiveNode MD front failover: PASS", flush=True)

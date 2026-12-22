@@ -182,11 +182,13 @@ class TestFailoverEvidence(unittest.TestCase):
         with self.assertRaises(AssertionError):
             probe.summarize_delivery(lines[:-1], {"raw": 2, "bar": 1})
 
-    def test_fixture_sdk_version_matches_header_family(self):
-        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type, int seq)"), "v6.7.13")
-        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "v6.7.2_20230913")
+    def test_fixture_defines_match_header_family(self):
+        self.assertEqual(probe.fixture_sdk_defines("virtual void SubscribePrivateTopic(int type, int seq)"),
+                         ('-DFIXTURE_VERSION="v6.7.13"', "-DFIXTURE_HAS_PRODUCTION_MODE=1"))
+        self.assertEqual(probe.fixture_sdk_defines("virtual void SubscribePrivateTopic(int type)"),
+                         ('-DFIXTURE_VERSION="openctp-tts v6.7.2_fixture"', "-DFIXTURE_HAS_PRODUCTION_MODE=0"))
         with self.assertRaises(ValueError):
-            probe.fixture_sdk_version("")
+            probe.fixture_sdk_defines("")
 
     def test_all_down_startup_is_bounded(self):
         lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),

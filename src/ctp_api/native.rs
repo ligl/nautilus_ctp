@@ -22,7 +22,7 @@ use ctp2rs::v1alpha1::get_api_version;
 // Keep this prefix aligned with the SDK family and ABI selected in Cargo.toml.
 // A version string is a compatibility guard, not proof of the full native ABI.
 const SDK_VERSION_PREFIX: &str = if cfg!(feature = "openctp") {
-    "openctp-tts v6.7.11"
+    "openctp-tts v6.7.2"
 } else {
     "v6.7.13"
 };
@@ -263,8 +263,9 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
     }
 }
 
-/// Compatibility heuristic for OpenCTP 6.7.11 only. In the official SDK
-/// build this is a zero-sized value with no shared allocation.
+/// Compatibility heuristic motivated by OpenCTP 6.7.11 evidence, retained
+/// for OpenCTP 6.7.2 pending native shutdown validation. In the official
+/// SDK build this is a zero-sized value with no shared allocation.
 #[derive(Clone, Default)]
 pub(super) struct OpenCtpCallbackQuiet {
     #[cfg(feature = "openctp")]
@@ -280,8 +281,8 @@ impl OpenCtpCallbackQuiet {
     }
 
     fn wait_before_release(&self) {
-        // OpenCTP 6.7.11 runs more native work after returning from SPI callbacks.
-        // Leave a quiet interval before Release can destroy its ASIO context.
+        // OpenCTP 6.7.11 ran more native work after returning from SPI callbacks.
+        // Retain the quiet interval before Release pending evidence for 6.7.2.
         #[cfg(feature = "openctp")]
         {
             const QUIET_PERIOD: Duration = Duration::from_millis(250);
@@ -465,7 +466,11 @@ mod tests {
                 "{version}"
             );
         }
-        for version in ["openctp-tts v6.7.11", "openctp-tts v6.7.11_20261111"] {
+        for version in [
+            "openctp-tts v6.7.2",
+            "openctp-tts v6.7.2_fixture",
+            "openctp-tts v6.7.2 vendor build",
+        ] {
             assert_eq!(
                 sdk_version_matches(version),
                 cfg!(feature = "openctp"),
@@ -475,14 +480,22 @@ mod tests {
         for version in [
             "",
             "v6.7.11",
+            "v6.7.2",
+            "v6.7.2_20230913 10:48:10.4926",
             "v6.7.12",
             "v6.7.130",
             "v6.7.13.1",
             "v6.7.13unexpected",
+            "openctp-tts v6.7.11",
+            "openctp-tts v6.7.11_20261111",
             "openctp-tts v6.7.110",
+            "openctp-tts v6.7.20",
+            "openctp-tts v6.7.2.1",
+            "openctp-tts v6.7.2unexpected",
             "openctp-tts v6.7.13",
             "unknown v6.7.13",
             "unknown openctp-tts v6.7.11",
+            "unknown openctp-tts v6.7.2",
         ] {
             assert!(!sdk_version_matches(version), "{version}");
         }
