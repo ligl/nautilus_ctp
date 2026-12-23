@@ -37,6 +37,7 @@ use nautilus_ctp::{
     calendar::TradingCalendar,
     config::{CtpCredentials, CtpDataClientConfig, CtpFrontConfig, CtpMarketDataMode},
     factories::CtpDataClientFactory,
+    history_source::{BarHistoryQuery, BarHistorySource},
     instruments::{CtpInstrument, parse_shfe_future},
     market_data::{CtpBar, CtpTick},
     replay::CtpReplayDataClient,
@@ -636,6 +637,467 @@ fn backtest_actor_reads_partial_and_complete_store_history() -> Result<()> {
     assert!(result[0].updated > 0);
     fixture.record_next_bar(bar(fixture.kind(0), open + 7 * SECOND, open + 9 * SECOND))?;
     fixture.backtest(Quantity::from(3))
+}
+
+// A Friday night followed by the next Monday's complete SHFE business day.
+// All timestamps and cumulative counters are explicit test facts, not values
+// obtained by calling the aggregation implementation.
+const DAILY_DAY: &str = "2026-10-12";
+const DAILY_OPEN: &str = "2026-10-09T20:55:00+08:00";
+const DAILY_CLOSE: &str = "2026-10-12T15:00:00+08:00";
+const DAILY_ROWS: [(&str, i32, i32, i32); 14] = [
+    // local timestamp, cumulative volume, last price, open interest
+    ("2026-10-09T20:59:59+08:00", 0, 3100, 1000),
+    ("2026-10-09T21:00:00+08:00", 2, 3100, 1002),
+    ("2026-10-09T22:00:00+08:00", 5, 3140, 1005),
+    ("2026-10-09T23:00:00+08:00", 5, 3140, 1007),
+    ("2026-10-12T08:59:59+08:00", 5, 3140, 1008),
+    ("2026-10-12T09:00:00+08:00", 5, 3140, 1008),
+    ("2026-10-12T09:10:00+08:00", 9, 3070, 1012),
+    ("2026-10-12T10:15:00+08:00", 9, 3070, 1013),
+    ("2026-10-12T10:30:00+08:00", 9, 3070, 1014),
+    ("2026-10-12T10:40:00+08:00", 11, 3090, 1020),
+    ("2026-10-12T11:30:00+08:00", 11, 3090, 1022),
+    ("2026-10-12T13:30:00+08:00", 11, 3090, 1023),
+    ("2026-10-12T14:59:59+08:00", 14, 3110, 1050),
+    // No new trade at the exchange's close endpoint; OI still changes.
+    ("2026-10-12T15:00:00+08:00", 14, 3110, 1057),
+];
+
+fn daily_ts(value: &str) -> Result<UnixNanos> {
+    Ok(u64::try_from(value.parse::<Timestamp>()?.as_nanosecond())?.into())
+}
+
+fn record_daily_ticks(
+    root: &Path,
+    calendar: Arc<TradingCalendar>,
+    instrument: &FuturesContract,
+    rows: &[(&str, i32, i32, i32)],
+) -> Result<Vec<ReferenceTick>> {
+    let zone = tz::db().get("Asia/Shanghai")?;
+    let mut recording = Recording::start(root, calendar)?;
+    recording.instruments(vec![instrument.clone().into()])?;
+    let mut volume_before = 0;
+    let mut turnover = 0.0;
+    let mut extrema: Option<(i32, i32)> = None;
+    let mut reference = Vec::new();
+    for &(time, volume, price, oi) in rows {
+        let event = daily_ts(time)?;
+        let local = time.parse::<Timestamp>()?.to_zoned(zone.clone());
+        let delta = volume - volume_before;
+        turnover += f64::from(delta) * f64::from(price) * 10.0;
+        if delta > 0 {
+            extrema = Some(extrema.map_or((price, price), |(low, high)| {
+                (low.min(price), high.max(price))
+            }));
+        }
+        volume_before = volume;
+        let mut tick = support::snapshot(
+            instrument,
+            event.as_u64(),
+            &local.time().strftime("%H:%M:%S").to_string(),
+            volume,
+        );
+        tick.action_day = local.date().strftime("%Y%m%d").to_string();
+        tick.last_price = Some(f64::from(price));
+        tick.turnover = Some(turnover);
+        tick.open_interest = Some(f64::from(oi));
+        tick.highest_price = extrema.map(|(_, high)| f64::from(high));
+        tick.lowest_price = extrema.map(|(low, _)| f64::from(low));
+        tick.ts_init = (event.as_u64() + 10_000_000).into();
+        reference.push(ReferenceTick {
+            timestamp: event,
+            volume,
+            last_price: tick.last_price,
+            turnover: tick.turnover,
+            open_interest: tick.open_interest,
+        });
+        recording.snapshot(tick)?;
+    }
+    recording.finish(true)?;
+    Ok(reference)
+}
+
+fn daily_reference(
+    instrument: &FuturesContract,
+    ticks: Vec<ReferenceTick>,
+    complete: bool,
+) -> Result<Reference> {
+    Ok(Reference {
+        source: "offline synthetic SHFE day".into(),
+        evidence: "explicit Friday night and Monday day observations".into(),
+        instrument: instrument.id,
+        trading_day: DAILY_DAY.parse()?,
+        start: daily_ts(DAILY_OPEN)?,
+        end: daily_ts(DAILY_CLOSE)?,
+        complete,
+        ticks,
+    })
+}
+
+#[derive(Debug, Default)]
+struct DailyDelivery {
+    live_order: Vec<&'static str>,
+    historical_bars: Vec<Bar>,
+    historical_extensions: Vec<CtpBar>,
+    terminal_responses: usize,
+}
+
+// DataActor is the standard Nautilus data-consumer interface used by strategies.
+// Drive it through BacktestEngine and the production replay history client,
+// rather than reading a store row directly as evidence of actor delivery.
+#[derive(Debug)]
+struct DailyProbe {
+    core: DataActorCore,
+    client: ClientId,
+    expected: CtpBar,
+    requests: HashMap<UUID4, bool>,
+    delivery: Rc<RefCell<DailyDelivery>>,
+}
+
+nautilus_actor!(DailyProbe);
+
+impl DataActor for DailyProbe {
+    fn on_start(&mut self) -> Result<()> {
+        self.subscribe_bars(self.expected.bar_type, Some(self.client), None);
+        self.subscribe_data(
+            CtpBar::data_type(self.expected.bar_type),
+            Some(self.client),
+            None,
+        );
+        Ok(())
+    }
+
+    fn on_stop(&mut self) -> Result<()> {
+        self.unsubscribe_bars(self.expected.bar_type, Some(self.client), None);
+        self.unsubscribe_data(
+            CtpBar::data_type(self.expected.bar_type),
+            Some(self.client),
+            None,
+        );
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> Result<()> {
+        assert_eq!(*bar, self.expected.bar());
+        self.delivery.borrow_mut().live_order.push("Bar");
+        Ok(())
+    }
+
+    fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        let bar = data
+            .data
+            .as_any()
+            .downcast_ref::<CtpBar>()
+            .context("Expected daily CtpBar")?;
+        assert_eq!(*bar, self.expected);
+        assert_eq!(self.cache().bar(&bar.bar_type), Some(bar.bar()));
+        assert_eq!(self.clock().timestamp_ns(), bar.ts_init);
+        self.delivery.borrow_mut().live_order.push("CtpBar");
+        let close = Timestamp::from_nanosecond(i128::from(bar.ts_event.as_u64()))?;
+        let standard = self.request_bars(
+            bar.bar_type,
+            Some(close),
+            Some(close),
+            None,
+            Some(self.client),
+            None,
+        )?;
+        let extended = self.request_data(
+            CtpBar::data_type(bar.bar_type),
+            self.client,
+            Some(close),
+            Some(close),
+            None,
+            None,
+        )?;
+        self.requests.extend([(standard, false), (extended, true)]);
+        Ok(())
+    }
+
+    fn on_historical_bars(&mut self, bars: &[Bar]) -> Result<()> {
+        assert_eq!(bars, &[self.expected.bar()]);
+        self.delivery
+            .borrow_mut()
+            .historical_bars
+            .extend_from_slice(bars);
+        Ok(())
+    }
+
+    fn on_historical_data(&mut self, data: &dyn std::any::Any) -> Result<()> {
+        let rows = data
+            .downcast_ref::<Vec<CustomData>>()
+            .context("Expected daily history extensions")?;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.data_type, CtpBar::data_type(self.expected.bar_type));
+        let bar = row
+            .data
+            .as_any()
+            .downcast_ref::<CtpBar>()
+            .context("Expected daily history CtpBar")?;
+        assert_eq!(*bar, self.expected);
+        self.delivery.borrow_mut().historical_extensions.push(*bar);
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> Result<()> {
+        ensure!(
+            response.completed() && response.failure_reason().is_none(),
+            "Incomplete daily history: {:?}",
+            response.failure_reason()
+        );
+        let extended = self
+            .requests
+            .remove(response.correlation_id())
+            .context("Unexpected or duplicate daily history response")?;
+        match (extended, response.response()) {
+            (false, Some(DataResponse::Bars(payload))) => {
+                assert_eq!(payload.client_id, self.client);
+                assert!(payload.data.iter().copied().eq([self.expected.bar()]));
+                assert_eq!(payload.end, Some(self.expected.ts_init));
+            }
+            (true, Some(DataResponse::Data(payload))) => {
+                assert_eq!(payload.client_id, self.client);
+                assert_eq!(payload.data_type, CtpBar::data_type(self.expected.bar_type));
+                assert_eq!(payload.end, Some(self.expected.ts_init));
+            }
+            _ => anyhow::bail!("Unexpected daily history response type"),
+        }
+        self.delivery.borrow_mut().terminal_responses += 1;
+        Ok(())
+    }
+}
+
+fn backtest_daily_consumer(
+    root: &Path,
+    calendar: Arc<TradingCalendar>,
+    instrument: &FuturesContract,
+    expected: CtpBar,
+    stored: CtpBar,
+) -> Result<()> {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig {
+        logging: LoggerConfig::from_spec("stdout=Warn;is_colored=false")?,
+        ..Default::default()
+    })?;
+    engine.add_venue(
+        SimulatedVenueConfig::builder()
+            .venue(instrument.id.venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1000000 CNY")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .build()?,
+    )?;
+    engine.add_instrument(&instrument.clone().into())?;
+    let client = ClientId::from(REPLAY_CLIENT);
+    let source = Arc::new(StoreHistory::new(root.to_path_buf(), calendar.clone()));
+    let (replay, _) = CtpReplayDataClient::new(
+        client,
+        vec![instrument.clone()],
+        calendar,
+        engine.kernel().clock.clone(),
+    )?;
+    engine.kernel().data_engine.borrow_mut().register_client(
+        DataClientAdapter::new(
+            client,
+            None,
+            false,
+            false,
+            Box::new(replay.with_history_source(source)),
+        ),
+        None,
+    );
+    let delivery = Rc::new(RefCell::new(DailyDelivery::default()));
+    engine.add_actor(DailyProbe {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some("DAILY-STORE-001".into()),
+            ..Default::default()
+        }),
+        client,
+        expected,
+        requests: HashMap::new(),
+        delivery: delivery.clone(),
+    })?;
+    engine.add_data(stored.into_backtest_data().into(), Some(client), true, true)?;
+    engine.run(
+        Some(expected.ts_event),
+        Some((expected.ts_init.as_u64() + SECOND).into()),
+        None,
+        false,
+    )?;
+    let delivery = delivery.borrow();
+    assert_eq!(delivery.live_order, ["Bar", "CtpBar"]);
+    assert_eq!(delivery.historical_bars, [expected.bar()]);
+    assert_eq!(delivery.historical_extensions, [expected]);
+    assert_eq!(delivery.terminal_responses, 2);
+    drop(delivery);
+    engine.dispose();
+    Ok(())
+}
+
+#[test]
+fn complete_business_day_tick_to_daily_store_and_backtest_consumer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = root.path().join("native");
+    let destination = root.path().join("aggregated");
+    let calendar = support::calendar();
+    let (instrument, _) = support::instruments();
+    let close = daily_ts(DAILY_CLOSE)?;
+    let kind = daily(support::kind(&instrument));
+    let rows = record_daily_ticks(&native, calendar.clone(), &instrument, &DAILY_ROWS)?;
+    assert!(
+        Store::open(&native)?
+            .ctp_bars(kind, close, close, UnixNanos::from(u64::MAX))?
+            .is_empty()
+    );
+    let output = root.path().join("daily.json");
+    let report = reconcile(
+        &native,
+        &calendar,
+        Scope {
+            trading_day: Some(DAILY_DAY.parse()?),
+            ..Default::default()
+        },
+        daily_reference(&instrument, rows, true)?,
+        &output,
+    )?;
+    assert!(report.is_complete(), "{report:?}");
+    let result = aggregate(&destination, calendar.clone(), &output, &[kind])?;
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        (result[0].generated, result[0].inserted, result[0].updated),
+        (1, 1, 0),
+        "{result:?}"
+    );
+    assert!(result[0].missing_windows.is_empty(), "{result:?}");
+
+    // Explicit independent economic expectations: 2+3 night, 4+2+3 day.
+    let expected = CtpBar::new(
+        Bar::new(
+            kind,
+            Price::from("3100"),
+            Price::from("3140"),
+            Price::from("3070"),
+            Price::from("3110"),
+            Quantity::from(14),
+            close,
+            (close.as_u64() + 2 * SECOND).into(),
+        ),
+        Quantity::from(1057),
+    )?;
+    let history = StoreHistory::new(destination.clone(), calendar.clone());
+    let query = BarHistoryQuery {
+        bar_type: kind,
+        start: Some(close),
+        end: close,
+        limit: None,
+        available_at: expected.ts_init,
+    };
+    let standard = history.bars(query)?;
+    let extended = history.ctp_bars(query)?;
+    assert_eq!(standard.incomplete, None);
+    assert_eq!(extended.incomplete, None);
+    assert_eq!(standard.bars, [expected.bar()]);
+    assert_eq!(extended.bars, [expected]);
+    let invisible = BarHistoryQuery {
+        available_at: close,
+        ..query
+    };
+    let early = history.ctp_bars(invisible)?;
+    assert!(early.bars.is_empty());
+    assert!(early.incomplete.is_some());
+    let repeat = aggregate(&destination, calendar.clone(), &output, &[kind])?;
+    assert_eq!((repeat[0].inserted, repeat[0].updated), (0, 0));
+    backtest_daily_consumer(
+        &destination,
+        calendar,
+        &instrument,
+        expected,
+        extended.bars[0],
+    )
+}
+
+#[test]
+fn incomplete_business_day_never_publishes_daily_bar() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = root.path().join("native");
+    let calendar = support::calendar();
+    let (instrument, _) = support::instruments();
+    let close = daily_ts(DAILY_CLOSE)?;
+    let kind = daily(support::kind(&instrument));
+    // Deliberately omit the entire final continuous phase, even though all
+    // earlier native/reference snapshots match.
+    let rows = record_daily_ticks(&native, calendar.clone(), &instrument, &DAILY_ROWS[..11])?;
+    let scope = Scope {
+        trading_day: Some(DAILY_DAY.parse()?),
+        ..Default::default()
+    };
+
+    let unverified = root.path().join("unverified.json");
+    let report = reconcile(
+        &native,
+        &calendar,
+        scope.clone(),
+        daily_reference(&instrument, rows.clone(), false)?,
+        &unverified,
+    )?;
+    assert!(!report.is_complete());
+    assert!(!unverified.exists());
+
+    // A verified night-only interval is valid for its own scope, but must
+    // not establish coverage of the daily window.
+    let partial = root.path().join("night-only.json");
+    let night = Scope {
+        session: Some((DAILY_OPEN.parse()?, "2026-10-09T23:00:00+08:00".parse()?)),
+        ..scope.clone()
+    };
+    let report = reconcile(
+        &native,
+        &calendar,
+        night,
+        daily_reference(&instrument, rows.clone(), true)?,
+        &partial,
+    )?;
+    assert!(report.is_complete(), "{report:?}");
+    let partial_destination = root.path().join("partial-aggregated");
+    let partial_result = aggregate(&partial_destination, calendar.clone(), &partial, &[kind])?;
+    assert_eq!(
+        (partial_result[0].generated, partial_result[0].inserted),
+        (0, 0)
+    );
+
+    // Even with an interval-level reference declaration of completeness,
+    // the replay producer must reject an unobserved final trading phase.
+    let missing_phase = root.path().join("missing-phase.json");
+    let report = reconcile(
+        &native,
+        &calendar,
+        scope,
+        daily_reference(&instrument, rows, true)?,
+        &missing_phase,
+    )?;
+    assert!(report.is_complete(), "{report:?}");
+    let destination = root.path().join("uncovered-aggregated");
+    let result = aggregate(&destination, calendar.clone(), &missing_phase, &[kind])?;
+    assert_eq!((result[0].generated, result[0].inserted), (0, 0));
+    assert_eq!(result[0].missing_windows, [close]);
+    let query = BarHistoryQuery {
+        bar_type: kind,
+        start: Some(close),
+        end: close,
+        limit: None,
+        available_at: (close.as_u64() + 2 * SECOND).into(),
+    };
+    for destination in [partial_destination, destination] {
+        let history = StoreHistory::new(destination, calendar.clone());
+        let standard = history.bars(query)?;
+        let extended = history.ctp_bars(query)?;
+        assert!(standard.bars.is_empty() && standard.incomplete.is_some());
+        assert!(extended.bars.is_empty() && extended.incomplete.is_some());
+    }
+    Ok(())
 }
 
 fn recording_run(state: &Path, client: ClientId) -> Result<PathBuf> {
