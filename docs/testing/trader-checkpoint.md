@@ -51,7 +51,7 @@
 
 ### ctp-md-store 阶段 1：独立录制和盘中分钟 Bar
 
-[录制与封口、断线和恢复](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/trader-checkpoint.md#L1444-L1457)。
+[录制与封口、断线和恢复](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/trader-checkpoint.md#L1444-L1457)。 后续 [Recorder 合约版本回归](data-acceptance.md#recorder-合约版本回归2026-12-24) 验证跨次录制保留独立初始化时刻的合约定义及同版本冲突检查。
 
 ### ctp-md-store 阶段 2：Live 预热和 Backtest
 

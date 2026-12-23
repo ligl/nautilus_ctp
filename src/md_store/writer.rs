@@ -173,7 +173,8 @@ impl Recording {
 
     pub fn instruments(&mut self, definitions: Vec<InstrumentAny>) -> Result<()> {
         let mut ids = Vec::with_capacity(definitions.len());
-        let mut updates = Vec::new();
+        let mut updates = BTreeMap::new();
+        let mut products = BTreeMap::new();
         for definition in definitions {
             let id = definition.id();
             let InstrumentAny::FuturesContract(futures) = &definition else {
@@ -188,23 +189,37 @@ impl Recording {
                 "No calendar product for {id}"
             );
             ids.push(id);
-            self.products.insert(id, (exchange, product));
+            products.insert(id, (exchange, product));
+            let at = definition.ts_init();
+            let key = (id, at);
             let existing = self.store.catalog.query_instruments_filtered(
                 Some(&[id.to_string()]),
-                Some(definition.ts_init()),
-                Some(definition.ts_init()),
+                Some(at),
+                Some(at),
             )?;
-            if let Some(same_time) = existing.first() {
+            // Nautilus may return the latest preceding definition when no
+            // version exists at the requested time. Only an exact identity
+            // and initialization timestamp can establish a duplicate.
+            let mut recorded = false;
+            for same_time in existing
+                .iter()
+                .filter(|item| item.id() == id && item.ts_init() == at)
+                .chain(updates.get(&key))
+            {
                 ensure!(
                     serde_json::to_value(same_time)? == serde_json::to_value(&definition)?,
-                    "Conflicting definitions for {id} at {}",
-                    definition.ts_init()
+                    "Conflicting definitions for {id} at {at}",
                 );
-            } else {
-                updates.push(definition);
+                recorded = true;
+            }
+            if !recorded {
+                updates.insert(key, definition);
             }
         }
-        self.store.catalog.write_instruments(updates)?;
+        self.store
+            .catalog
+            .write_instruments(updates.into_values().collect())?;
+        self.products.extend(products);
         event(&mut self.events, RunEvent::Instruments { ids })
     }
 
@@ -444,4 +459,155 @@ fn last_bar(store: &mut Store, kind: BarType) -> Result<Option<(CtpBar, UnixNano
         }
     }
     Ok(latest.map(|bar| (bar, latest_init)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instruments::{CtpInstrument, parse_shfe_future};
+
+    const FIRST: u64 = 1_791_550_800_000_000_000;
+    const SECOND: u64 = FIRST + 10_000_000_000;
+    const THIRD: u64 = SECOND + 10_000_000_000;
+
+    fn calendar() -> Result<Arc<TradingCalendar>> {
+        Ok(Arc::new(TradingCalendar::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/trading-calendar"),
+        )?))
+    }
+
+    fn definition(at: u64, multiplier: i32) -> Result<InstrumentAny> {
+        Ok(parse_shfe_future(
+            CtpInstrument {
+                instrument_id: "rb2701",
+                exchange_id: "SHFE",
+                product_id: "rb",
+                product_class: "1",
+                delivery_year: 2027,
+                delivery_month: 1,
+                open_date: "20260102",
+                expire_date: "20270115",
+                volume_multiple: multiplier,
+                price_tick: "1".parse()?,
+            },
+            at.into(),
+            at.into(),
+        )?
+        .into())
+    }
+
+    fn assert_versions(root: &Path, expected: &[InstrumentAny]) -> Result<()> {
+        let actual = Store::open(root)?.catalog.query_instruments(None)?;
+        assert_eq!(
+            serde_json::to_value(actual)?,
+            serde_json::to_value(expected)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_instrument_versions_survive_restart_and_as_of_read() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let calendar = calendar()?;
+        let first = definition(FIRST, 10)?;
+        let second = definition(SECOND, 10)?;
+        let third = definition(THIRD, 20)?;
+        let mut recording = Recording::start(root.path(), calendar.clone())?;
+        recording.instruments(vec![first.clone()])?;
+        recording.finish(true)?;
+        assert_versions(root.path(), std::slice::from_ref(&first))?;
+
+        let mut recording = Recording::start(root.path(), calendar)?;
+        recording.instruments(vec![first.clone()])?; // exact repeat
+        recording.instruments(vec![second.clone()])?; // unchanged market facts, new timestamp
+        recording.instruments(vec![third.clone()])?; // changed market facts, new timestamp
+        recording.finish(true)?;
+        assert_versions(root.path(), &[first.clone(), second.clone(), third])?;
+
+        let store = Store::open(root.path())?;
+        let ids = [first.id().to_string()];
+        let before = UnixNanos::from(FIRST - 1);
+        assert!(
+            store
+                .catalog
+                .query_instruments_filtered(Some(&ids), Some(before), Some(before))?
+                .is_empty()
+        );
+        let between = UnixNanos::from(SECOND + 1);
+        let as_of = store.catalog.query_instruments_filtered(
+            Some(&ids),
+            Some(between),
+            Some(between),
+        )?;
+        assert_eq!(serde_json::to_value(as_of)?, serde_json::to_value([second])?);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_same_time_conflict_does_not_replace_definition() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let calendar = calendar()?;
+        let first = definition(FIRST, 10)?;
+        let mut recording = Recording::start(root.path(), calendar.clone())?;
+        recording.instruments(vec![first.clone()])?;
+        recording.finish(true)?;
+
+        let mut recording = Recording::start(root.path(), calendar)?;
+        let error = recording
+            .instruments(vec![definition(FIRST, 20)?])
+            .unwrap_err();
+        assert!(error.to_string().contains("Conflicting definitions"));
+        assert!(recording.products.is_empty());
+        recording.finish(false)?;
+        assert_versions(root.path(), &[first])
+    }
+
+    #[test]
+    fn all_persisted_same_time_rows_must_agree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = definition(FIRST, 10)?;
+        let conflict = definition(FIRST, 20)?;
+        let mut recording = Recording::start(root.path(), calendar()?)?;
+        // A Catalog prepared outside the recorder can contain repeated
+        // timestamps. The first matching row is not sufficient evidence.
+        recording
+            .store
+            .catalog
+            .write_instruments(vec![first.clone(), conflict.clone()])?;
+        let error = recording
+            .instruments(vec![first.clone()])
+            .unwrap_err();
+        assert!(error.to_string().contains("Conflicting definitions"));
+        assert!(recording.products.is_empty());
+        recording.finish(false)?;
+        assert_versions(root.path(), &[first, conflict])
+    }
+
+    #[test]
+    fn identical_same_time_definitions_in_batch_are_idempotent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = definition(FIRST, 10)?;
+        let second = definition(SECOND, 10)?;
+        let mut recording = Recording::start(root.path(), calendar()?)?;
+        recording.instruments(vec![first.clone(), first.clone(), second.clone()])?;
+        recording.finish(true)?;
+        assert_versions(root.path(), &[first, second])
+    }
+
+    #[test]
+    fn conflicting_same_time_definitions_in_batch_fail_before_writing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut recording = Recording::start(root.path(), calendar()?)?;
+        let error = recording
+            .instruments(vec![
+                definition(FIRST, 10)?,
+                definition(SECOND, 10)?,
+                definition(SECOND, 20)?,
+            ])
+            .unwrap_err();
+        assert!(error.to_string().contains("Conflicting definitions"));
+        assert!(recording.products.is_empty());
+        recording.finish(false)?;
+        assert_versions(root.path(), &[])
+    }
 }

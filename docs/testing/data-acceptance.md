@@ -9,6 +9,16 @@
 | 日常数据持久化 | 相同合约及周期的重数、发布时间、最后可见历史、异常退出与缺口；Live/Backtest 同源 | [存储契约](../design/ctp-md-store.md)；[独立用例](../../tools/ctp-md-store/tests)。CtpBar 能往返不代表所有投影的 Parquet 后端或目标历史源覆盖已经验证。 |
 | 原生行情与性能 | 实际多品种、交易阶段、跨日及稀疏样本；独立边界和最终统计；部署负载与尾延迟 | [原始样本索引](history.md)。无输入或无独立基准即标延期；Debug 不与 Release 吞吐对比。 |
 
+## Recorder 合约版本回归（2026-12-24）
+
+锁定 Nautilus 0.71.0 的 Catalog 范围查询在精确时刻无版本时保留此前最新定义。Recorder 写入只允许精确 `InstrumentId + ts_init` 匹配参与幂等与冲突判定；此前回退版本不能阻止新快照。真实临时 Parquet Catalog 的五项回归覆盖：
+
+- 首次与再次独立录制，未变市场属性仍保留新时点，属性变化保留新版本，历史 as-of 读取不变；
+- 已保存的同时间戳冲突、外部 Catalog 多条同时间戳冲突；
+- 同批相同版本幂等，同批冲突在任何写入前拒绝。
+
+Linux x86-64 / Rust 1.100.1，`cargo test --locked --offline --no-default-features --features md-store --lib`：33 项通过、0 失败、0 忽略。该回归不连接柜台，也不验证新的实际行情覆盖。
+
 ## CtpBar 离线实施与验收
 
 - 同一窗口分别验证标准 `Bar` 的 OHLCV 及 `CtpBar` 的持仓量。合法零不是缺数；末条已接纳观察缺有效持仓量时，不能伪造扩展 Bar。标准订阅和自定义订阅共享底层订阅，但 Cache 与消费主题不同。
