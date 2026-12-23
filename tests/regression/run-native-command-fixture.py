@@ -162,6 +162,7 @@ def run_read_only_example(family, env, directory, library):
         assert "fixture-auth" not in result.stdout
         assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
         assert "Fixture Trader entered ReqOrderAction" not in result.stdout
+        assert "Fixture Trader entered ReqSettlementInfoConfirm" not in result.stdout
         return result
 
     def verify_session(result, production_mode, md_attempts):
@@ -262,6 +263,7 @@ def run_read_only_example(family, env, directory, library):
     print("Read-only LiveNode TOML credentials: PASS", flush=True)
     print("Read-only LiveNode front address syntax: PASS", flush=True)
     print("Read-only LiveNode MD front failover: PASS", flush=True)
+    print("Read-only LiveNode zero native order insert/action and settlement confirmation: PASS", flush=True)
     print("Read-only LiveNode example: PASS", flush=True)
 
 

@@ -1374,6 +1374,11 @@ public:
         spi_->OnRspQryTrade(nullptr, nullptr, id, true);
         return 0;
     }
+    int ReqSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField*, int) override {
+        std::puts("Fixture Trader entered ReqSettlementInfoConfirm");
+        std::fflush(stdout);
+        return -1;
+    }
     int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
         std::puts("Fixture Trader entered ReqOrderInsert");
         std::fflush(stdout);
