@@ -3,15 +3,12 @@
 mod bar_observation;
 mod bars;
 mod history;
-pub mod history_source;
 mod book;
 mod publication;
 mod observation;
-mod periods;
 pub mod replay;
 #[cfg_attr(not(feature = "md-store"), allow(dead_code))]
 pub mod recording;
-mod bar_schedule;
 mod trade_ticks;
 
 use std::{
@@ -62,6 +59,7 @@ use rust_decimal::Decimal;
 use tokio::sync::watch;
 
 use crate::{
+    bar_schedule, history_source, periods,
     calendar::ExchangeCalendar,
     common::enums::{CtpExchange, ctp_venue, split_future_id},
     common::{sdk_decimal, parse::{cached_future, same_market_definition}},

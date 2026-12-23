@@ -2,76 +2,30 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType},
-    enums::{BarAggregation, PriceType},
-    identifiers::InstrumentId,
+    data::{Bar, BarType},
     instruments::FuturesContract,
     types::{Price, Quantity},
 };
 
 use crate::{
     calendar::{ExchangeCalendar, TradingPhase},
-    common::enums::{CtpExchange, split_future_id},
 };
 
 use super::{
     observation::{CounterChange, CounterObservation},
-    periods::{CalendarPeriod, CalendarWindow},
+    periods::CalendarWindow,
     bar_schedule::{SECOND, BarSession, BarDayPlan, BarWindow},
     bar_observation::{BarActivity, BarObservation},
 };
 pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
 
-pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
-    let Ok((contract, CtpExchange::Shfe)) = split_future_id(&instrument) else {
-        return false;
-    };
-    let product = contract.trim_end_matches(|c: char| c.is_ascii_digit());
-    ["rb", "hc", "bu"]
-        .iter()
-        .any(|supported| product.eq_ignore_ascii_case(supported))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BarPeriod {
-    Intraday(u64),
-    Calendar(CalendarPeriod),
-}
-
-pub(super) fn period(bar_type: BarType, instrument: InstrumentId) -> Result<BarPeriod> {
-    ensure!(
-        bar_type.instrument_id() == instrument
-            && supports_instrument(instrument)
-            && bar_type.is_standard()
-            && bar_type.is_externally_aggregated(),
-        "CTP requires an external bar for the configured SHFE rb, hc or bu contract"
-    );
-    let spec = bar_type.spec();
-    ensure!(
-        spec.price_type == PriceType::Last
-            && matches!(
-                spec.aggregation,
-                BarAggregation::Minute
-                    | BarAggregation::Hour
-                    | BarAggregation::Day
-                    | BarAggregation::Week
-            ),
-        "CTP requires a MINUTE, HOUR, DAY or WEEK LAST bar"
-    );
-    let checked =
-        BarSpecification::new_checked(spec.step.get(), spec.aggregation, spec.price_type)?;
-    Ok(match checked.aggregation {
-        BarAggregation::Day => BarPeriod::Calendar(CalendarPeriod::Days(checked.step.get())),
-        BarAggregation::Week => BarPeriod::Calendar(CalendarPeriod::Weeks(checked.step.get())),
-        _ => BarPeriod::Intraday(
-            u64::try_from(checked.timedelta().as_nanos()).context("CTP bar duration overflows")?,
-        ),
-    })
-}
+pub(super) use crate::bar_period::{BarPeriod, period};
+#[cfg(test)]
+pub(super) use crate::bar_period::supports_instrument;
 
 /// Publication latency budgets, not a completeness guarantee. The live
 /// default is unchanged. Historical experiments can select other budgets.

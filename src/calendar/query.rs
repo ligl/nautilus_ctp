@@ -11,7 +11,6 @@ use CalendarQueryError::{InvalidDateRange, OutOfCoverage, UnknownProduct};
 type Result<T> = std::result::Result<T, CalendarQueryError>;
 
 impl ExchangeCalendar {
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
     pub(crate) fn trading_days_with_phases(
         &self,
         product: &str,

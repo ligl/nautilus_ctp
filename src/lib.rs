@@ -18,8 +18,15 @@ mod ctp_api;
 mod data;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub use data::replay;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
-pub use data::history_source;
+// The calendar planner belongs to the data contract, not the SDK session.
+#[path = "data/bar_period.rs"]
+mod bar_period;
+#[path = "data/bar_schedule.rs"]
+mod bar_schedule;
+#[path = "data/periods.rs"]
+mod periods;
+#[path = "data/history_source.rs"]
+pub mod history_source;
 #[cfg(all(feature = "md-store", any(feature = "openctp", feature = "ctp")))]
 pub(crate) use data::recording;
 #[cfg(any(feature = "openctp", feature = "ctp"))]

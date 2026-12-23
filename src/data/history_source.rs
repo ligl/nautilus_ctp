@@ -8,14 +8,13 @@ use nautilus_core::UnixNanos;
 use nautilus_model::data::{Bar, BarType};
 use nautilus_model::instruments::FuturesContract;
 
-use crate::{
-    calendar::{ExchangeCalendar, TradingSession},
-    market_data::CtpBar,
-};
+use crate::{calendar::ExchangeCalendar, market_data::CtpBar};
 
+use super::bar_period::{BarPeriod, period};
 use super::bar_schedule::{BarDayPlan, MINUTE};
-use super::bars::{BarPeriod, period};
 use super::periods::CalendarWindow;
+#[cfg(any(feature = "ctp", feature = "openctp"))]
+use crate::calendar::TradingSession;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BarHistoryQuery {
@@ -105,6 +104,7 @@ pub fn bar_window_ends(
 }
 
 /// Projects a source coordinate onto its intraday window label.
+#[cfg(any(feature = "ctp", feature = "openctp"))]
 pub fn intraday_bar_end_at(
     kind: BarType,
     phases: &[TradingSession],
@@ -167,4 +167,86 @@ pub fn first_missing_minute(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        calendar::TradingCalendar,
+        common::enums::CtpExchange,
+        instruments::{CtpInstrument, parse_shfe_future},
+    };
+    use std::path::Path;
+
+    fn at(iso: &str) -> UnixNanos {
+        let timestamp: jiff::Timestamp = iso.parse().unwrap();
+        UnixNanos::from(u64::try_from(timestamp.as_nanosecond()).unwrap())
+    }
+
+    fn instrument() -> FuturesContract {
+        parse_shfe_future(
+            CtpInstrument {
+                instrument_id: "rb2701",
+                exchange_id: "SHFE",
+                product_id: "rb",
+                product_class: "1",
+                delivery_year: 2027,
+                delivery_month: 1,
+                open_date: "20260102",
+                expire_date: "20270115",
+                volume_multiple: 10,
+                price_tick: "1".parse().unwrap(),
+            },
+            0.into(),
+            0.into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn planned_minute_and_daily_windows_use_the_same_business_day_without_sdk() {
+        let calendar = TradingCalendar::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/trading-calendar"),
+        )
+        .unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = Date::new(2026, 10, 12).unwrap();
+        let minute: BarType = format!("{}-1-MINUTE-LAST-EXTERNAL", instrument.id)
+            .parse()
+            .unwrap();
+        let daily: BarType = format!("{}-1-DAY-LAST-EXTERNAL", instrument.id)
+            .parse()
+            .unwrap();
+        let first = at("2026-10-09T13:01:00Z");
+        let last = at("2026-10-12T07:00:00Z");
+        let minute_windows = bar_windows_for_day(exchange, &instrument, minute, day).unwrap();
+        assert_eq!(minute_windows.len(), 345);
+        assert_eq!(minute_windows.first().unwrap().1, first);
+        assert_eq!(minute_windows.last().unwrap().1, last);
+        assert_eq!(
+            minute_windows.first().unwrap().0,
+            at("2026-10-09T12:59:00Z")
+        );
+        let ends = bar_window_ends(exchange, &instrument, minute, first, last).unwrap();
+        assert_eq!(
+            ends,
+            minute_windows
+                .iter()
+                .map(|(_, end)| *end)
+                .collect::<Vec<_>>()
+        );
+        assert!(ends.contains(&at("2026-10-12T02:15:00Z")));
+        assert!(ends.contains(&at("2026-10-12T02:31:00Z")));
+        assert!(!ends.contains(&at("2026-10-12T02:16:00Z")));
+        assert_eq!(
+            bar_window_ends(exchange, &instrument, daily, first, last).unwrap(),
+            vec![last]
+        );
+        assert_eq!(
+            bar_windows_for_day(exchange, &instrument, daily, day).unwrap(),
+            vec![(at("2026-10-09T12:59:00Z"), last)]
+        );
+    }
 }

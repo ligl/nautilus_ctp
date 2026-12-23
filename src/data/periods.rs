@@ -7,6 +7,7 @@ use nautilus_model::instruments::FuturesContract;
 
 use crate::calendar::ExchangeCalendar;
 
+#[cfg(any(feature = "ctp", feature = "openctp"))]
 use super::bar_schedule::{BarSession, BarWindow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,10 +17,13 @@ pub(super) enum CalendarPeriod {
 }
 
 pub(super) struct CalendarWindow {
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     first_day: Date,
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     last_day: Date,
     start: u64,
     end: u64,
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     segments: Vec<PeriodSegment>,
 }
 
@@ -27,6 +31,7 @@ struct PeriodSegment {
     source_start: u64,
     start: u64,
     end: u64,
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     elapsed: u64,
 }
 
@@ -71,6 +76,7 @@ impl CalendarWindow {
                     source_start: phase.start.as_u64(),
                     start,
                     end: close,
+                    #[cfg(any(feature = "ctp", feature = "openctp"))]
                     elapsed: 0,
                 });
             }
@@ -82,7 +88,8 @@ impl CalendarWindow {
         segments.sort_unstable_by_key(|segment| segment.source_start);
         let mut elapsed = 0_u64;
         for segment in &mut segments {
-            segment.elapsed = elapsed;
+            #[cfg(any(feature = "ctp", feature = "openctp"))]
+            { segment.elapsed = elapsed; }
             elapsed = elapsed
                 .checked_add(segment.end - segment.start)
                 .context("CTP calendar window duration overflows")?;
@@ -93,14 +100,18 @@ impl CalendarWindow {
             .start;
         let end = segments.last().unwrap().end;
         Ok(Self {
+            #[cfg(any(feature = "ctp", feature = "openctp"))]
             first_day,
+            #[cfg(any(feature = "ctp", feature = "openctp"))]
             last_day,
             start,
             end,
+            #[cfg(any(feature = "ctp", feature = "openctp"))]
             segments,
         })
     }
 
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     pub(super) fn contains(&self, day: Date) -> bool {
         (self.first_day..=self.last_day).contains(&day)
     }
@@ -113,6 +124,7 @@ impl CalendarWindow {
         self.start
     }
 
+    #[cfg(any(feature = "ctp", feature = "openctp"))]
     pub(super) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
         let index = self
             .segments
