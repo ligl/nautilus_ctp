@@ -1,0 +1,90 @@
+//! Isolated native send admission and physical inventory availability.
+
+use anyhow::{Context, Result, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{identifiers::InstrumentId, types::Quantity};
+use crate::ctp_api::{CtpOrderSide, InvestorRow, Offset, OrderSnapshot, TraderSession};
+use super::TraderWorker;
+use super::super::inventory::{PhysicalInventory, closing_side};
+
+impl TraderWorker {
+    pub(in crate::execution) fn ready(&self) -> bool { self.baseline_day.is_some() }
+
+    pub(in crate::execution) fn consumes_private(&self, epoch: u64) -> bool {
+        self.ready() || (self.physical.is_none() && self.execution_routes.is_active(epoch))
+    }
+
+    /// Isolated send admission, independent of restored order ownership.
+    /// Native coverage seeds the OrderRef allocator; Core owns history.
+    pub(in crate::execution) fn install_routes(&mut self, session: &mut TraderSession,
+        coverage: &crate::ctp_api::ExecutionCoverage, unknown_fee: bool,
+        instruments: Vec<InstrumentId>, inventory: Option<PhysicalInventory>) -> Result<()> {
+        ensure!(!self.ready() && self.local_orders.is_empty() && self.attempts.is_empty()
+            && self.pending_local == 0, "CTP native routes already installed or contaminated");
+        coverage.ensure_current()?;
+        session.seed_order_refs(coverage)?;
+        coverage.ensure_current()?;
+        self.physical.as_mut().context("CTP execution is read-only")?.install(inventory, instruments);
+        self.unknown_fee = unknown_fee;
+        self.baseline_day = Some(coverage.login_trading_day.clone());
+        self.publish_availability()
+    }
+
+    pub(in crate::execution) fn invalidate_availability(&mut self) -> Result<()> {
+        self.baseline_day = None;
+        if let Some(physical) = &mut self.physical {
+            physical.invalidate();
+        }
+        self.publish_availability()
+    }
+
+    pub(in crate::execution) fn suspend_inventory(&mut self) -> Result<()> {
+        self.physical.as_mut().context("Missing CTP physical availability")?.invalidate();
+        self.publish_availability()
+    }
+
+    pub(in crate::execution) fn publish_availability(&mut self) -> Result<()> {
+        let Some(physical) = &mut self.physical else { return Ok(()); };
+        let result = physical.publish(self.baseline_day.as_deref(), self.pending_local == 0);
+        if result.is_err() {
+            self.baseline_day = None;
+        }
+        result
+    }
+
+    /// A snapshot cannot be rebased over an unresolved local submit,
+    /// cancel attempt, delayed fill, or held trade. No query is an ACK.
+    pub(in crate::execution) fn needs_physical_refresh(&self) -> bool {
+        self.ready() && self.physical.as_ref().is_some_and(|physical| !physical.is_valid()) && self.pending_local == 0
+            && self.local_orders.can_rebase()
+    }
+
+    /// Rebase only the covered physical directions. All tracked cumulative
+    /// executions must already be delivered, and every active local
+    /// commitment must occur in the same native order observation.
+    /// Retain the old contract scope so previously published rows can be
+    /// explicitly revalidated, including zero positions after a close.
+    pub(in crate::execution) fn install_physical_refresh(&mut self, day: &str,
+        rows: &[InvestorRow<OrderSnapshot>], rows_physical: &[crate::close::CloseInventory],
+        observed: UnixNanos) -> Result<()> {
+        ensure!(self.needs_physical_refresh() && self.baseline_day.as_deref() == Some(day),
+            "CTP physical rebase has unresolved native activity or stale day");
+        self.local_orders.verify_physical_refresh(day, rows, observed, self.emitter.account_id())?;
+        self.physical.as_mut().context("Missing CTP physical availability")?.rebase(rows_physical)?;
+        self.publish_availability()
+    }
+
+    /// Physical admission reads the same incremental inventory as publication.
+    /// No history scan. Unknown day or unassociated callback blocks sending.
+    pub(in crate::execution) fn native_close_available(&self, instrument: InstrumentId, day: &str,
+        side: CtpOrderSide, offset: Offset) -> Result<Quantity> {
+        ensure!(self.baseline_day.as_deref() == Some(day)
+            && self.pending_local == 0, "CTP physical inventory is not covered");
+        self.physical.as_ref().context("Missing CTP physical availability")?.available(instrument, closing_side(side), offset)
+    }
+
+    pub(in crate::execution) fn report_refresh_safe(&self, epoch: u64) -> bool {
+        self.execution_routes.physical_refresh_safe(epoch, &self.attempts)
+    }
+
+}

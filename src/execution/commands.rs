@@ -27,6 +27,36 @@ use super::{native_facts::{self, order_id}, reports};
 const MAX_LOCAL_ATTEMPTS: usize = 8192;
 const MAX_REPORT_ATTEMPTS: usize = 8192;
 
+/// Native cancellation needs only the validated command attribution and
+/// optional venue selector. Core route and parameter checks happen before
+/// admission; the command ID is retained for every definite-unsent outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CancelIntent {
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) strategy_id: StrategyId,
+    pub(super) instrument_id: InstrumentId,
+    pub(super) venue_order_id: Option<VenueOrderId>,
+    pub(super) command_id: UUID4,
+}
+
+impl From<&CancelOrder> for CancelIntent {
+    fn from(command: &CancelOrder) -> Self {
+        Self {
+            client_order_id: command.client_order_id,
+            strategy_id: command.strategy_id,
+            instrument_id: command.instrument_id,
+            venue_order_id: command.venue_order_id,
+            command_id: command.command_id,
+        }
+    }
+}
+
+impl From<CancelOrder> for CancelIntent {
+    fn from(command: CancelOrder) -> Self {
+        Self::from(&command)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CancelCorrelation {
     pub client_order_id: ClientOrderId,
@@ -37,7 +67,7 @@ pub(super) struct CancelCorrelation {
 }
 
 impl CancelCorrelation {
-    pub(super) fn new(cmd: &CancelOrder, venue: VenueOrderId) -> Self {
+    pub(super) fn new(cmd: &CancelIntent, venue: VenueOrderId) -> Self {
         Self { client_order_id: cmd.client_order_id, strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id, venue, command_id: cmd.command_id }
     }
@@ -631,6 +661,10 @@ pub(super) fn deny_submit(emitter: &ExecutionEventEmitter, context: &OrderContex
 }
 
 pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, reason: &str) -> Result<()> {
+    deny_cancel_intent(emitter, &CancelIntent::from(cmd), reason)
+}
+
+pub(super) fn deny_cancel_intent(emitter: &ExecutionEventEmitter, cmd: &CancelIntent, reason: &str) -> Result<()> {
     let at = now();
     let mut event = OrderCancelDenied::new(emitter.trader_id(), cmd.strategy_id, cmd.instrument_id,
         cmd.client_order_id, reason.into(), UUID4::new(), at, at, cmd.venue_order_id, Some(emitter.account_id()));

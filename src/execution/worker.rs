@@ -1,5 +1,7 @@
 //! Trader recovery with a separate SDK handle and callback queue per generation.
 
+mod availability;
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -12,7 +14,7 @@ use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{In
 use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, commands::{self, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reports};
+use super::{account::{self, AccountProjection}, commands::{self, CancelIntent, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reports};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -36,27 +38,33 @@ impl<T> From<T> for Observation<T> {
     }
 }
 
-/// Keep the ordinary one-order cancellation inline. A real batch retains
-/// its existing owned Vec and a single bounded worker queue reservation.
+/// Keep one validated cancellation inline. A real batch retains its
+/// original owned Vec and a single bounded worker queue reservation; map
+/// each member to the admitted native intent lazily, without another allocation.
 pub(super) enum CancelCommands {
-    One(CancelOrder),
+    One(CancelIntent),
     Batch(Vec<CancelOrder>),
 }
 
 impl CancelCommands {
-    pub(super) fn as_slice(&self) -> &[CancelOrder] {
-        match self {
-            Self::One(command) => std::slice::from_ref(command),
-            Self::Batch(commands) => commands,
-        }
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Batch(commands) if commands.is_empty())
     }
 
-    fn into_iter(self) -> impl Iterator<Item = CancelOrder> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = CancelIntent> + '_ {
+        let (one, batch) = match self {
+            Self::One(command) => (Some(*command), &[][..]),
+            Self::Batch(commands) => (None, commands.as_slice()),
+        };
+        one.into_iter().chain(batch.iter().map(CancelIntent::from))
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = CancelIntent> {
         let (one, batch) = match self {
             Self::One(command) => (Some(command), Vec::new()),
             Self::Batch(commands) => (None, commands),
         };
-        one.into_iter().chain(batch)
+        one.into_iter().chain(batch.into_iter().map(CancelIntent::from))
     }
 }
 
@@ -345,7 +353,7 @@ impl TraderWorker {
             WorkerRequest::SubmitList { prepared, .. } =>
                 commands::attempt_all(prepared, |leg| commands::deny_submit(&self.emitter, &leg.context, reason)),
             WorkerRequest::Cancel { commands, .. } =>
-                commands::attempt_all(commands.into_iter(), |command| commands::deny_cancel(&self.emitter, &command, reason)),
+                commands::attempt_all(commands.into_iter(), |command| commands::deny_cancel_intent(&self.emitter, &command, reason)),
             _ => Ok(()), // Dropping response channels fails unconsumed queries.
         }).await
     }
@@ -600,14 +608,14 @@ impl TraderWorker {
                                 {
                                     self.cancel(session, epoch, command)
                                 } else {
-                                    commands::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")
+                                    commands::deny_cancel_intent(&self.emitter, &command, "CTP execution unavailable before send")
                                 };
                                 if let Err(error) = result {
                                     // A send/hand-off failure is not a terminal
                                     // result for that member. Never retry it.
                                     // Remaining members have not reached SDK.
                                     if let Err(denied) = commands::attempt_all(commands, |pending|
-                                        commands::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send")) {
+                                        commands::deny_cancel_intent(&self.emitter, &pending, "CTP cancellation batch interrupted before send")) {
                                         log::warn!("CTP interrupted cancellation denial failed: {denied:#}");
                                     }
                                     return Err(error);
@@ -792,15 +800,29 @@ mod tests {
             "rb2701-XSGE.CTP".parse().unwrap(), id.into(),
             None, UUID4::new(), UnixNanos::default(), None, None,
         );
-        let first = make("O-1");
+        let mut first = make("O-1");
+        first.venue_order_id = Some("VENUE-1".into());
         let second = make("O-2");
-        let one = CancelCommands::One(first.clone());
-        assert_eq!(one.as_slice(), std::slice::from_ref(&first));
-        assert!(one.into_iter().eq(std::iter::once(first.clone())));
+        let expected = |command: &CancelOrder| CancelIntent {
+            client_order_id: command.client_order_id,
+            strategy_id: command.strategy_id,
+            instrument_id: command.instrument_id,
+            venue_order_id: command.venue_order_id,
+            command_id: command.command_id,
+        };
+        assert!(std::mem::size_of::<CancelIntent>() < std::mem::size_of::<CancelOrder>());
+        let one = CancelCommands::One(first.clone().into());
+        assert!(!one.is_empty());
+        assert!(one.iter().eq(std::iter::once(expected(&first))));
+        assert!(one.into_iter().eq(std::iter::once(expected(&first))));
         let batch = CancelCommands::Batch(vec![first.clone(), second.clone()]);
-        assert_eq!(batch.as_slice(), &[first.clone(), second.clone()]);
-        assert!(batch.into_iter().eq([first, second]));
-        assert!(CancelCommands::Batch(Vec::new()).into_iter().next().is_none());
+        let CancelCommands::Batch(commands) = &batch else { unreachable!() };
+        assert_eq!(commands.as_slice(), &[first.clone(), second.clone()]);
+        assert!(batch.iter().eq([expected(&first), expected(&second)]));
+        assert!(batch.into_iter().eq([expected(&first), expected(&second)]));
+        let empty = CancelCommands::Batch(Vec::new());
+        assert!(empty.is_empty());
+        assert!(empty.into_iter().next().is_none());
     }
 
     #[tokio::test]
@@ -891,7 +913,7 @@ mod tests {
         check()?; // An inactive read-only report route is legal.
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), AccountId::from("CTP-TEST"),
             Venue::from("CTP"), nautilus_core::UnixNanos::default(), None);
-        routes.activate(1, &generation, &evidence, &Cache::default(), &mass, &[], &[], true)?;
+        routes.activate(crate::execution::routing::RouteActivation { generation: 1, current: &generation, evidence: &evidence }, &Cache::default(), &mass, &[], &[], true)?;
         check()?;
         generation.store(2, Ordering::Release);
         assert!(check().is_err());

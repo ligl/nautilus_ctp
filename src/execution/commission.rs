@@ -67,15 +67,14 @@ fn from_amount(amount: Decimal, observed: u64, executed: UnixNanos)
 /// exception for unknown commission cannot enter this API.
 pub(super) fn report_fee(
     original: Option<Money>, rates: Option<&CommissionRateObservations>, definition: &InstrumentAny,
-    day: &str, allocation: CommissionAllocation, price: Price, at: UnixNanos,
-    trade: TradeId,
+    day: &str, allocation: CommissionAllocation, trade: &super::native_facts::ValidatedTrade<'_>,
 ) -> Result<Money> {
     let observation = resolve(original, || from_rate(
         rates.context("CTP new historical/external fill has no proven original commission")?,
-        definition, day, allocation, price, at))?;
+        definition, day, allocation, trade.price, trade.at))?;
     if let Some(observed) = observation.rate_received {
         // FillReport has no info field. Correlate with reported ctp_rates.
-        log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
+        log::info!("CTP trade {} commission_source=calculated_from_rate rate_received_at_ns={observed}", trade.id);
     }
     observation.fee.context("CTP report commission unknown")
 }
