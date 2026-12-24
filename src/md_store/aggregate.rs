@@ -26,12 +26,11 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{BarType, Data},
     identifiers::ClientId,
-    instruments::{Instrument, InstrumentAny},
 };
 use serde::Serialize;
 
 use super::{
-    Store, publish,
+    Store, instrument_versions, publish,
     tick_file::{Tick, TickFile},
     validate_bar_type,
 };
@@ -99,20 +98,7 @@ pub fn aggregate(
     let _writer = publish::write_lock(&store.state)?;
     publish::recover(&store)?;
     publish::clean_staging(&store.state)?;
-    let definition: InstrumentAny = file.instrument.into();
-    let definitions = store.catalog.query_instruments_filtered(
-        Some(&[id.to_string()]),
-        Some(Instrument::ts_init(&definition)),
-        Some(Instrument::ts_init(&definition)),
-    )?;
-    if let Some(current) = definitions.first() {
-        ensure!(
-            serde_json::to_value(current)? == serde_json::to_value(&definition)?,
-            "Conflicting futures definition for {id}"
-        );
-    } else {
-        store.catalog.write_instruments(vec![definition])?;
-    }
+    instrument_versions::write_versions(&store.catalog, vec![file.instrument.into()])?;
     let mut results = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         let previous = store.ctp_bars(kind, file.start, file.end, UnixNanos::from(u64::MAX))?;

@@ -8,9 +8,12 @@
 
 | 提交及范围 | 实际结果 | 证据限制 |
 | --- | --- | --- |
+| 本提交（基线 `aca7ea08`）Recorder / Aggregate 共用合约版本写入 | 基线新增聚合测试复现 `Conflicting futures definition for rb2701-XSGE.CTP`；修复后无 SDK 常规/高精度各 33、CTP/OpenCTP 库各 536（各 21 项原定忽略）、CTP/OpenCTP/CTP 高精度 `ctp-md-store --test reconcile` 各 4 项通过，零失败 | 临时真实 Parquet：旧版本保留、新版本入库、重复写文件字节不变、冲突不发布 Bar、并发的同版本冲突中仅一方成功。Debug，`--locked --offline`，`RUSTFLAGS=-D warnings`；无柜台、完整原生夹具或 Release 验证。 |
 | [`9aacd66b`](https://github.com/ligl/nautilus_ctp/commit/9aacd66bdba394198ebbb099cf4c7b99e7fdecbf) SDK 无关历史窗口规划及 CtpBar 消费接入 | 原厂 CTP / OpenCTP 各 531 项库测试通过，21 项原定忽略 | 库回归，不是全量项目驱动；计划覆盖不等于已发生的行情。 |
 | [`b36768c4`](https://github.com/ligl/nautilus_ctp/commit/b36768c48ac2b4efbd4afcd1c243a696c3634cd5) Recorder 合约版本 | 无 SDK `md-store` 库 33 项通过，0 忽略；CTP / OpenCTP 各 536 项库测试通过，21 项原定忽略；Recorder 高精度新增回归 5/5 | 临时真实 Parquet Catalog 的独立录制/重启、幂等和冲突回归；未重跑完整原生夹具、历史并发或 Release 性能。 |
 | Capitus [`71a75ed6`](https://github.com/ligl/capitus/commit/71a75ed6dda14fc2d0fc610fe41e9afcfe7a16a2) / [`edb92ef9`](https://github.com/ligl/capitus/commit/edb92ef9f6c3c4c3ae741cc21b57f45550836658) | 前者 Data 标准精度 38、高精度 39 项通过（CTP 1m/日线临时 Catalog 到 SQLite v2）；后者仅同步 Adapter revision 和锁，Data、Strategy、Node 两套 SDK 编译通过 | 消费方离线合成样本与编译，不证明实际期货数据覆盖、柜台结算或生产放行。 |
+
+本提交的严格 Clippy **未通过**：无 SDK 库测试 9 条、CTP/OpenCTP 库测试各 50 条，独立 reconcile 的 Clippy 在 Adapter 生产库的 30 条诊断处停止；无 SDK 高精度在生产库 5 条诊断处停止。单独在基线 `aca7ea08` 复跑无 SDK 和 CTP 的 Clippy，诊断文件及类别的集合和次数均相同（未新增已报告的诊断）。合计 51 条去重存量诊断、22 个文件，包含 34 条局部清理项及 17 条类型/参数/表示结构问题，未豁免或降低门禁。本提交所有修改的 Rust 文件格式校验通过，整仓格式仍有 64 个未触及文件的既有差异；根锁和依赖清单未修改。
 
 Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorder-合约版本回归2026-12-24)。未连接柜台；旧全量回归中的两项历史并发环境阻塞仍未在新提交重验。
 

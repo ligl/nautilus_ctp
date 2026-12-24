@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::{fs, time::SystemTime};
+use std::{collections::BTreeMap, fs, time::SystemTime};
 
 use anyhow::{Context, Result};
 use ctp_md_store::{
@@ -208,6 +208,168 @@ fn reconciles_tick_file_once_and_aggregates_multiple_series() -> Result<()> {
     assert_eq!(repeated[0].inserted, 0);
     assert_eq!(repeated[0].updated, 0);
     assert_eq!(fs::read_dir(&audited)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn aggregation_accepts_new_instrument_version_and_rejects_exact_conflicts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path();
+    let calendar = calendar();
+    let (future, _) = instruments();
+    let kind = kind(&future);
+    let mut writer = Recording::start(source, calendar.clone())?;
+    writer.instruments(vec![future.clone().into()])?;
+    let mut reference_ticks = Vec::new();
+    for (ns, time, volume) in [
+        (NIGHT - SECOND, "20:59:59", 0),
+        (NIGHT + SECOND, "21:00:01", 1),
+        (NIGHT + 65 * SECOND, "21:01:05", 2),
+    ] {
+        let row = snapshot(&future, ns, time, volume);
+        reference_ticks.push(ReferenceTick {
+            open_interest: Some(1000.0),
+            timestamp: ns.into(),
+            volume,
+            last_price: row.last_price,
+            turnover: row.turnover,
+        });
+        writer.snapshot(row)?;
+    }
+    writer.finish(true)?;
+    let from = NIGHT - 60 * SECOND;
+    let until = NIGHT + 300 * SECOND;
+    let day = "2026-10-12".parse()?;
+    let output = source.join("ticks.json");
+    let report = serde_json::to_value(reconcile(
+        source,
+        &calendar,
+        Scope {
+            trading_day: Some(day),
+            session: Some((timestamp(from), timestamp(until))),
+            ..Default::default()
+        },
+        Reference {
+            source: "offline Tick fixture".into(),
+            evidence: "matching snapshots in completed interval".into(),
+            instrument: future.id,
+            trading_day: day,
+            start: from.into(),
+            end: until.into(),
+            complete: true,
+            ticks: reference_ticks,
+        },
+        &output,
+    )?)?;
+    assert_eq!(report["status"], "matched", "{report:#}");
+
+    let destination = source.join("aggregated");
+    let mut prior = future.clone();
+    prior.ts_init = (future.ts_init.as_u64() - SECOND).into();
+    prior.ts_event = prior.ts_init;
+    let mut writer = Recording::start(&destination, calendar.clone())?;
+    writer.instruments(vec![prior.clone().into()])?;
+    writer.finish(true)?;
+
+    let definitions = destination
+        .join("catalog/data/futures_contract")
+        .join(future.id.to_string());
+    let catalog_versions = || -> Result<BTreeMap<std::ffi::OsString, Vec<u8>>> {
+        fs::read_dir(&definitions)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect()
+    };
+    let prior_files = catalog_versions()?;
+    assert_eq!(prior_files.len(), 1);
+    let results = aggregate(&destination, calendar.clone(), &output, &[kind])?;
+    assert_eq!(results[0].inserted, 2);
+    let version_files = catalog_versions()?;
+    assert_eq!(version_files.len(), 2);
+    for (name, contents) in &prior_files {
+        assert_eq!(version_files.get(name), Some(contents));
+    }
+    let mut store = Store::open(&destination)?;
+    let cutoff = now()?;
+    let bars = store.ctp_bars(kind, from.into(), until.into(), cutoff)?;
+    assert_eq!(bars.len(), 2);
+    let repeated = aggregate(&destination, calendar.clone(), &output, &[kind])?;
+    assert_eq!(repeated[0].inserted, 0);
+    assert_eq!(repeated[0].updated, 0);
+    assert_eq!(catalog_versions()?, version_files);
+
+    // Both distinct definitions must have survived. The Recorder must reject
+    // conflicting content at either exact version, not just at the latest.
+    let mut writer = Recording::start(&destination, calendar.clone())?;
+    for mut definition in [prior, future.clone()] {
+        definition.ts_event = (definition.ts_event.as_u64() - 1).into();
+        let error = writer.instruments(vec![definition.into()]).unwrap_err();
+        assert!(error.to_string().contains("Conflicting definitions"));
+    }
+    writer.finish(true)?;
+
+    let mut conflict: serde_json::Value = serde_json::from_reader(fs::File::open(&output)?)?;
+    conflict["instrument"]["ts_event"] = json!(future.ts_event.as_u64() - 1);
+    let conflicting_input = source.join("conflicting-ticks.json");
+    serde_json::to_writer(fs::File::create(&conflicting_input)?, &conflict)?;
+    let five: BarType = format!("{}-5-MINUTE-LAST-EXTERNAL", future.id).parse()?;
+    let error = aggregate(
+        &destination,
+        calendar.clone(),
+        &conflicting_input,
+        &[kind, five],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Conflicting definitions"));
+    assert_eq!(
+        store.ctp_bars(kind, from.into(), until.into(), now()?)?,
+        bars
+    );
+    assert!(
+        store
+            .ctp_bars(five, from.into(), until.into(), now()?)?
+            .is_empty()
+    );
+    assert_eq!(catalog_versions()?, version_files);
+
+    // Competing writes of one new version must serialize the check and
+    // insertion. The winner is immaterial; only one conflicting payload
+    // can be accepted. No sleeps or timing-dependent winner assertions.
+    let mut next = future.clone();
+    next.ts_init = (future.ts_init.as_u64() + SECOND).into();
+    next.ts_event = next.ts_init;
+    conflict["instrument"] = serde_json::to_value(&next)?;
+    let next_input = source.join("next-ticks.json");
+    serde_json::to_writer(fs::File::create(&next_input)?, &conflict)?;
+    next.ts_event = (next.ts_event.as_u64() - 1).into();
+    let mut writer = Recording::start(&destination, calendar.clone())?;
+    let barrier = std::sync::Barrier::new(2);
+    let (recorded, aggregated) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            barrier.wait();
+            aggregate(&destination, calendar, &next_input, &[kind])
+        });
+        barrier.wait();
+        let recorded = writer.instruments(vec![next.into()]);
+        (recorded, job.join().expect("aggregation thread"))
+    });
+    let rejected = match (recorded, aggregated) {
+        (Ok(()), Err(error)) | (Err(error), Ok(_)) => error,
+        other => panic!("Expected one successful write and one conflict: {other:?}"),
+    };
+    assert!(rejected.to_string().contains("Conflicting definitions"));
+    writer.finish(true)?;
+    let final_versions = catalog_versions()?;
+    assert_eq!(final_versions.len(), 3);
+    for (name, contents) in &version_files {
+        assert_eq!(final_versions.get(name), Some(contents));
+    }
+    assert_eq!(
+        store.ctp_bars(kind, from.into(), until.into(), now()?)?,
+        bars
+    );
     Ok(())
 }
 

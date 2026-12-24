@@ -34,7 +34,7 @@ use nautilus_persistence::{
 use serde::Serialize;
 
 use super::{
-    RecordedTick, Store, bar_files,
+    RecordedTick, Store, bar_files, instrument_versions,
     publish::{self, now},
     snapshot, validate_bar_type,
 };
@@ -173,11 +173,10 @@ impl Recording {
 
     pub fn instruments(&mut self, definitions: Vec<InstrumentAny>) -> Result<()> {
         let mut ids = Vec::with_capacity(definitions.len());
-        let mut updates = BTreeMap::new();
         let mut products = BTreeMap::new();
-        for definition in definitions {
+        for definition in &definitions {
             let id = definition.id();
-            let InstrumentAny::FuturesContract(futures) = &definition else {
+            let InstrumentAny::FuturesContract(futures) = definition else {
                 anyhow::bail!("CTP store requires a futures definition for {id}");
             };
             let exchange = split_future_id(&id)?.1;
@@ -190,35 +189,11 @@ impl Recording {
             );
             ids.push(id);
             products.insert(id, (exchange, product));
-            let at = definition.ts_init();
-            let key = (id, at);
-            let existing = self.store.catalog.query_instruments_filtered(
-                Some(&[id.to_string()]),
-                Some(at),
-                Some(at),
-            )?;
-            // Nautilus may return the latest preceding definition when no
-            // version exists at the requested time. Only an exact identity
-            // and initialization timestamp can establish a duplicate.
-            let mut recorded = false;
-            for same_time in existing
-                .iter()
-                .filter(|item| item.id() == id && item.ts_init() == at)
-                .chain(updates.get(&key))
-            {
-                ensure!(
-                    serde_json::to_value(same_time)? == serde_json::to_value(&definition)?,
-                    "Conflicting definitions for {id} at {at}",
-                );
-                recorded = true;
-            }
-            if !recorded {
-                updates.insert(key, definition);
-            }
         }
-        self.store
-            .catalog
-            .write_instruments(updates.into_values().collect())?;
+        {
+            let _writer = publish::write_lock(&self.store.state)?;
+            instrument_versions::write_versions(&self.store.catalog, definitions)?;
+        }
         self.products.extend(products);
         event(&mut self.events, RunEvent::Instruments { ids })
     }
@@ -534,12 +509,14 @@ mod tests {
                 .is_empty()
         );
         let between = UnixNanos::from(SECOND + 1);
-        let as_of = store.catalog.query_instruments_filtered(
-            Some(&ids),
-            Some(between),
-            Some(between),
-        )?;
-        assert_eq!(serde_json::to_value(as_of)?, serde_json::to_value([second])?);
+        let as_of =
+            store
+                .catalog
+                .query_instruments_filtered(Some(&ids), Some(between), Some(between))?;
+        assert_eq!(
+            serde_json::to_value(as_of)?,
+            serde_json::to_value([second])?
+        );
         Ok(())
     }
 
@@ -574,9 +551,7 @@ mod tests {
             .store
             .catalog
             .write_instruments(vec![first.clone(), conflict.clone()])?;
-        let error = recording
-            .instruments(vec![first.clone()])
-            .unwrap_err();
+        let error = recording.instruments(vec![first.clone()]).unwrap_err();
         assert!(error.to_string().contains("Conflicting definitions"));
         assert!(recording.products.is_empty());
         recording.finish(false)?;

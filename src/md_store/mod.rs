@@ -1,6 +1,7 @@
 //! Local CTP recording and canonical Nautilus Catalog access.
 
 mod bar_files;
+mod instrument_versions;
 mod publish;
 mod snapshot;
 mod writer;
