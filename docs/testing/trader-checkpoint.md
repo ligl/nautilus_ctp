@@ -25,10 +25,24 @@ Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorde
 ## 最新全量离线回归：234ebf62（2026-12-24）
 
 - 实际运行本地提交 `fdb11d524e0693f66f9b653123ded1b4de2b2d26`，发布对应的 [`234ebf62`](https://github.com/ligl/nautilus_ctp/commit/234ebf62cd4ea5fdb2c869058aa62501769284e8)；二者树完全一致（`1ca29857bc55613d65d809b6f8c0729e1a77ce45`）。其后仅加入经批准的两个 MD Clippy 注解和验证文档，不改变运行逻辑。Rust 1.100.1 / Linux x86-64，`CARGO_NET_OFFLINE=true bash test.sh --full`，Debug、锁定依赖、4 个编译作业、`RUSTFLAGS=-D warnings`，无真实或仿真柜台连接。
-- **顶层退出码 1：14 个实际执行项中 12 个 EXIT_0、2 个 EXIT_1。** 两项 CTP/OpenCTP 历史并发夹具均在 `UnixDatagram::bind` 处报 `EPERM`（Operation not permitted），独立 Unix datagram socket 探针复现同一环境限制。尚未验证这两项历史并发；不计为通过，也不归因于已证实的 Adapter 缺陷。另有 9 个 DEFERRED、2 个 BLOCKED，生产准入仍关闭。
+- **顶层退出码 1：14 个实际执行项中 12 个 EXIT_0、2 个 EXIT_1。** 两项 CTP/OpenCTP 历史并发夹具均在 `UnixDatagram::bind` 处报 `EPERM`（Operation not permitted），独立 Unix datagram socket 探针复现同一环境限制。该云端运行未验证这两项历史并发，不计为通过；随后 qcore 补验结果见下节。另有 9 个 DEFERRED、2 个 BLOCKED，生产准入仍关闭。
 - Execution / Account：29 个实际分项通过；两族普通 Rust 测试各 572 项（各 21 项原定忽略），Native 命令场景各 72/72；两族 read-only、启动范围、迟到成交、周期双向及显式零仓、原生费率 scope 均通过。2 项跨进程 Core 持久化因该环境缺少 redis-server 延期，18 项旧入口按原计划延期。
 - MD Recovery 11/11、Provider 6/6、Data Regression 27/27、Data Closeout 3/3 实际分项通过。未启用 Release 性能/Soak，未提供外部实采样本；这些延期不计作通过。实际 CTP/OpenCTP SDK 和真实资金、结算及生产发单证据仍缺失。
 - 证据归档 `nautilus-ctp-maintenance-validation.zip`（581,853 字节；SHA-256 `0b442ba64d69f9c43ef1ddac7900942705837bde720817cf4e6b730a2905f240`），顶层 `SHA256SUMS` 逐项核验通过；包含全量及独立验证记录，原始日志不入 Git。
+
+## qcore 补充离线验收：083021c（2026-12-25，上海时间）
+
+本机 Ubuntu 26.04 / Rust 1.100.1 / 默认精度 Debug，锁定依赖离线，`RUSTFLAGS=-D warnings`；首轮终端输出显示 `HEAD=083021c`，最后一项在同一工作目录单独复跑（编译并发降为 1，未再次打印 HEAD）。
+
+| 云端未完成项 | CTP | OpenCTP |
+| --- | --- | --- |
+| 两合约历史查询与实时行情并发（`--md-history-overlap`） | PASS | PASS |
+| 隔离 Redis 跨进程 Core 恢复（`--persistence`） | PASS | PASS |
+
+- 两族历史并发各 1 项 Rust 测试通过；隔离 MD 夹具在历史请求待完成时交付四个回调，完整覆盖与故意缺失覆盖的终止均通过既定断言。
+- 两族 Redis 恢复分别有四组明确 PASS（public-replay、r3-covered、两组 r4-rollover），每族八次 Rust 子测试通过。第一次 OpenCTP Redis 日志停于启动，未计通过；第二次单独复跑获得完整四组 PASS。
+- **合并覆盖结论：四项云端环境阻塞/延期均由 qcore 补验通过。** 保留原云端全量驱动 12/14、退出码 1 的事实；不把两次运行合并为一次 EXIT_0，也不计入其他 DEFERRED / BLOCKED。Redis 运行时内存 overcommit 告警仍存在，但本次夹具通过；不因该告警推导验收失败。
+- 输入为用户提供的两份终端输出；原始日志不入 Git。上述只是本地隔离 SDK 夹具及 Core 恢复证据，不代表真实 SDK、柜台经济事实或生产发送准入。
 
 <a id="当前离线回归bc473ee"></a>
 
