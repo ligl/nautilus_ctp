@@ -8,23 +8,31 @@
 
 | 提交及范围 | 实际结果 | 证据限制 |
 | --- | --- | --- |
-| `0ff5b07`：Data、Execution、Native、工具联合重构源码 | 裸无 SDK 26；md-store 无 SDK 常规/高精度各 33；CTP/OpenCTP 库各 538（各 21 忽略）；独立 Store 两族各 10（各 2 忽略）；CTP 高精度 reconcile/history 7（1 忽略）；两族 quote-event 定向各 2 通过 | 557 个原库测试实例（含忽略）按 130 个测试组路径映射逐项核对无遗漏；新增录制队列职责与 MD 布局测试。常规 Debug，不将其视为 Release 性能或实际 SDK/柜台验收。 |
-| `d57349e`：SDK 无关 Bar 计划模块归属 | 裸无 SDK 26 项；无 SDK md-store 常规/高精度各 33 项；CTP/OpenCTP 库各 536 项（各 21 忽略）；CTP/OpenCTP/CTP 高精度 reconcile 各 4 项，均通过 | 4 个跨目录 path 声明移除；规划器函数、字段和测试主体经逐字节核对仅改变导入及可见性。无 SDK 裸/常规/高精度严格 Clippy 通过；双 SDK 仍有此前 17 条结构诊断，未新增或豁免。 |
-| `ad2db6d` 局部 Clippy 清理 | 无 SDK 常规/高精度各 33 项；CTP/OpenCTP 各 536 项（各 21 忽略）；三组 reconcile 各 4 项通过；无 SDK 双精度严格 Clippy 通过 | 34 条局部诊断消除，剩余 17 条结构诊断纳入后续阶段；没有新诊断、没有 lint 豁免，依赖及锁不变。 |
-| `57de807`（基线 `aca7ea08`）Recorder / Aggregate 共用合约版本写入 | 基线新增聚合测试复现 `Conflicting futures definition for rb2701-XSGE.CTP`；修复后无 SDK 常规/高精度各 33、CTP/OpenCTP 库各 536（各 21 项原定忽略）、CTP/OpenCTP/CTP 高精度 `ctp-md-store --test reconcile` 各 4 项通过，零失败 | 临时真实 Parquet：旧版本保留、新版本入库、重复写文件字节不变、冲突不发布 Bar、并发的同版本冲突中仅一方成功。Debug，`--locked --offline`，`RUSTFLAGS=-D warnings`；无柜台、完整原生夹具或 Release 验证。 |
+| `09665975`：Data、Execution、Native、工具联合重构源码 | 裸无 SDK 26；md-store 无 SDK 常规/高精度各 33；CTP/OpenCTP 库各 538（各 21 忽略）；独立 Store 两族各 10（各 2 忽略）；CTP 高精度 reconcile/history 7（1 忽略）；两族 quote-event 定向各 2 通过 | 557 个原库测试实例（含忽略）按 130 个测试组路径映射逐项核对无遗漏；新增录制队列职责与 MD 布局测试。常规 Debug，不将其视为 Release 性能或实际 SDK/柜台验收。 |
+| `a7424c45`：SDK 无关 Bar 计划模块归属 | 裸无 SDK 26 项；无 SDK md-store 常规/高精度各 33 项；CTP/OpenCTP 库各 536 项（各 21 忽略）；CTP/OpenCTP/CTP 高精度 reconcile 各 4 项，均通过 | 4 个跨目录 path 声明移除；规划器函数、字段和测试主体经逐字节核对仅改变导入及可见性。无 SDK 裸/常规/高精度严格 Clippy 通过；双 SDK 仍有此前 17 条结构诊断，未新增或豁免。 |
+| `a0ee577a` 局部 Clippy 清理 | 无 SDK 常规/高精度各 33 项；CTP/OpenCTP 各 536 项（各 21 忽略）；三组 reconcile 各 4 项通过；无 SDK 双精度严格 Clippy 通过 | 34 条局部诊断消除，剩余 17 条结构诊断纳入后续阶段；没有新诊断、没有 lint 豁免，依赖及锁不变。 |
+| `212e723c`（基线 `aca7ea08`）Recorder / Aggregate 共用合约版本写入 | 基线新增聚合测试复现 `Conflicting futures definition for rb2701-XSGE.CTP`；修复后无 SDK 常规/高精度各 33、CTP/OpenCTP 库各 536（各 21 项原定忽略）、CTP/OpenCTP/CTP 高精度 `ctp-md-store --test reconcile` 各 4 项通过，零失败 | 临时真实 Parquet：旧版本保留、新版本入库、重复写文件字节不变、冲突不发布 Bar、并发的同版本冲突中仅一方成功。Debug，`--locked --offline`，`RUSTFLAGS=-D warnings`；无柜台、完整原生夹具或 Release 验证。 |
 | [`9aacd66b`](https://github.com/ligl/nautilus_ctp/commit/9aacd66bdba394198ebbb099cf4c7b99e7fdecbf) SDK 无关历史窗口规划及 CtpBar 消费接入 | 原厂 CTP / OpenCTP 各 531 项库测试通过，21 项原定忽略 | 库回归，不是全量项目驱动；计划覆盖不等于已发生的行情。 |
 | [`b36768c4`](https://github.com/ligl/nautilus_ctp/commit/b36768c48ac2b4efbd4afcd1c243a696c3634cd5) Recorder 合约版本 | 无 SDK `md-store` 库 33 项通过，0 忽略；CTP / OpenCTP 各 536 项库测试通过，21 项原定忽略；Recorder 高精度新增回归 5/5 | 临时真实 Parquet Catalog 的独立录制/重启、幂等和冲突回归；未重跑完整原生夹具、历史并发或 Release 性能。 |
 | Capitus [`71a75ed6`](https://github.com/ligl/capitus/commit/71a75ed6dda14fc2d0fc610fe41e9afcfe7a16a2) / [`edb92ef9`](https://github.com/ligl/capitus/commit/edb92ef9f6c3c4c3ae741cc21b57f45550836658) | 前者 Data 标准精度 38、高精度 39 项通过（CTP 1m/日线临时 Catalog 到 SQLite v2）；后者仅同步 Adapter revision 和锁，Data、Strategy、Node 两套 SDK 编译通过 | 消费方离线合成样本与编译，不证明实际期货数据覆盖、柜台结算或生产放行。 |
 
-联合重构源码 `0ff5b07` 的 Python 离线回归：Goldminer 97、日历生成器 29、采集统计 11 项通过；独立 Capture 的 TTS / SimNow / LocalCTP 库各 11 / 23 / 6 项通过，三族 bin 编译、严格 Clippy 通过。根包裸无 SDK、md-store 无 SDK 双精度严格 Clippy 通过。当前双 SDK 严格 Clippy **仍未通过**，原 51 条去重诊断中的 49 条已修正，剩余同一 MD 内联载荷的两条体积诊断，未屏蔽、未修改队列或引入 Box。Rust 1.100.1 x86-64 两族 `RawMarketData/MdEvent/Event` 各 880 字节，两个 wrapper 的构造无额外分配；定向测试不包含队列分块分配、FFI 或 SDK。Cargo 清单、两份 Cargo.lock 未改，布局检查通过。
+联合重构源码 `09665975` 的 Python 离线回归：Goldminer 97、日历生成器 29、采集统计 11 项通过；独立 Capture 的 TTS / SimNow / LocalCTP 库各 11 / 23 / 6 项通过，三族 bin 编译、严格 Clippy 通过。根包裸无 SDK、md-store 无 SDK 双精度严格 Clippy 通过。原 51 条去重诊断中的 49 条已修正；其余两条为同一 MD 内联载荷的体积诊断，经明确批准在 `e64a596a` 以带原因的精确 `#[expect(clippy::large_enum_variant)]` 声明设计例外，未修改队列或引入 Box。该提交双 SDK Adapter 库与测试、独立 Store 双 SDK 及 CTP 高精度 `--all-targets` 严格 Clippy 均通过，没有其他新增豁免。Rust 1.100.1 x86-64 两族 `RawMarketData/MdEvent/Event` 各 880 字节，两个 wrapper 的构造无额外分配；定向测试不包含队列分块分配、FFI 或 SDK。Cargo 清单、两份 Cargo.lock 未改，布局检查通过。
 
-提交 `57de807` 的严格 Clippy **未通过**：无 SDK 库测试 9 条、CTP/OpenCTP 库测试各 50 条，独立 reconcile 的 Clippy 在 Adapter 生产库的 30 条诊断处停止；无 SDK 高精度在生产库 5 条诊断处停止。单独在基线 `aca7ea08` 复跑无 SDK 和 CTP 的 Clippy，诊断文件及类别的集合和次数均相同（未新增已报告的诊断）。合计 51 条去重存量诊断、22 个文件，包含 34 条局部清理项及 17 条类型/参数/表示结构问题，未豁免或降低门禁。该提交所有修改的 Rust 文件格式校验通过，整仓格式仍有 64 个未触及文件的既有差异；根锁和依赖清单未修改。
+提交 `212e723c` 的严格 Clippy **未通过**：无 SDK 库测试 9 条、CTP/OpenCTP 库测试各 50 条，独立 reconcile 的 Clippy 在 Adapter 生产库的 30 条诊断处停止；无 SDK 高精度在生产库 5 条诊断处停止。单独在基线 `aca7ea08` 复跑无 SDK 和 CTP 的 Clippy，诊断文件及类别的集合和次数均相同（未新增已报告的诊断）。合计 51 条去重存量诊断、22 个文件，包含 34 条局部清理项及 17 条类型/参数/表示结构问题，未豁免或降低门禁。该提交所有修改的 Rust 文件格式校验通过，整仓格式仍有 64 个未触及文件的既有差异；根锁和依赖清单未修改。
 
-Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorder-合约版本回归2026-12-24)。未连接柜台；旧全量回归中的两项历史并发环境阻塞仍未在新提交重验。
+Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorder-合约版本回归2026-12-24)。未连接柜台；全量回归另见下节。
+
+## 最新全量离线回归：234ebf62（2026-12-24）
+
+- 实际运行本地提交 `fdb11d524e0693f66f9b653123ded1b4de2b2d26`，发布对应的 [`234ebf62`](https://github.com/ligl/nautilus_ctp/commit/234ebf62cd4ea5fdb2c869058aa62501769284e8)；二者树完全一致（`1ca29857bc55613d65d809b6f8c0729e1a77ce45`）。其后仅加入经批准的两个 MD Clippy 注解和验证文档，不改变运行逻辑。Rust 1.100.1 / Linux x86-64，`CARGO_NET_OFFLINE=true bash test.sh --full`，Debug、锁定依赖、4 个编译作业、`RUSTFLAGS=-D warnings`，无真实或仿真柜台连接。
+- **顶层退出码 1：14 个实际执行项中 12 个 EXIT_0、2 个 EXIT_1。** 两项 CTP/OpenCTP 历史并发夹具均在 `UnixDatagram::bind` 处报 `EPERM`（Operation not permitted），独立 Unix datagram socket 探针复现同一环境限制。尚未验证这两项历史并发；不计为通过，也不归因于已证实的 Adapter 缺陷。另有 9 个 DEFERRED、2 个 BLOCKED，生产准入仍关闭。
+- Execution / Account：29 个实际分项通过；两族普通 Rust 测试各 572 项（各 21 项原定忽略），Native 命令场景各 72/72；两族 read-only、启动范围、迟到成交、周期双向及显式零仓、原生费率 scope 均通过。2 项跨进程 Core 持久化因该环境缺少 redis-server 延期，18 项旧入口按原计划延期。
+- MD Recovery 11/11、Provider 6/6、Data Regression 27/27、Data Closeout 3/3 实际分项通过。未启用 Release 性能/Soak，未提供外部实采样本；这些延期不计作通过。实际 CTP/OpenCTP SDK 和真实资金、结算及生产发单证据仍缺失。
+- 证据归档 `nautilus-ctp-maintenance-validation.zip`（581,853 字节；SHA-256 `0b442ba64d69f9c43ef1ddac7900942705837bde720817cf4e6b730a2905f240`），顶层 `SHA256SUMS` 逐项核验通过；包含全量及独立验证记录，原始日志不入 Git。
 
 <a id="当前离线回归bc473ee"></a>
 
-## 上次全量离线回归：bc473ee
+## 更早全量离线回归：bc473ee
 
 - 提交 `bc473eeaeefeaa74f0244020a194b413362616c0`；Linux x86-64，Rust/Cargo 1.100.1，锁定依赖离线执行 `bash test.sh --full`，使用 Debug 断言、不生成调试符号、关闭增量，两个编译作业；未连接交易前置。
 - 本次云端证据目录：`test_data/local/evidence/validation/project.sOw2br`，归档名 `nautilus-ctp-bc473ee-cloud-debug-evidence.zip`（含状态表、日志、环境及校验摘要，原始日志不入 Git）。执行与账户子报告：31 项实际执行，全部成功；另有 18 项旧入口延期。两套 SDK 各通过 570 项普通 Rust 测试（21 项原定忽略），各通过 72 个 Native 命令场景；只读 LiveNode、启动范围、迟到成交、双向及显式零仓的周期查询、Redis 跨进程恢复均通过。行情恢复子报告 11/11，Provider 构建、生命周期、合约发现 6/6，Data Regression 27/27，Data Closeout 最后实时恢复用例亦通过。
