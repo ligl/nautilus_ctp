@@ -160,7 +160,7 @@ bash test.sh --offline --no-default-features
 CARGO_NET_OFFLINE=true bash test.sh --full
 ```
 
-常规使用 Debug；仅关键性能节点显式 `--full --release`。全量离线回归自动定位锁定版本的两套 SDK 头文件，输出日志、状态和校验摘要；独立 store workspace 验证见 [测试规范](docs/testing/README.md)。`EXIT_0` 不是生产许可，`DEFERRED` / `BLOCKED` 不是通过。不得未经明确授权连接真实或模拟柜台、报撤单或确认结算。
+常规使用 Debug；仅关键性能节点显式 `--full --release`。全量离线回归自动定位锁定版本的两套 SDK 头文件，输出日志、状态和校验摘要；store workspace 成员的独立测试见 [测试规范](docs/testing/README.md)。`EXIT_0` 不是生产许可，`DEFERRED` / `BLOCKED` 不是通过。不得未经明确授权连接真实或模拟柜台、报撤单或确认结算。
 
 <a id="project-structure"></a>
 ## 文档与目录
