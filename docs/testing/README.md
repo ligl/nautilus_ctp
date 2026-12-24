@@ -7,14 +7,14 @@ export CARGO_NET_OFFLINE=true
 bash test.sh --full
 ```
 
-只测一类改动时，`bash test.sh --lib` 测默认原厂 CTP，`bash test.sh --no-default-features --features openctp --lib` 测 OpenCTP；`bash test.sh --no-default-features` 测不依赖 SDK 的模块。这三条都不是全量回归。生产与仿真前置不在默认测试范围，真实连接、结算确认和报撤需单独授权。
+只测一类改动时，`bash test.sh --lib` 测默认原厂 CTP，`bash test.sh --no-default-features --features openctp --lib` 测 OpenCTP；`bash test.sh --no-default-features` 测不依赖 SDK 的模块。需要无 SDK Catalog 时使用 `cargo test --locked --offline --no-default-features --features md-store --lib`；不启用 `md-store` 的无 SDK 普通测试不覆盖 Parquet 录制/历史读写。这些均不是全量回归。生产与仿真前置不在默认测试范围，真实连接、结算确认和报撤需单独授权。
 
 | 要验证什么 | 入口和边界 |
 | --- | --- |
 | 全仓 Debug | [根入口](../../test.sh)分开构建两套 ABI。[总驱动](../../tests/regression/run-project-validation.sh)自动定位锁定的 CTP 6.7.13 / OpenCTP 6.7.2 头文件；如指定 `HEADERS_CTP`、`HEADERS_OPENCTP`，必须提供相应 ABI。无需真实 SDK 动态库或柜台账户。 |
 | 标准执行、账户、恢复 | [执行与账户](../../tests/regression/run-execution-account-validation.sh)使用本地 SDK 夹具、实际 LiveNode 和标准对账；独立进程持久化另需本地 Redis，缺失时按延期记录。 |
 | 行情、Provider、历史与回放 | [MD 恢复](../../tests/regression/run-md-recovery-validation.sh)、[Data 验收](data-acceptance.md)和[数据回归](../../tests/regression/run-data-validation.sh)。[Core 消费者](../../tests/core-consumers/Cargo.toml)和[回放程序](../../tools/market-replay/Cargo.toml)各有独立锁文件。 |
-| 录制与盘后补数 | [ctp-md-store](../../tools/ctp-md-store/Cargo.toml) 的仓库操作、历史查询和恢复用例单独执行。根回归中启用 store 的场景不等于该独立 crate 的全套测试。 |
+| 录制与盘后补数 | [ctp-md-store](../../tools/ctp-md-store/README.md)（[独立 Cargo 包](../../tools/ctp-md-store/Cargo.toml)）的仓库操作、历史查询和恢复用例单独执行。根回归中启用 store 的场景不等于该独立 crate 的全套测试。 |
 | 性能与持续运行 | `bash test.sh --full --release` 额外启用数据投影、日历基准和 Soak；[Data A/B](../../tests/regression/run-data-closeout.sh)还需可比的 allocator 基线。独立的 [M5 局部基准](../../tests/regression/run-m5-baseline.py)不包含在根入口内，不测柜台往返或 Core 端到端延迟。 |
 | 实际经济与行情证据 | [SimNow 取证工具](../../tools/ctp-capture/README.md)、[原厂账单与费用验证](ctp-6713-commission-verification.md)、[Goldminer/WH6 样本](goldminer-rb2701-20261215.md)。历史外部样本仅支持其环境、窗口和字段。 |
 

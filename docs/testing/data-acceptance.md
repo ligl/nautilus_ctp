@@ -17,7 +17,13 @@
 - 已保存的同时间戳冲突、外部 Catalog 多条同时间戳冲突；
 - 同批相同版本幂等，同批冲突在任何写入前拒绝。
 
-Linux x86-64 / Rust 1.100.1，`cargo test --locked --offline --no-default-features --features md-store --lib`：33 项通过、0 失败、0 忽略。该回归不连接柜台，也不验证新的实际行情覆盖。
+源码提交 [`b36768c4`](https://github.com/ligl/nautilus_ctp/commit/b36768c48ac2b4efbd4afcd1c243a696c3634cd5)，Linux x86-64 / Rust 1.100.1，`cargo test --locked --offline --no-default-features --features md-store --lib`：33 项通过、0 失败、0 忽略。该提交两套 SDK 库回归各 536 通过、21 忽略，新增 Recorder 高精度回归 5/5；均不连接柜台，也不验证新的实际行情覆盖。详见[总检查点](trader-checkpoint.md#最近离线专项回归2026-12-24)。
+
+## SDK 无关计划窗口与历史消费（2026-12-24）
+
+源码提交 [`9aacd66b`](https://github.com/ligl/nautilus_ctp/commit/9aacd66bdba394198ebbb099cf4c7b99e7fdecbf) 将生产日历的 Bar 计划提取为不依赖 SDK 的公共历史入口。回归覆盖同一业务日的分钟和日线计划、夜盘与交易间隔；CTP/OpenCTP 各 531 项库测试通过、21 项原定忽略。下游 Capitus 用实际临时 Parquet 的 1m / 1d CtpBar 验证窗口、数据可见性、OI 及 SQLite v2 输出；这不是完整交易日的真实市场采集证明。
+
+无 SDK 读取与计划窗口的契约、客户端 `StoreHistory` 的区别及容量边界见[存储设计](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口)，下游验证对应提交见[总检查点](trader-checkpoint.md#最近离线专项回归2026-12-24)。
 
 ## CtpBar 离线实施与验收
 
@@ -30,7 +36,7 @@ Linux x86-64 / Rust 1.100.1，`cargo test --locked --offline --no-default-featur
 
 当时两套 SDK 各 1 案：五个并行请求，四个成功、一个越界失败；两个合约各收一对同源标准/扩展实时 Bar，量分别 2、4 手，OI 为 1002、2002。真实 LiveNode 使用本地 SDK 夹具，收盘时核对请求 ID、顺序和 Cache。该短场景耗时包含夹具等待，不是生产延迟。[原始记录和命令](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/data-acceptance.md#L789-L802)
 
-当前 `bc473ee` 双 SDK 云端复跑该夹具因环境拒绝创建 Unix 数据报套接字（`EPERM`）在准备阶段退出 1，不能确认本次历史并发行为。其他 Data Regression 27/27 和 MD Recovery 11/11 通过。[本次回归](trader-checkpoint.md)。
+`bc473ee` 这次全量双 SDK 云端复跑该夹具因环境拒绝创建 Unix 数据报套接字（`EPERM`）在准备阶段退出 1，不能确认本次历史并发行为。其他 Data Regression 27/27 和 MD Recovery 11/11 通过。[当次全量回归](trader-checkpoint.md#上次全量离线回归bc473ee)。后续库专项通过没有重验该场景。
 
 ## 外部证据：按窗口解释
 

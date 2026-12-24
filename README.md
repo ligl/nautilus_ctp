@@ -30,7 +30,9 @@ CTP 快照不是交易所逐笔成交流，衍生 TradeTick 不等同于逐笔�
 
 CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默认由 Nautilus Catalog 响应历史查询：规范持久化数据只有 CtpBar，标准 `request_bars` 从其 OHLCV 和时间列构造 `Bar`，`request_data(CtpBar::data_type(...))` 读取完整的 CtpBar。按 `ts_event` 选择时间窗口，以 `ts_init` 限制可用性；缺失 CtpBar 不以零持仓或虚构 Bar 补齐。
 
-独立 `ctp-md-store` 工具负责有界录制、Tick 对账与聚合入库。策略宿主也可启用受控随录；回测和实时预热读取同一 Catalog。第三方 Tick 补齐需要可核验的原生锚点及事实，结算最终性不由盘中收线推断。参见 [历史存储与接入](docs/design/ctp-md-store.md)。
+独立 [`ctp-md-store` 工具](tools/ctp-md-store/README.md)负责有界录制、Tick 对账与聚合入库。策略宿主也可启用受控随录；回测和实时预热读取同一 Catalog。第三方 Tick 补齐需要可核验的原生锚点及事实，结算最终性不由盘中收线推断。
+
+仅做历史研究的 Rust 消费者可用 `default-features = false, features = ["md-store"]`，读取 `Store::bars` / `Store::ctp_bars`，用 `history_source::bar_window_ends` 核对计划窗口，无需原生 SDK 或柜台连接。读取成功不等于交易窗口完整。详见[存储契约](docs/design/ctp-md-store.md#4-live-预热和-backtest)。
 
 ### Trader / Execution
 
@@ -86,6 +88,7 @@ cargo build --locked --offline
 cargo build --locked --offline --no-default-features --features openctp
 cargo build --locked --offline --no-default-features --features ctp,high-precision
 cargo test --locked --offline --no-default-features
+cargo test --locked --offline --no-default-features --features md-store --lib
 ```
 
 ## 接入
@@ -169,3 +172,6 @@ CARGO_NET_OFFLINE=true bash test.sh --full
 | [设计索引](docs/design/README.md) | 当前各领域契约及源码入口 |
 | [验收索引](docs/testing/README.md) | 验证入口、证据和上线路径 |
 | [历史索引](docs/testing/history.md) | 已替代决策及实证的固定 Git 引用 |
+| [ctp-md-store 使用手册](tools/ctp-md-store/README.md) | 录制、盘后工具、历史读取与宿主接入 |
+
+**关联项目：** [Capitus](https://github.com/ligl/capitus) 是独立的 Rust 交易研究与策略宿主，使用本 Adapter 的 CTP 行情、日历和历史 Catalog。两个仓库独立维护；集成时以各自 Cargo 锁定来源和精度为准，不要求共享 SDK 会话，也不把下游离线编译当作实盘就绪。

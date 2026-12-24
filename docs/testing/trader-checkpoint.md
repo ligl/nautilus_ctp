@@ -2,13 +2,27 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `930aa1a20ced4b7498718ba423657df951c94fa3`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
-## 当前离线回归：bc473ee
+## 最近离线专项回归：2026-12-24
+
+以下按实际源码提交分别记录，不与旧全量回归累加。Rust 1.100.1 / Linux x86-64，锁定依赖离线，未连接柜台。
+
+| 提交及范围 | 实际结果 | 证据限制 |
+| --- | --- | --- |
+| [`9aacd66b`](https://github.com/ligl/nautilus_ctp/commit/9aacd66bdba394198ebbb099cf4c7b99e7fdecbf) SDK 无关历史窗口规划及 CtpBar 消费接入 | 原厂 CTP / OpenCTP 各 531 项库测试通过，21 项原定忽略 | 库回归，不是全量项目驱动；计划覆盖不等于已发生的行情。 |
+| [`b36768c4`](https://github.com/ligl/nautilus_ctp/commit/b36768c48ac2b4efbd4afcd1c243a696c3634cd5) Recorder 合约版本 | 无 SDK `md-store` 库 33 项通过，0 忽略；CTP / OpenCTP 各 536 项库测试通过，21 项原定忽略；Recorder 高精度新增回归 5/5 | 临时真实 Parquet Catalog 的独立录制/重启、幂等和冲突回归；未重跑完整原生夹具、历史并发或 Release 性能。 |
+| Capitus [`71a75ed6`](https://github.com/ligl/capitus/commit/71a75ed6dda14fc2d0fc610fe41e9afcfe7a16a2) / [`edb92ef9`](https://github.com/ligl/capitus/commit/edb92ef9f6c3c4c3ae741cc21b57f45550836658) | 前者 Data 标准精度 38、高精度 39 项通过（CTP 1m/日线临时 Catalog 到 SQLite v2）；后者仅同步 Adapter revision 和锁，Data、Strategy、Node 两套 SDK 编译通过 | 消费方离线合成样本与编译，不证明实际期货数据覆盖、柜台结算或生产放行。 |
+
+Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorder-合约版本回归2026-12-24)。未连接柜台；旧全量回归中的两项历史并发环境阻塞仍未在新提交重验。
+
+<a id="当前离线回归bc473ee"></a>
+
+## 上次全量离线回归：bc473ee
 
 - 提交 `bc473eeaeefeaa74f0244020a194b413362616c0`；Linux x86-64，Rust/Cargo 1.100.1，锁定依赖离线执行 `bash test.sh --full`，使用 Debug 断言、不生成调试符号、关闭增量，两个编译作业；未连接交易前置。
 - 本次云端证据目录：`test_data/local/evidence/validation/project.sOw2br`，归档名 `nautilus-ctp-bc473ee-cloud-debug-evidence.zip`（含状态表、日志、环境及校验摘要，原始日志不入 Git）。执行与账户子报告：31 项实际执行，全部成功；另有 18 项旧入口延期。两套 SDK 各通过 570 项普通 Rust 测试（21 项原定忽略），各通过 72 个 Native 命令场景；只读 LiveNode、启动范围、迟到成交、双向及显式零仓的周期查询、Redis 跨进程恢复均通过。行情恢复子报告 11/11，Provider 构建、生命周期、合约发现 6/6，Data Regression 27/27，Data Closeout 最后实时恢复用例亦通过。
 - CTP、OpenCTP 的 MD 历史并发用例本次均为 `EXIT_1`。云环境禁止创建 Unix 数据报套接字（`EPERM`），夹具在 `UnixDatagram::bind` 阶段失败；此环境无法验证该场景，不能计入通过。它不是已证实的 Adapter 数据错误。两套 Provider 夹具已通过。
 - **整批状态：退出码 1。** 顶层 14 项实际执行中 12 项 `EXIT_0`、2 项 `EXIT_1`（上述云环境历史并发限制）；另有 9 项 `DEFERRED`、2 项 `BLOCKED`，未执行的生产及原生证据门槛保持不变。工作树与锁文件未变更，根证据校验摘要核对通过。不把 Debug 结果当作 Release 性能证据，独立 store workspace 未执行普通测试矩阵。
-- 独立格式检查 `cargo fmt --all -- --check` 退出 1，57 个文件、2,176 个格式差异块。本次 ABI 提交唯一修改的 Rust 文件在修改前后原有格式差异相同。本轮无 SDK 测试退出 0，但清单仍报告未使用依赖 `nautilus-live` 与 `tempfile` 两条警告。C++ 的 `-Werror`、Python 的 `-Werror` 只覆盖下述夹具，不等于全仓 Rust 无警告。
+- 独立格式检查 `cargo fmt --all -- --check` 退出 1，57 个文件、2,176 个格式差异块。该次 ABI 提交唯一修改的 Rust 文件在修改前后原有格式差异相同。本轮无 SDK 测试退出 0，但清单仍报告未使用依赖 `nautilus-live` 与 `tempfile` 两条警告。C++ 的 `-Werror`、Python 的 `-Werror` 只覆盖下述夹具，不等于全仓 Rust 无警告。
 
 此前完整 Release 对应 **另一提交、另一 OpenCTP ABI**：`e2e706f` 顶层实际 14 项成功、9 项延期、2 项阻塞；原厂 6.7.13 和当时 OpenCTP 6.7.11 的库测试各 527 通过、21 忽略，[证据记录](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/trader-checkpoint.md#L1376-L1382)。不可与本轮累加。
 

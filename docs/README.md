@@ -4,12 +4,12 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| [architecture](architecture/README.md) | 领域模型、跨层责任边界与现行实施契约 |
+| [architecture](architecture/README.md) | 跨层责任、所有权、现行运行契约；研究专题仅作证据 |
 | [design](design/README.md) | 各领域详细契约、对应源码及验证入口 |
 | [development](development/README.md) | 开发规则、SDK、依赖与运行环境 |
 | [testing](testing/README.md) | 测试入口、当前验收边界和可追溯证据 |
 
-持仓量 Bar 及历史数据接入见 [历史存储设计](design/ctp-md-store.md)，验收见 [Data 验收](testing/data-acceptance.md)。
+工具使用单独维护：[ctp-md-store](../tools/ctp-md-store/README.md)、[日历生成](../tools/ctp-calendar-generator/README.md)、[Goldminer](../tools/goldminer/README.md)、[WH6](../tools/wh6/README.md)、[原生采集](../tools/ctp-capture/README.md)、[回放](../tools/market-replay/README.md)。持仓量 Bar 及历史接入见 [历史存储设计](design/ctp-md-store.md)，验收见 [Data 验收](testing/data-acceptance.md)。
 
 ## 阅读顺序
 
@@ -20,7 +20,8 @@
 
 ## 文档维护契约
 
-- 同一领域仅维护一个现行详细契约；总架构只规定跨领域约束及尚未独立成篇的目标。索引只导航，不复制规则。
+- 同一领域仅维护一个现行详细契约；总架构只规定跨领域约束及尚未独立成篇的目标。索引只导航，不复制规则。根 README 说明功能边界和接入入口；各工具 README 负责操作而非重新定义领域语义。
+- 已接受的设计、当前源码实现和实际验证是三种独立状态。研究结论不直接变成生产能力；源码、Cargo.toml/Cargo.lock 和工具配置类型是接口、依赖及机器约束的依据。文档与实现冲突时指出差异并修订，不再另写一套契约。
 - 历史研究、验收计划和当前实现不能相互替代。若验证推翻设计，直接修订现行契约；逐轮实施过程、旧任务提示和过去版本的修订记录在 Git 历史中查阅，不在现行契约中累积。
 - 每次验证记录实际提交、环境、输入、判据、结果与未执行项。EXIT_0 不等于生产验收，DEFERRED 不计通过。
 - 移动或退役文档时同步维护文档链接和标题锚点。保留必要的原始实证来源、固定 Git 提交链接及本机证据索引；Git 历史不替代未提交的原始 capture 或结算证据。
