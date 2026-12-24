@@ -45,9 +45,11 @@ impl Probe {
         );
         let raw = Box::into_raw(Box::new(TraderCallbacks(Sink {
             domain: "Trader",
+            connection: "primary",
             tx,
             failed: failed.clone(),
             execution_ingress: Some(execution_ingress.clone()),
+            expected_identity: Some(Arc::new((BROKER.to_owned(), USER.to_owned()))),
         })) as Box<dyn TraderSpi>);
         api.register_spi(raw);
         let trader = TraderConnection {
@@ -436,7 +438,7 @@ fn live_detail(snapshot: &Snapshot, day: &str, trade: &Value) -> Result<()> {
     Ok(())
 }
 
-fn on_ref<'a>(rows: &'a [Value], id: i32) -> Result<&'a Value> {
+fn on_ref(rows: &[Value], id: i32) -> Result<&Value> {
     let reference = id.to_string();
     let matched: Vec<_> = rows.iter().filter(|r| r["OrderRef"] == reference).collect();
     let [row] = matched.as_slice() else {

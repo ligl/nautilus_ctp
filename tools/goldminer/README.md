@@ -117,7 +117,7 @@ IPv4 地址（建议稳定 DHCP 地址），用 PowerShell 的
 认证和权限。无法连接时明确失败，不自动启动或反复登录终端。
 远程监听、SDK 返回的服务地址及历史查询权限仍须实际联调确认。
 
-Token 与 serv_addr 统一存放在 config/goldminer.local.toml（0600、Git 忽略）。
+Token 与 serv_addr 统一存放在仓库根目录的 config/goldminer.local.toml（0600、Git 忽略），与年度日历生成器共用同一配置读取及校验。
 init-config 无回显输入 Token。环境变量 GM_TOKEN 可覆盖。旧版用户需重新
 init-config，确认可用后删除 config/goldminer.local.token；不再读取旧 Token 文件。
 不要将 Token 写入命令参数、Git 跟踪文件或研究清单。

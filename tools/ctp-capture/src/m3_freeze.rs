@@ -167,10 +167,10 @@ fn freeze_observation_does_not_replace_raw_facts() {
         "TradingDay":day,"InstrumentID":"m2701","ExchangeID":"DCE","InvestUnitID":"",
         "LongFrozen":0,"ShortFrozen":1,"CombPosition":0,"TasPosition":0,"PosiDirection":"2",
         "HedgeFlag":"1","PositionDate":"1","Position":1,"TodayPosition":1,"YdPosition":0});
-    let (_,qty,obs)=frozen_inventory(&[row.clone()],"m2701","DCE",&day).unwrap();
+    let (_,qty,obs)=frozen_inventory(std::slice::from_ref(&row),"m2701","DCE",&day).unwrap();
     assert_eq!(qty,1);
     assert_eq!(obs[0]["short_frozen"],1);
-    assert!(inventory(&[row.clone()],"m2701","DCE",&day).is_err());
+    assert!(inventory(std::slice::from_ref(&row),"m2701","DCE",&day).is_err());
     assert!(frozen_inventory(&[row],"MA701","CZCE",&day).is_err());
     assert_eq!(freeze_target("rb2709").unwrap(),("rb2709","SHFE","3"));
 }

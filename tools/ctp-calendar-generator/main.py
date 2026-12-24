@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from generate import evidence, generate
-from goldminer import download
+from goldminer import config_path, download
 
 
 def save(data, path):
@@ -52,7 +52,7 @@ def main():
     else:
         if args.archive_as_of:
             parser.error("--archive-as-of requires --from-archive")
-        config = args.config or Path("config/goldminer.local.toml")
+        config = args.config or config_path()
         if not config.is_file():
             parser.error(f"provide --config or configure {config}")
         data = download(config, args.year)

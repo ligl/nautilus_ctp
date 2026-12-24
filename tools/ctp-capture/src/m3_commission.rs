@@ -595,7 +595,7 @@ fn target_and_inventory_guards() {
         "TradingDay":day,"InstrumentID":"m2701","ExchangeID":"DCE","InvestUnitID":"",
         "LongFrozen":0,"ShortFrozen":0,"CombPosition":0,"TasPosition":0,"PosiDirection":"2",
         "HedgeFlag":"1","PositionDate":"1","Position":1,"TodayPosition":1,"YdPosition":0});
-    assert_eq!(inventory(&[row.clone()],"m2701","DCE",&day).unwrap().1,1);
+    assert_eq!(inventory(std::slice::from_ref(&row),"m2701","DCE",&day).unwrap().1,1);
     let mut old = row.clone();
     old["TodayPosition"] = json!(0);
     assert!(inventory(&[old.clone()],"m2701","DCE",&day).is_err());

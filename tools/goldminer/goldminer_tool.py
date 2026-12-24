@@ -15,7 +15,6 @@ import os
 import re
 import runpy
 import socket
-import stat
 import tomllib
 import subprocess
 import sys
@@ -27,7 +26,14 @@ from importlib.metadata import version
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-ROOT = Path(__file__).resolve().parents[2]
+# Both direct scripts and uv projects use the same tool-level helper.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from goldminer_config import (ROOT, config_path, load_token, parse_serv_addr,
+                                  read_config, resolve_serv_addr, validate_token)
+finally:
+    sys.path.pop(0)
+
 TZ = ZoneInfo("Asia/Shanghai")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MIN = timedelta(minutes=1)
@@ -169,32 +175,6 @@ def classify(t, index, previous_day):
     raise ValueError(f"unresolved calendar day: {t}")
 
 
-def config_path():
-    return ROOT / "config/goldminer.local.toml"
-
-
-def read_config(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        st = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
-                or st.st_mode & 0o077):
-            raise ValueError(f"GM configuration must be an owner-only regular file: {path}")
-        try:
-            settings = tomllib.load(stream)
-        except tomllib.TOMLDecodeError:
-            raise ValueError(f"invalid GM TOML: {path}") from None
-    if set(settings) != {"serv_addr", "token"}:
-        raise ValueError(f"expected serv_addr and token in {path}; run init-config")
-    return settings
-
-
-def validate_token(token):
-    if not isinstance(token, str) or not token or any(c.isspace() or c == "\0" for c in token):
-        raise ValueError("missing or malformed GM token")
-    return token
-
-
 def init_config(path=None):
     path = config_path() if path is None else path
     if path.exists():
@@ -212,39 +192,6 @@ def init_config(path=None):
     finally:
         Path(name).unlink(missing_ok=True)
     print(f"GM configuration saved locally: {path} (0600)")
-
-
-def load_token(path=None):
-    token = os.environ.get("GM_TOKEN")
-    if token is None:
-        path = config_path() if path is None else path
-        if not path.exists():
-            raise ValueError("configure GM token with init-config or set GM_TOKEN")
-        token = read_config(path)["token"]
-    return validate_token(token)
-
-
-def parse_serv_addr(value):
-    """Accept an explicit IPv4/DNS host and TCP port, not a URL."""
-    if not isinstance(value, str):
-        raise ValueError("GM service address must be host:port")
-    match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]*):([0-9]{1,5})", value)
-    if not match or not 1 <= int(match[2]) <= 65535:
-        raise ValueError("GM service address must be host:port (port 1-65535)")
-    return match[1], int(match[2])
-
-
-def resolve_serv_addr(explicit=None, config=None):
-    """CLI > environment > project-local configuration; no implicit localhost."""
-    config = config_path() if config is None else config
-    value = explicit if explicit is not None else os.environ.get("GM_SERV_ADDR")
-    if value is None:
-        if not config.is_file():
-            raise ValueError("configure the Windows GM endpoint in config/goldminer.local.toml "
-                             "or set GM_SERV_ADDR / --serv-addr")
-        value = read_config(config)["serv_addr"]
-    host, port = parse_serv_addr(value)
-    return f"{host}:{port}"
 
 
 def ensure_terminal(serv_addr):

@@ -1,18 +1,18 @@
 # CTP Calendar Generator
 
-Linux 独立部署，使用 uv sync --locked --python 3.13 管理依赖，直接运行 main.py，不构建或发布 Python 包。Rust ctp-calendar 是独立的消费端验证工具。
+Linux 部署使用 uv sync --locked --python 3.13 管理依赖，直接运行 main.py，不构建或发布 Python 包。保留仓库目录结构（含 tools/goldminer_config.py）。Rust ctp-calendar 是独立的消费端验证工具。
 
 ## Goldminer 年度事实采集
 
 ```sh
 # 在生成器目录运行。已有私有文件时排他写入会失败，不会覆盖凭据。
-(umask 077; set -C; cat config/goldminer.example.toml > config/goldminer.local.toml)
+(umask 077; set -C; cat config/goldminer.example.toml > ../../config/goldminer.local.toml)
 # 仅首次创建后填写 serv_addr 和 token。
 uv run --locked python main.py --year 2026 --save-archive /tmp/gm-2026.tar.gz
 uv run --locked python main.py --year 2020 --save-archive /tmp/gm-2020.tar.gz
 ```
 
-默认读取当前工作目录的 config/goldminer.local.toml（0600，serv_addr 和 token），也可用 --config 指定其他路径。不读取 HOME 或 adapter 仓库配置。归档记录上海时区采集日期、目标年度及 undated 时段来源，通过 get_trading_dates_by_year、get_symbol_infos、get_trading_session 获取六所年度日期、合约存续区间、标准交易时段及缺失重查记录。仅识别字母和连字符加三或四位月份数字的期货代码。个别月份缺失时单查一次，不虚构缺失行。归档不代表交易所全部日期、全部品种及历史时段均已获得证明；历史年份的码表和交易日返回也不等于交易所当时已营业。
+默认读取仓库根目录的 config/goldminer.local.toml（0600，serv_addr 和 token），与历史行情工具共用；不依赖启动工作目录。也可用 --config 指定其他文件（优先于默认配置）。不读取 HOME 或环境变量中的凭据；配置文件必须为当前用户所有的普通文件，不跟随符号链接，并校验两个字段的类型及值。归档记录上海时区采集日期、目标年度及 undated 时段来源，通过 get_trading_dates_by_year、get_symbol_infos、get_trading_session 获取六所年度日期、合约存续区间、标准交易时段及缺失重查记录。仅识别字母和连字符加三或四位月份数字的期货代码。个别月份缺失时单查一次，不虚构缺失行。归档不代表交易所全部日期、全部品种及历史时段均已获得证明；历史年份的码表和交易日返回也不等于交易所当时已营业。
 
 ## 数据边界
 

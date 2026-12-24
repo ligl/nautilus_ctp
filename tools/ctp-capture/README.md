@@ -2,6 +2,8 @@
 
 `tools/ctp-capture` 是独立 Rust 工具，不是生产 Adapter，不接入 Nautilus Engine；根仓 `bash test.sh --full` 不会启动它。采集记录只证明该 SDK、前置、业务日、账户作用域和输入下的观察。不得用模拟环境的成交、费率或结算结果替代目标柜台验收。
 
+实现按所有权分层：[profile](src/profile.rs) 读取并核验 SDK 配置，[session](src/session.rs) 持有原生 API/SPI 与生命周期，[callbacks](src/callbacks.rs) 从原生回调生成独立证据并交给有界通道，[collector](src/collector.rs) 独占接收及记录，[runner](src/runner.rs) 编排现有采集模式及实验。协议事实、回调异常、脱敏及原生释放规则不因目录调整改变。
+
 ## 离线构建
 
 从仓库根目录执行。工具有[自己的 Cargo.toml](Cargo.toml)和锁文件；`tts` 与 `simnow` 是该工具的 feature，不是根工程的 feature 名。

@@ -209,15 +209,16 @@ fn conversation(
                     "Expected a working LocalCTP order"
                 );
                 probe.cancel(original)?;
-                if mode == "recover-working"
-                    && original["OrderRef"] == (99 + interrupt_child).to_string()
-                {
-                    probe.feed_instrument(
-                        row_str(original, "InstrumentID")?,
-                        NEXT,
-                        "09:02:00",
-                        3,
-                    )?;
+                if mode == "recover-working" {
+                    let reference = (99 + interrupt_child).to_string();
+                    if original["OrderRef"] == reference.as_str() {
+                        probe.feed_instrument(
+                            row_str(original, "InstrumentID")?,
+                            NEXT,
+                            "09:02:00",
+                            3,
+                        )?;
+                    }
                 }
                 json!({"kind":"canceled","venue_order":original["OrderSysID"]})
             }

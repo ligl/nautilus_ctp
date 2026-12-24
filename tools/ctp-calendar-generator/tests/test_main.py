@@ -10,13 +10,17 @@ import main
 
 
 class ConfigTests(unittest.TestCase):
+    def test_default_config_is_anchored_to_repository_not_cwd(self):
+        self.assertEqual(main.config_path(), Path(main.__file__).resolve().parents[2]
+                         / "config/goldminer.local.toml")
+
     def test_config_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             previous = Path.cwd()
             previous_umask = os.umask(0o077)
             try:
                 os.chdir(directory)
-                default = Path("config/goldminer.local.toml")
+                default = Path(directory) / "config/goldminer.local.toml"
                 default.parent.mkdir()
                 default.touch()
                 explicit = Path("other.toml")
@@ -26,6 +30,7 @@ class ConfigTests(unittest.TestCase):
                 args = ["ctp-calendar-generator", "--year", "2026"]
                 for extra, expected in [([], default), (["--config", str(explicit)], explicit)]:
                     with (
+                        patch("main.config_path", return_value=default),
                         patch("sys.argv", args + ["--save-archive", str(archive), *extra]),
                         patch("main.download", return_value=facts) as download,
                         patch("main.save") as save,
@@ -52,6 +57,7 @@ class ConfigTests(unittest.TestCase):
                     generate.assert_called_once_with(facts, 2026, output)
 
                 with (
+                    patch("main.config_path", return_value=default),
                     patch("sys.argv", args + ["--save-archive", str(archive)]),
                     patch("main.download") as download,
                     contextlib.redirect_stderr(io.StringIO()) as stderr,

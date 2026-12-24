@@ -34,6 +34,7 @@ struct Test<'a> {
     bridge_failed: bool,
     crash_dir: Option<PathBuf>,
     recovered_client: Option<String>,
+    #[cfg(feature = "simnow")]
     memo_test: bool,
     identity_test: bool,
     identity_request_ids: [i32; 2],
@@ -68,9 +69,9 @@ fn inventory_evidence_excludes_mark_dependent_fields() {
         "PositionCost":"31000","OpenCost":"30000","PositionProfit":"100"});
     let mut changed = original.clone();
     changed["PositionProfit"] = json!("200");
-    assert_eq!(inventory_evidence(&[original.clone()]), inventory_evidence(&[changed.clone()]));
+    assert_eq!(inventory_evidence(std::slice::from_ref(&original)), inventory_evidence(std::slice::from_ref(&changed)));
     changed["ShortFrozen"] = json!(0);
-    assert_ne!(inventory_evidence(&[original.clone()]), inventory_evidence(&[changed.clone()]));
+    assert_ne!(inventory_evidence(std::slice::from_ref(&original)), inventory_evidence(std::slice::from_ref(&changed)));
     assert_eq!(inventory_evidence(&[original.clone(),changed.clone()]),
         inventory_evidence(&[changed,original]));
 }
@@ -537,6 +538,7 @@ impl Test<'_> {
                 "VolumeTotalOriginal":quantity,"LimitPrice":price,"nautilus_client_order_id":client_order,
                 "TradingDay":self.session["TradingDay"],"FrontID":self.session["FrontID"],
                 "SessionID":self.session["SessionID"]}});
+        #[cfg(feature = "simnow")]
         if self.memo_test {
             sending["data"]["OrderMemoBytes"] = json!(memo.as_bytes());
         }
@@ -1354,6 +1356,13 @@ fn same_order_observation(left: &Value, right: &Value, identity_test: bool) -> b
     left == right
 }
 
+/// Selects the order experiment and its optional recovery resources.
+pub(super) struct Experiment<'a> {
+    pub mode: &'a str,
+    pub crash_dir: Option<&'a Path>,
+    pub replacement: Option<TraderConnection>,
+}
+
 pub(super) fn run(
     md: &MdApi,
     trader: TraderConnection,
@@ -1361,10 +1370,9 @@ pub(super) fn run(
     login: &Login,
     session: Value,
     submitted: &mut usize,
-    mut replacement: Option<TraderConnection>,
-    mode: &str,
-    crash_dir: Option<&Path>,
+    experiment: Experiment<'_>,
 ) -> Result<()> {
+    let Experiment { mode, crash_dir, mut replacement } = experiment;
     let next_ref = session["MaxOrderRef"]
         .as_str()
         .context("Missing MaxOrderRef")?
@@ -1416,6 +1424,7 @@ pub(super) fn run(
         bridge_failed: false,
         crash_dir: crash_dir.map(Path::to_path_buf),
         recovered_client: None,
+        #[cfg(feature = "simnow")]
         memo_test: mode == "--order-memo-test",
         identity_test: mode == "--order-identity-test",
         identity_request_ids,

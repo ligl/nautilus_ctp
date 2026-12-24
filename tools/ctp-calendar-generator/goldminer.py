@@ -1,13 +1,18 @@
 """Goldminer SDK access for six exchanges."""
 import json
-import os
 import re
-import stat
-import tomllib
+import sys
+from pathlib import Path
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from generate import EXCHANGES, annual
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from goldminer_config import config_path, load_config
+finally:
+    sys.path.pop(0)
 
 
 def market_date(value):
@@ -87,11 +92,10 @@ def collect(api, year):
 
 
 def download(config, year):
-    with os.fdopen(os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        st = os.fstat(stream.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise SystemExit("Use an owner-only GM configuration file (0600)")
-        settings = tomllib.load(stream)
+    try:
+        settings = load_config(config)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
     import gm.api as api
     try:
         api.set_serv_addr(settings["serv_addr"])
