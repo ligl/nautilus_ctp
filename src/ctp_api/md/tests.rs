@@ -134,6 +134,41 @@ async fn md_disconnect_reason_is_available_before_callback_dequeue() {
     assert!(matches!(events.next().await.unwrap(), Event::Disconnected(0x2001)));
 }
 
+#[test]
+fn quote_events_carry_one_inline_raw_payload() {
+    use std::mem::{align_of, size_of};
+    let raw = size_of::<RawMarketData>();
+    let quote = size_of::<MdEvent>();
+    let event = size_of::<Event>();
+    // Rust's exact repr is not an ABI. Check the relative contract:
+    // each enum owns one raw payload, not a pointer or a second frame.
+    assert!((raw..=raw + 2 * align_of::<MdEvent>()).contains(&quote));
+    assert!((quote..=quote + 2 * align_of::<Event>()).contains(&event));
+    println!("MD_EVENT_LAYOUT raw={raw} quote={quote} event={event}");
+}
+
+#[cfg(feature = "hotpath-alloc")]
+#[test]
+fn quote_event_construction_preserves_allocation_free_copy() {
+    let mut sdk = CThostFtdcDepthMarketDataField::default();
+    put(&mut sdk.InstrumentID, "rb2701", "InstrumentID").unwrap();
+    put(&mut sdk.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    sdk.LastPrice = 3100.0;
+    sdk.Volume = 42;
+    let (event, counts) = crate::hotpath_alloc::measure(|| {
+        Event::Md(MdEvent::Quote(raw_snapshot(std::hint::black_box(&sdk), 100.into())))
+    });
+    let Event::Md(MdEvent::Quote(raw)) = event else {
+        panic!("Expected one owned MD callback");
+    };
+    assert_eq!(raw.sdk_instrument_id.as_str(), "rb2701");
+    assert_eq!(raw.last_price, Some(3100.0));
+    assert_eq!(raw.volume, 42);
+    // The queue itself may allocate blocks; this isolates the snapshot and
+    // the enum wrappers without imposing a queue allocator policy.
+    assert_eq!(counts.alloc_calls + counts.zeroed_calls + counts.realloc_calls, 0);
+}
+
 #[cfg(feature = "hotpath-alloc")]
 #[test]
 #[ignore = "opt-in Release allocation benchmark"]
