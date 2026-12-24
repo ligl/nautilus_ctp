@@ -13,7 +13,7 @@
 
 预算按毫秒配置及检查换算；400/1000ms 和 0/0 都是比较条件，不是线上配置。等待上界取两项日内预算和固定 2000ms 中的最大值。[预算与退役判断](../../src/data/bars.rs)。
 
-[Live](../../src/data.rs) 同时冻结 cutoff 和当时已占位的 callback FIFO 前缀；先消费该有限前缀，再按同一 cutoff 退役所有已到期窗。后续 callback 不延长此前缀。[Replay](../../src/data/replay.rs) 按记录接收时刻推进，不按源时钟倒推可见性。窗口结束是 `ts_event`，实际发布时刻是 `ts_init`。已退役窗不因迟来观察重开。这是有限等待契约，不保证收到全部盘后记录。
+[Live 会话](../../src/data/live_session.rs) 同时冻结 cutoff 和当时已占位的 callback FIFO 前缀；先消费该有限前缀，再按同一 cutoff 退役所有已到期窗。后续 callback 不延长此前缀。[Replay](../../src/data/replay.rs) 按记录接收时刻推进，不按源时钟倒推可见性。窗口结束是 `ts_event`，实际发布时刻是 `ts_init`。已退役窗不因迟来观察重开。这是有限等待契约，不保证收到全部盘后记录。
 
 **怎样核量。** 每个 BarType 独立记账：`published_quantity` 是已成功构造的 Bar 量（不是下游已消费证明），`pending_quantity` 是当前暂存量，`late_quantity` 是迟到/退役窗拒收的采样量，`unallocated_quantity` 是已知却无法归窗的量，而 `invalidated_quantity` 是失效窗中原有量或准入后被拒的已知直接增量。无法归属的区间可同时使旧窗失效，但新差量和被丢弃的旧量不重复记。中断清理待定窗、覆盖、参考价及订阅基线，保留退役边界；停机后看到的失效量可能含正常清理的未完窗口。这五项描述已投影的量，不要求之和等于原生累计 Volume：订阅前历史、未知差值及无法投影的事实不在同一分母。
 

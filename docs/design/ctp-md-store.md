@@ -101,10 +101,11 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 | --- | --- |
 | `tools/ctp-md-store/src/lib.rs` | 重新导出 Adapter 的存储接口，供现有 Rust 调用方使用 |
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`aggregate` 命令及配置读取 |
-| `src/md_store/record.rs` | 独立录制宿主和 DataClient 后台写盘生命周期 |
+| `src/md_store/record.rs` | 独立录制宿主和 DataClient 后台写盘生命周期；两种输入各自保留队列载荷，复用刷新与收尾规则 |
 | `src/md_store/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
 | `src/md_store/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
-| [CTP 行情处理路径](../../src/data.rs) | DataClient 在 Core 入口前的非阻塞录制投递 |
+| `src/md_store/instrument_versions.rs` | Recorder 与 Aggregate 共用精确版本写入检查 |
+| [CTP 行情处理路径](../../src/data/projection.rs) | DataClient 在 Core 入口前的非阻塞录制投递 |
 | `src/md_store/reconcile.rs` | 盘后 Tick 对照、补齐、最终 Tick 文件与 Tick 日志 |
 | `src/md_store/aggregate.rs` | 从最终 Tick 文件回放一次并生成多个周期的 `CtpBar` |
 | `src/md_store/publish.rs` | Nautilus Bar 分区的原子发布和异常恢复 |

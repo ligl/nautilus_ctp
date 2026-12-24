@@ -165,7 +165,7 @@ CARGO_NET_OFFLINE=true bash test.sh --full
 <a id="project-structure"></a>
 ## 文档与目录
 
-源码入口：`src/calendar/`、`src/ctp_api/`、`src/data/`、`src/md_store/`、`src/execution/`、`src/provider.rs`；`config/calendar/` 为交易日历，`examples/` 为 Nautilus 接入示例，`tests/` 为回归，`tools/` 为录制、回放、日历与采集工具。
+源码入口：`src/calendar/`、`src/bar_plan/`（SDK 无关窗口规划）、`src/history_source.rs`（历史消费契约）、`src/ctp_api/`、`src/data/`、`src/md_store/`、`src/execution/`、`src/provider.rs`；`config/calendar/` 为交易日历，`examples/` 为 Nautilus 接入示例，`tests/` 为回归，`tools/` 为录制、回放、日历与采集工具。
 
 | 文档 | 用途 |
 | --- | --- |

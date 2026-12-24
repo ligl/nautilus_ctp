@@ -18,7 +18,7 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 | --- | --- |
 | [Calendar](../design/trading-calendar-module.md) | 只读的本地日期与时段事实；区分确定休市和覆盖未知。日历即使在仅订阅 Quote/Book 时也需要；它不发布实际市场状态，也不决定委托可否成交。 |
 | [Provider](../design/ctp-instrument-provider-design.md) | `InstrumentProvider` 精确、批量及支持范围内的全量查询。验证原生定义、范围、唯一性、结束标志和释放；完整后提交 Store。Data 冷路径重检 Core Cache，保留已有非市场字段；冲突拒绝，不直接改 Cache。 |
-| [Data](../../src/data.rs) / [Replay](../../src/data/replay.rs) | 每合约共享源时间与累计量观察，按各投影的字段和订阅准入生成快照、Quote/Book、快照派生 TradeTick 及 Bar。快照正差不能恢复真实逐笔或主动方。断线影响相应窗口，不跨缺口补造数据。 |
+| [Data](../../src/data.rs) / [Replay](../../src/data/replay.rs) | DataClient 持有宿主生命周期及 Cache 接口，[订阅意图](../../src/data/subscriptions.rs)与[原生会话](../../src/data/live_session.rs)各自组织；Live 和 Replay 共用[逐合约投影](../../src/data/projection.rs)。每合约共享源时间与累计量观察，按各投影的字段和订阅准入生成快照、Quote/Book、快照派生 TradeTick 及 Bar。快照正差不能恢复真实逐笔或主动方。断线影响相应窗口，不跨缺口补造数据。 |
 | [Bar 聚合](../design/ctp-bar-aggregation.md) / [发布](../design/ctp-bar-publication-refactoring.md) | 每周期维护自己的窗口；持仓量扩展与标准 Bar 共用聚合。实际品种范围、半秒归属和收线边界见专题。 |
 | [md-store](../design/ctp-md-store.md) | 可选录制旁路、后台写入、离线对账与有条件修复、独立多周期聚合。盘中和盘后只持久化 CtpBar 分区；标准 Bar 是同分区的读取投影。Live 和 Backtest 经既有客户端接收历史，不从原生 SDK 请求不存在的历史 K 线。 |
 | [SDK 无关历史入口](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口) | 共用 Calendar 和生产 Bar 分窗逻辑，提供计划窗口；`md-store` 可单独启用以读取可见记录。覆盖判断与原生行情连续性分离，不引入第二套聚合算法。 |
@@ -26,6 +26,9 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 ## Execution：命令、报告与恢复
 
 [执行客户端](../../src/execution.rs) 和[执行模块](../../src/execution)通过标准事件与报告连接 Core。**非测试构建的原生报单与撤单发送恒关闭**。认证成功、账户就绪、生产模式参数或隔离测试通过均不开放发送。
+
+执行客户端准备标准[报告任务](../../src/execution/report_tasks.rs)，[报告模块](../../src/execution/reports.rs)按订单、成交、持仓与 MassStatus 组织转换；[私有事实路由](../../src/execution/routing.rs)维持唯一代次锁及交付见证。[TraderWorker](../../src/execution/worker.rs)持有串行原生请求和生命周期，[LocalOrders](../../src/execution/orders.rs)持有本地原生选择器索引及终态见证，隔离发送准入与[物理可用量](../../src/execution/worker/availability.rs)不改变 Core 的标准订单/仓位所有权。
+
 
 - **标准查询和报告。** 账户为 reported 而非 calculated。启动 MassStatus 遵守请求的合约范围；查询完整性和经济事实在相应范围内验证。实时私有流仍按会话处理。显式方向零仓与缺行不同。运行期可报告同一合约两个方向的数量；启动时缺少柜台仓位身份的双向持仓仍受限。
 - **身份、订单及迟到成交。** 使用原生订单/成交身份和代次证据；接受确认过的事实并按标准路线交付。重复回报去重，冲突不作为重放。对累计成交、撤单剩余和迟到成交分别检查：真实执行时间不晚于已知撤单时间；先交付合格未入账成交，再完成相应终态。不能凭接收顺序认定交易顺序，不能仅据终态删除仍需的见证。
