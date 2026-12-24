@@ -70,6 +70,8 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 ## 构建
 
+根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store`、`market-replay` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。两套 SDK 分别构建，不在同一次命令中同时开启 CTP 与 OpenCTP。
+
 - Rust 1.100.1（Edition 2024，与锁定 Nautilus 版本一致）。
 - Native 构建需要 C/C++ 编译工具；ctp2rs 0.2.0 使用纯 Rust 绑定生成。真实连接需要与构建 ABI 及家族匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
 

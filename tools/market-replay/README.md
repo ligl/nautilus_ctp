@@ -1,6 +1,6 @@
 # Market replay
 
-独立锁定的生产 Adapter 回放与 Nautilus Core 消费工具，使用根包 CtpReplayDriver/CtpReplayDataClient。合成、all-projections、multi-load、recorded、storage-write/read 的代码和锁文件保持原样。
+生产 Adapter 回放与 Nautilus Core 消费工具，使用根包 CtpReplayDriver/CtpReplayDataClient，作为 workspace 成员共享根 Nautilus 依赖和 Cargo.lock。默认 `ctp`；如需 OpenCTP 使用 `--no-default-features --features openctp`（在程序参数分隔符 `--` 之前）。回放必须选择一个 SDK feature，`high-precision` 独立。入口包括合成、all-projections、multi-load、recorded、storage-write/read。
 
 从仓库根目录执行：
 

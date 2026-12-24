@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[workspace]
-
 [features]
+default = ["ctp"]
+ctp = ["nautilus-ctp/ctp"]
+openctp = ["nautilus-ctp/openctp"]
 high-precision = ["nautilus-ctp/high-precision", "nautilus-model/high-precision"]
 
 [dependencies]
@@ -14,11 +15,11 @@ anyhow = "1"
 rust_decimal = "1"
 serde_json = "1"
 jiff = { version = "0.2.42", default-features = false, features = ["std"] }
-nautilus-ctp = { path = "../.." }
-nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
-nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "930aa1a20ced4b7498718ba423657df951c94fa3" }
+nautilus-ctp = { workspace = true }
+nautilus-backtest = { workspace = true }
+nautilus-common = { workspace = true }
+nautilus-core = { workspace = true }
+nautilus-data = { workspace = true }
+nautilus-execution = { workspace = true }
+nautilus-model = { workspace = true }
+nautilus-trading = { workspace = true }

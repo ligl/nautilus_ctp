@@ -1,6 +1,6 @@
 # ctp-md-store 使用指南
 
-独立 Rust Cargo 包，复用 Adapter 的存储实现。下列命令均从仓库根目录执行。领域语义、时间和原子发布契约见 [存储设计](../../docs/design/ctp-md-store.md)，验证证据见 [Data 验收](../../docs/testing/data-acceptance.md)。
+独立 Rust Cargo package，属于根 workspace，共享根 Nautilus 依赖与 Cargo.lock，复用 Adapter 的存储实现。下列命令均从仓库根目录执行。领域语义、时间和原子发布契约见 [存储设计](../../docs/design/ctp-md-store.md)，验证证据见 [Data 验收](../../docs/testing/data-acceptance.md)。
 
 ## 构建与入口
 

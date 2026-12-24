@@ -1,6 +1,6 @@
 # nautilus-ctp 开发原则
 
-仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。真实工厂的注册和 LiveNode 构建由[路由集成测试](../../tests/integration/venue_routing.rs)覆盖。正式离线回归位于 `tests/regression/`，独立 Core 消费验证及实用工具保留各自锁定 Cargo 包。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../testing/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
+仓库根部是 Cargo workspace 和默认包 `nautilus-ctp`；Nautilus 依赖的来源、revision 和默认 feature 集中在根 `[workspace.dependencies]`，所有成员（包括根包）用 `workspace = true` 继承，按各自需要指定 features / optional。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。真实工厂的注册和 LiveNode 构建由[路由集成测试](../../tests/integration/venue_routing.rs)覆盖。正式离线回归位于 `tests/regression/`，Core 消费验证、market-replay 与 ctp-md-store 作为独立 Cargo package 共享根 workspace 及 Cargo.lock；原生 SDK-only 采集工具保留独立 workspace 和锁。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../testing/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
 
 ## 最高设计原则：Nautilus-centric（2026-12-12 重申）
 
