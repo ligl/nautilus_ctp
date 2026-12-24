@@ -28,6 +28,13 @@ use crate::{
     market_data::RawMarketData,
 };
 
+// Ordinary native quotes own the copied SDK fields inline. Moving this
+// payload through the bounded callback FIFO avoids a separate per-quote
+// allocation; there is no fixed ABI size requirement.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline owned quote payload avoids a per-quote heap allocation"
+)]
 pub(crate) enum MdEvent {
     SubscriptionAck {
         subscribe: bool,
@@ -37,6 +44,12 @@ pub(crate) enum MdEvent {
     Quote(RawMarketData),
 }
 
+// Bootstrap, control and market observations share the same ordered queue.
+// The nested market event owns only one raw frame, not another copy.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One bounded ordered callback FIFO retains the inline quote payload"
+)]
 enum Event {
     Connected,
     Disconnected(i32),
