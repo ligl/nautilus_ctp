@@ -87,7 +87,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 - 计划窗口仅给出应核对的标签；不会生成行情或证明成交、持仓量、数据覆盖、交易所日终最终性。调用者须使用正确实际合约、有效定义与日历，比较返回数据、可见时点和所需窗口；研究中按观察时点选用合约定义，不能用未来元数据替代。`StoreHistory` 的客户端覆盖检查使用已记录合约的最新定义；原始 `Store` 读取与严格 as-of 研究元数据选择是不同职责。
 - `CtpBar::into_backtest_data` 生成标准 Bar 在前、扩展自定义数据在后的配对输入；若只需扩展数据，沿用消费者的显式注册及分发契约，不重复投递标准 Bar。精度要求见 [SDK 与精度](../development/ctp-binding-selection.md#nautilus-precision)。
 
-[计划窗口源码](../../src/data/history_source.rs) · [Store 源码](../../src/md_store/mod.rs) · [CtpBar](../../src/market_data/bar.rs) · [操作指南](../../tools/ctp-md-store/README.md)。
+[计划窗口源码](../../src/history_source.rs) · [Store 源码](../../src/md_store/mod.rs) · [CtpBar](../../src/market_data/bar.rs) · [操作指南](../../tools/ctp-md-store/README.md)。
 
 ## 5. 代码组织与使用方法
 

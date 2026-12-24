@@ -11,12 +11,12 @@ use crate::calendar::ExchangeCalendar;
 use super::bar_schedule::{BarSession, BarWindow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CalendarPeriod {
+pub(crate) enum CalendarPeriod {
     Days(usize),
     Weeks(usize),
 }
 
-pub(super) struct CalendarWindow {
+pub(crate) struct CalendarWindow {
     #[cfg(any(feature = "ctp", feature = "openctp"))]
     first_day: Date,
     #[cfg(any(feature = "ctp", feature = "openctp"))]
@@ -36,7 +36,7 @@ struct PeriodSegment {
 }
 
 impl CalendarWindow {
-    pub(super) fn new(
+    pub(crate) fn new(
         period: CalendarPeriod,
         day: Date,
         calendar: &ExchangeCalendar,
@@ -112,20 +112,20 @@ impl CalendarWindow {
     }
 
     #[cfg(any(feature = "ctp", feature = "openctp"))]
-    pub(super) fn contains(&self, day: Date) -> bool {
+    pub(crate) fn contains(&self, day: Date) -> bool {
         (self.first_day..=self.last_day).contains(&day)
     }
 
-    pub(super) fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.end
     }
 
-    pub(super) fn start(&self) -> u64 {
+    pub(crate) fn start(&self) -> u64 {
         self.start
     }
 
     #[cfg(any(feature = "ctp", feature = "openctp"))]
-    pub(super) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
+    pub(crate) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
         let index = self
             .segments
             .binary_search_by_key(&session.start, |segment| segment.source_start)

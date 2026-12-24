@@ -58,8 +58,12 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::sync::watch;
 
+#[cfg(test)]
+use crate::bar_plan::bar_schedule;
+
 use crate::{
-    bar_schedule, history_source, periods,
+    bar_plan::periods,
+    history_source,
     calendar::ExchangeCalendar,
     common::enums::{CtpExchange, ctp_venue, split_future_id},
     common::{sdk_decimal, parse::{cached_future, same_market_definition}},

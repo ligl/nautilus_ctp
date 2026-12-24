@@ -6,17 +6,17 @@ use jiff::civil::Date;
 
 use crate::calendar::{TradingPhase, TradingSession};
 
-pub(super) const SECOND: u64 = 1_000_000_000;
-pub(super) const MINUTE: u64 = 60 * SECOND;
+pub(crate) const SECOND: u64 = 1_000_000_000;
+pub(crate) const MINUTE: u64 = 60 * SECOND;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct BarSession {
+pub(crate) struct BarSession {
     pub start: u64,
     pub end: u64,
     #[cfg(any(feature = "ctp", feature = "openctp"))]
     pub trading_day: Date,
 }
 
-pub(super) struct BarDayPlan {
+pub(crate) struct BarDayPlan {
     segments: Vec<BarSegment>,
     duration: u64,
 }
@@ -30,7 +30,7 @@ struct BarSegment {
 
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 #[derive(Clone, Copy)]
-pub(super) struct BarWindow {
+pub(crate) struct BarWindow {
     pub start: u64,
     pub end: u64,
     pub elapsed: u64,

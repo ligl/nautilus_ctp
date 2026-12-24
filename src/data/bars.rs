@@ -12,20 +12,22 @@ use nautilus_model::{
 };
 
 use crate::{
+    bar_plan::{
+        bar_schedule::{SECOND, BarSession, BarDayPlan, BarWindow},
+        periods::CalendarWindow,
+    },
     calendar::{ExchangeCalendar, TradingPhase},
 };
 
 use super::{
     observation::{CounterChange, CounterObservation},
-    periods::CalendarWindow,
-    bar_schedule::{SECOND, BarSession, BarDayPlan, BarWindow},
     bar_observation::{BarActivity, BarObservation},
 };
 pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
 
-pub(super) use crate::bar_period::{BarPeriod, period};
+pub(super) use crate::bar_plan::bar_period::{BarPeriod, period};
 #[cfg(test)]
-pub(super) use crate::bar_period::supports_instrument;
+pub(super) use crate::bar_plan::bar_period::supports_instrument;
 
 /// Publication latency budgets, not a completeness guarantee. The live
 /// default is unchanged. Historical experiments can select other budgets.

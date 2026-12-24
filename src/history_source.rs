@@ -10,9 +10,11 @@ use nautilus_model::instruments::FuturesContract;
 
 use crate::{calendar::ExchangeCalendar, market_data::CtpBar};
 
-use super::bar_period::{BarPeriod, period};
-use super::bar_schedule::{BarDayPlan, MINUTE};
-use super::periods::CalendarWindow;
+use crate::bar_plan::{
+    bar_period::{BarPeriod, period},
+    bar_schedule::{BarDayPlan, MINUTE},
+    periods::CalendarWindow,
+};
 #[cfg(any(feature = "ctp", feature = "openctp"))]
 use crate::calendar::TradingSession;
 

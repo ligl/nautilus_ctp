@@ -7,10 +7,9 @@ use nautilus_model::{
     identifiers::InstrumentId,
 };
 
-use crate::{
-    common::enums::{CtpExchange, split_future_id},
-    periods::CalendarPeriod,
-};
+use crate::common::enums::{CtpExchange, split_future_id};
+
+use super::periods::CalendarPeriod;
 
 pub(crate) fn supports_instrument(instrument: InstrumentId) -> bool {
     let Ok((contract, CtpExchange::Shfe)) = split_future_id(&instrument) else {

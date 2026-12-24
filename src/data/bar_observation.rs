@@ -6,11 +6,13 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{instruments::FuturesContract, types::Price};
 use rust_decimal::Decimal;
 
-use crate::calendar::{ExchangeCalendar, TradingPhase};
+use crate::{
+    bar_plan::bar_schedule::{MINUTE, BarSession, BarDayPlan},
+    calendar::{ExchangeCalendar, TradingPhase},
+};
 use super::{
     TimedSnapshot, validated_price,
     observation::{AuctionTrade, CounterChange, CounterObservation, verified_auction_increment},
-    bar_schedule::{MINUTE, BarSession, BarDayPlan},
 };
 
 #[derive(Clone, Copy)]
