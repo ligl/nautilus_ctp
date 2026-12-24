@@ -129,7 +129,7 @@ pub fn future_id(
         "Invalid CTP futures product");
     ensure!((1000..=9999).contains(&delivery_year) && (1..=12).contains(&delivery_month),
         "Invalid CTP futures delivery year/month");
-    let symbol = Symbol::new_checked(&format!(
+    let symbol = Symbol::new_checked(format!(
         "{product}{:02}{delivery_month:02}-{}", delivery_year % 100, exchange.mic()
     ))?;
     Ok(InstrumentId::new(symbol, ctp_venue()))

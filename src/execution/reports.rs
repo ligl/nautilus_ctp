@@ -1265,7 +1265,7 @@ mod tests {
         let short = row(CtpPositionSide::Short, 2);
         let project = |rows: &[PositionSnapshot]| independent_position_reports(
             rows, "20261201", 1.into(), &cache, account, PositionReportScope::Query(None));
-        let reports = project(&[long.clone()]).unwrap();
+        let reports = project(std::slice::from_ref(&long)).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].quantity, Quantity::from(3));
         assert_eq!(reports[0].position_side, PositionSide::Long);
@@ -1596,7 +1596,7 @@ mod tests {
         assert_eq!(reports[0].client_order_id, Some(client_order));
         assert_eq!(reports[0].order_status, OrderStatus::Accepted);
         assert_eq!(reports[0].filled_qty, Quantity::from(0));
-        for submit_status in [b'1', b'5'] {
+        for submit_status in *b"15" {
             differing[0].state = None;
             differing[0].order_submit_status = submit_status as i8;
             let reports = independent_order_reports(&differing, "20261201", observed,

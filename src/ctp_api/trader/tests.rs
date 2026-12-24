@@ -681,8 +681,10 @@ async fn discovery_filters_payloads_but_preserves_error_and_terminal() {
     callbacks.on_rsp_qry_instrument(Some(&row), None, 3, true);
     assert!(matches!(events.next().await.unwrap(),
         Event::Instrument(response, None) if response.last && response.request_id == 3));
-    let mut info = CThostFtdcRspInfoField::default();
-    info.ErrorID = 42;
+    let info = CThostFtdcRspInfoField {
+        ErrorID: 42,
+        ..Default::default()
+    };
     callbacks.on_rsp_qry_instrument(Some(&row), Some(&info), 3, false);
     assert!(matches!(events.next().await.unwrap(),
         Event::Instrument(response, None) if response.error_id == 42 && !response.last));
@@ -869,16 +871,20 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     let info = CThostFtdcRspInfoField { ErrorID: 31, ..Default::default() };
     callbacks.on_rsp_order_insert(Some(&order), None, 55, false);
     callbacks.on_err_rtn_order_insert(Some(&order), Some(&info));
-    let mut action = CThostFtdcInputOrderActionField::default();
-    action.RequestID = 42;
-    action.OrderActionRef = 3;
-    action.FrontID = 7;
-    action.SessionID = -12;
+    let mut action = CThostFtdcInputOrderActionField {
+        RequestID: 42,
+        OrderActionRef: 3,
+        FrontID: 7,
+        SessionID: -12,
+        ..Default::default()
+    };
     put(&mut action.OrderSysID, "    71", "OrderSysID").unwrap();
     callbacks.on_rsp_order_action(Some(&action), None, 56, true);
-    let mut err_action = CThostFtdcOrderActionField::default();
-    err_action.RequestID = 42;
-    err_action.OrderActionRef = 3;
+    let err_action = CThostFtdcOrderActionField {
+        RequestID: 42,
+        OrderActionRef: 3,
+        ..Default::default()
+    };
     callbacks.on_err_rtn_order_action(Some(&err_action), Some(&info));
     callbacks.on_rsp_order_insert(None, None, 57, true);
     assert!(!session_evidence.initial_evidence_unchanged());

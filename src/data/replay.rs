@@ -362,13 +362,13 @@ impl CtpReplayFeed {
         let mut state = self.state.borrow_mut();
         ensure!(state.started, "CTP replay client not started");
         let mut output = Vec::new();
-        if let Some(deadline) = state.markets.values().filter_map(InstrumentData::next_deadline).min() {
-            if deadline <= now.as_u64() {
-                ensure!(deadline == now.as_u64(), "CTP replay close timer fired late");
-                for market in state.markets.values_mut() {
-                    ensure!(market.close_due(now, now, |data| { output.push(data); Ok(true) })?,
-                        "CTP replay output interrupted");
-                }
+        if let Some(deadline) = state.markets.values().filter_map(InstrumentData::next_deadline).min()
+            && deadline <= now.as_u64()
+        {
+            ensure!(deadline == now.as_u64(), "CTP replay close timer fired late");
+            for market in state.markets.values_mut() {
+                ensure!(market.close_due(now, now, |data| { output.push(data); Ok(true) })?,
+                    "CTP replay output interrupted");
             }
         }
         Ok(output)

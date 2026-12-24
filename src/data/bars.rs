@@ -623,7 +623,7 @@ impl BarSeries {
         // Keep its coverage progress, but allocate OHLCV only for a trade
         // (including an admitted opening auction). No carried-price seed.
         if self.windows.back().is_none_or(|(last_end, _)| *last_end != end) {
-            let seed = opening_auction.map(|trade| trade.price).or_else(|| match activity {
+            let seed = opening_auction.map(|trade| trade.price).or(match activity {
                 BarActivity::Trade { price, .. } => Some(price),
                 BarActivity::NoTrade | BarActivity::Rebase | BarActivity::Unallocated { .. } => None,
             });
@@ -687,10 +687,10 @@ impl BarSeries {
     fn invalidate_current(&mut self) {
         let progress = self.progress.as_mut().expect("current window progress");
         progress.incomplete = true;
-        if self.windows.back().is_some_and(|(end, _)| *end == progress.end) {
-            if let Some((_, window)) = self.windows.pop_back() {
-                self.diagnostics.invalidated_quantity += u128::from(window.volume);
-            }
+        if self.windows.back().is_some_and(|(end, _)| *end == progress.end)
+            && let Some((_, window)) = self.windows.pop_back()
+        {
+            self.diagnostics.invalidated_quantity += u128::from(window.volume);
         }
     }
 
@@ -748,7 +748,7 @@ impl BarSeries {
                 (window.low.min(low), window.high.max(high))
             });
         let result = (|| -> Result<Bar> {
-            Ok(Bar::new_checked(
+            Bar::new_checked(
                 self.bar_type,
                 window.open,
                 high,
@@ -757,7 +757,7 @@ impl BarSeries {
                 Quantity::from_decimal_dp(window.volume.into(), instrument.size_precision)?,
                 end.into(),
                 now,
-            )?)
+            )
         })();
         match result {
             Ok(bar) => {

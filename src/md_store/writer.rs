@@ -308,11 +308,12 @@ impl Recording {
 
     /// Finishes pending writes; unclean runs retain their coverage state.
     pub fn finish(mut self, clean: bool) -> Result<()> {
-        if let Err(error) = self.raw.close() {
-            #[cfg(any(feature = "ctp", feature = "openctp"))]
+        let closed = self.raw.close();
+        #[cfg(any(feature = "ctp", feature = "openctp"))]
+        if let Err(error) = &closed {
             let _ = self.write_failed(&format!("{error:#}"));
-            return Err(error);
         }
+        closed?;
         event(&mut self.events, RunEvent::Stopped { at: now()?, clean })?;
         if clean {
             marker(&self.run_dir, "closed")?;

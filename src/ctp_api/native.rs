@@ -255,10 +255,10 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Deref for NativeFront<A, S> 
 
 impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
     fn drop(&mut self) {
-        if let Some(close) = self.take_release() {
-            if let Err(error) = Self::release_in_background(close) {
-                log::error!("CTP native Drop could not start Release: {error:#}");
-            }
+        if let Some(close) = self.take_release()
+            && let Err(error) = Self::release_in_background(close)
+        {
+            log::error!("CTP native Drop could not start Release: {error:#}");
         }
     }
 }

@@ -3534,10 +3534,10 @@ fn soak_data_subscription_lifecycle() {
         let now = raw.ts_init;
         let mut output = Vec::new();
         let mut sink = |event: Data| -> Result<bool> {
-            if let Data::Bar(bar) = &event {
-                if let Some(previous) = last_bar.insert(bar.bar_type, bar.ts_event) {
-                    assert!(bar.ts_event > previous, "published Bar reopened or duplicated");
-                }
+            if let Data::Bar(bar) = &event
+                && let Some(previous) = last_bar.insert(bar.bar_type, bar.ts_event)
+            {
+                assert!(bar.ts_event > previous, "published Bar reopened or duplicated");
             }
             output.push(event);
             Ok(true)

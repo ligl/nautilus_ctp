@@ -306,10 +306,7 @@ fn failed(request_id: UUID4, reason: impl std::fmt::Display) -> DataEvent {
 }
 
 fn timestamp(value: Option<Timestamp>) -> Result<Option<UnixNanos>> {
-    value
-        .map(try_datetime_to_unix_nanos)
-        .transpose()
-        .map_err(Into::into)
+    value.map(try_datetime_to_unix_nanos).transpose()
 }
 
 pub(super) fn missing_store(

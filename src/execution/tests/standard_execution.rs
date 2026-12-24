@@ -1245,7 +1245,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if actual { 1 } else { 0 });
             if actual {
                 let owner = cache.client_order_id(&private).context("Missing private order in Core")?;
-                let order = cache.order(&owner).context("Missing private order")?;
+                let order = cache.order(owner).context("Missing private order")?;
                 assert_eq!(order.venue_order_id(), Some(private));
                 assert_eq!(order.status(), final_status);
                 assert!(order.trade_ids().is_empty());

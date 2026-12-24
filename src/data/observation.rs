@@ -318,18 +318,16 @@ pub(super) fn auction_trade(
             && first_trading_phase == Some(&matching)
         {
             (current.volume, current.turnover)
-        } else if let Some(delta) = ordinary.filter(|_| {
-            prior_continuous.is_some_and(|prior| {
-                // The last second of continuous trading is still a trading
-                // interval. A positive difference may contain its trades
-                // even when the amount equals the later matching price.
-                previous.phase == Some(*prior)
-                    && previous.ts_event == prior.end
-            })
-        }) {
-            (delta.quantity, delta.turnover)
         } else {
-            return None;
+            let delta = ordinary.filter(|_| {
+                prior_continuous.is_some_and(|prior| {
+                    // The last second of continuous trading is still a trading
+                    // interval. A positive difference may contain its trades
+                    // even when the amount equals the later matching price.
+                    previous.phase == Some(*prior) && previous.ts_event == prior.end
+                })
+            })?;
+            (delta.quantity, delta.turnover)
         }
     };
     verified_auction_increment(snapshot, instrument, quantity, turnover_delta)

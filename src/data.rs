@@ -288,7 +288,7 @@ impl CtpDataClient {
         let mut identities =
             std::collections::HashSet::with_capacity(config.instrument_ids.len());
         for id in &config.instrument_ids {
-            let exchange = split_future_id(&id)?.1;
+            let exchange = split_future_id(id)?.1;
             let calendar = config.calendar.exchange(exchange)
                 .with_context(|| format!("CTP calendar has no {exchange} data for {id}"))?;
             ensure!(

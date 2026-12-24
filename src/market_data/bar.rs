@@ -36,7 +36,7 @@ impl CtpBar {
         ensure!(
             open_interest.precision == 0
                 && open_interest.raw() <= QUANTITY_RAW_MAX
-                && open_interest.raw() % FIXED_SCALAR as QuantityRaw == 0,
+                && open_interest.raw().is_multiple_of(FIXED_SCALAR as QuantityRaw),
             "CtpBar open interest must be a representable whole-contract quantity"
         );
         Ok(Self {
@@ -268,7 +268,7 @@ impl CustomDataTrait for CtpBar {
         )?))
     }
     fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
-        Arc::new(self.clone())
+        Arc::new(*self)
     }
     fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
         other.as_any().downcast_ref::<Self>() == Some(self)
@@ -304,7 +304,7 @@ mod tests {
         CtpBar::register_json().unwrap();
         for value in [0, 100] {
             let expected = sample("1-MINUTE", value);
-            let [Data::Bar(bar), Data::Custom(custom)] = expected.clone().into_backtest_data()
+            let [Data::Bar(bar), Data::Custom(custom)] = expected.into_backtest_data()
             else {
                 panic!("expected ordered Bar and CtpBar");
             };

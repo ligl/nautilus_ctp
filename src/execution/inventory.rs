@@ -309,7 +309,7 @@ impl PhysicalInventory {
             let position = match row.position {
                 ClosePosition::Dated { today, yesterday } => {
                     let bucket = |value: CloseBucket| -> Result<PhysicalBucket> {
-                        Ok(PhysicalBucket::default().adjust(lots(value.quantity)?, lots(value.reserved)?)?)
+                        PhysicalBucket::default().adjust(lots(value.quantity)?, lots(value.reserved)?)
                     };
                     PhysicalPosition::Dated([bucket(today)?, bucket(yesterday)?])
                 }
@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(long.dated_buckets().unwrap().0.reserved, Quantity::from(0));
         assert_eq!(short.dated_buckets().unwrap().0.available().unwrap(), Quantity::from(0));
         assert_eq!(short.dated_buckets().unwrap().0.reserved, Quantity::from(1));
-        assert!(project(&positions, &[close.clone()]).is_err());
+        assert!(project(&positions, std::slice::from_ref(&close)).is_err());
         assert!(project(&positions, &[open.clone(), open.clone(), close.clone()]).is_err());
         let mut wrong = open.clone();
         wrong.quantity = 2;
@@ -1164,12 +1164,12 @@ mod tests {
             let canceled = InvestorRow::order_for_test(native, "test", "investor", "funds", "43");
             // A terminal row must not be counted as a working reservation,
             // including while a stale freeze is still visible.
-            assert!(project(&single, &[canceled.clone()]).is_err());
+            assert!(project(&single, std::slice::from_ref(&canceled)).is_err());
             single[0].short_frozen = 0;
             let released = project(&single, &[canceled])?;
             assert_eq!(PhysicalInventory::from_baseline(&released)?.available(id, PositionSide::Long, offset)?, Quantity::from(1));
 
-            let rows = project(&positions, &[order.clone()])?;
+            let rows = project(&positions, std::slice::from_ref(&order))?;
             let capacity = rows[0].capacity()?;
             assert_eq!(capacity, if dated {
                 CloseCapacity::Dated { today: Quantity::from(1), yesterday: Quantity::from(4) }
@@ -1186,7 +1186,7 @@ mod tests {
             assert!(project(&positions, &[]).is_err());
             assert!(project(&positions, &[order.clone(), order.clone()]).is_err());
             positions[0].short_frozen = 1;
-            assert!(project(&positions, &[order.clone()]).is_err());
+            assert!(project(&positions, std::slice::from_ref(&order)).is_err());
             positions[0].short_frozen = 2;
             if !dated {
                 positions[0].today = 8;

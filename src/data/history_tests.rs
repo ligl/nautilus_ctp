@@ -164,7 +164,7 @@ impl DataActor for Consumer {
             return Ok(());
         }
         if self.ready {
-            if let Err(error) = self.apply(bar.clone()) {
+            if let Err(error) = self.apply(*bar) {
                 self.ready = false;
                 self.failed = true;
                 return Err(error);
@@ -172,7 +172,7 @@ impl DataActor for Consumer {
         } else if self.buffered.len() == 8 {
             self.failed = true;
         } else {
-            self.buffered.push(bar.clone());
+            self.buffered.push(*bar);
         }
         Ok(())
     }
@@ -183,11 +183,10 @@ impl DataActor for Consumer {
             .context("Vec<CustomData> expected")?;
         for row in rows {
             self.historical.push(
-                row.data
+                *row.data
                     .as_any()
                     .downcast_ref::<CtpBar>()
-                    .context("CtpBar expected")?
-                    .clone(),
+                    .context("CtpBar expected")?,
             );
         }
         Ok(())
@@ -382,7 +381,7 @@ fn actor_history_warmup_and_replay_share_native_cache_and_indicator_paths() {
     assert_eq!(extended().custom_count, 2);
     assert_eq!(peer().custom_count, 2);
     peer().unsubscribe_data(key.clone(), Some(client_id), None);
-    assert_eq!(engine.borrow().subscribed_custom_data(), [key.clone()]);
+    assert_eq!(engine.borrow().subscribed_custom_data(), std::slice::from_ref(&key));
     assert!(cache.borrow().bar(&kind).is_some());
     assert_eq!(cache.borrow().custom_data_history(&key).len(), 1);
     assert_eq!(extended().automatic.borrow().count, 0);
@@ -725,7 +724,7 @@ mod live_history_overlap {
                 );
                 ensure!(
                     self.delivery.borrow_mut().extensions[index]
-                        .replace(bar.clone())
+                        .replace(*bar)
                         .is_none(),
                     "Duplicate real-time CtpBar"
                 );

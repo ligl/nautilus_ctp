@@ -78,7 +78,7 @@ impl CtpBar {
                     custom.data_type == kind,
                     "Noncanonical Catalog CtpBar identity"
                 );
-                Ok(item.clone())
+                Ok(*item)
             })
             .collect()
     }
@@ -409,7 +409,7 @@ mod tests {
             assert_eq!(
                 CtpBar::query_catalog(&mut catalog, bar.bar_type, bar.ts_init, bar.ts_init)
                     .unwrap(),
-                [bar.clone()]
+                std::slice::from_ref(bar)
             );
             let mut fields = batch.schema().fields().to_vec();
             let index = batch.schema().index_of("open_interest").unwrap();
@@ -445,6 +445,6 @@ mod tests {
             }
         }
         assert_ne!(paths[0].parent(), paths[1].parent());
-        assert!(CtpBar::encode_batch(&minute.metadata(), &[minute.clone(), day]).is_err());
+        assert!(CtpBar::encode_batch(&minute.metadata(), &[minute, day]).is_err());
     }
 }
