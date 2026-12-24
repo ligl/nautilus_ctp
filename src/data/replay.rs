@@ -4,8 +4,37 @@
 //! only by the historical runtime at virtual receipt/close times. No native
 //! session, separate aggregation algorithm or realtime receipt is involved.
 
-use super::*;
-use crate::{calendar::TradingCalendar, common::parse::validate_definition};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use nautilus_common::{
+    clients::DataClient,
+    clock::Clock,
+    messages::data::{
+        RequestBars, RequestCustomData, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+        SubscribeCustomData, SubscribeQuotes, SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas,
+        UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
+    },
+};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    data::{BarType, Data, DataType, custom::ensure_custom_data_json_registered},
+    identifiers::{ClientId, InstrumentId, Venue},
+    instruments::FuturesContract,
+};
+
+use crate::{
+    calendar::TradingCalendar,
+    common::{enums::{ctp_venue, split_future_id}, parse::validate_definition},
+    history_source,
+    market_data::{CtpBar, CtpTick, RawMarketData},
+};
+use super::{
+    bars, history, require_market_product,
+    projection::{InstrumentData, MarketCalendar},
+    subscriptions::{BookChannel, Subscriptions, require_bar_calendar, supported_book_depth},
+};
 
 mod driver;
 pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};

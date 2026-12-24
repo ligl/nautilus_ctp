@@ -11,7 +11,7 @@ use crate::{
     calendar::{ExchangeCalendar, TradingPhase},
 };
 use super::{
-    TimedSnapshot, validated_price,
+    projection::{TimedSnapshot, validated_price},
     observation::{AuctionTrade, CounterChange, CounterObservation, verified_auction_increment},
 };
 
@@ -542,7 +542,7 @@ mod tests {
     fn bar_hotpath_layout() {
         // Diagnostic only: Rust default repr and executable RSS are not
         // fixed ABI contracts. Do not impose machine-specific size limits.
-        type Market = super::super::InstrumentData<'static, u64>;
+        type Market = super::super::projection::InstrumentData<'static, u64>;
         println!("BAR_LAYOUT SourceEndpoint={} OpeningAuctionState={} BarObservationState={} ContinuityEvidence={} BarObservation={} InstrumentData={} InstrumentData_align={}",
             size_of::<SourceEndpoint>(), size_of::<OpeningAuctionState>(),
             size_of::<BarObservationState>(), size_of::<ContinuityEvidence>(),

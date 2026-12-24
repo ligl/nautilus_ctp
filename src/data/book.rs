@@ -10,7 +10,7 @@ use nautilus_model::{
 
 use crate::market_data::CTP_BOOK_LEVELS;
 
-use super::{BookLevel, TimedSnapshot, validated_price};
+use super::projection::{BookLevel, TimedSnapshot, validated_price};
 
 #[derive(Default)]
 pub(super) struct BookSnapshots {

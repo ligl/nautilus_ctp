@@ -70,7 +70,7 @@ impl nautilus_common::actor::indicators::ActorIndicator for SharedIndicator {
     }
 }
 use nautilus_model::{
-    data::Bar,
+    data::{Bar, CustomData},
     identifiers::{ActorId, TraderId},
 };
 

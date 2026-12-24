@@ -10,7 +10,7 @@ use nautilus_model::{
 };
 
 use crate::calendar::TradingPhase;
-use super::{TimedSnapshot, observation::{AuctionTrade, CounterChange, CounterObservation}};
+use super::{projection::TimedSnapshot, observation::{AuctionTrade, CounterChange, CounterObservation}};
 
 #[derive(Default)]
 pub(super) struct TradeTicks {

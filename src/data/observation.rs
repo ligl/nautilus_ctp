@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use crate::calendar::{CalendarQueryError, ExchangeCalendar, TradingPhase, TradingSession};
 
-use super::TimedSnapshot;
+use super::projection::TimedSnapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CounterIssue {

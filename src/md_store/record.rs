@@ -89,24 +89,27 @@ impl ClientRecording {
                     root.display()
                 );
                 let _ = ready.send(Ok(()));
-                let result = write_events(recording, |timeout| {
-                    if receiver.is_stopped() {
-                        return Ok(match receiver.try_recv() {
-                            Ok(input) => Input::Adapter(input),
-                            Err(_) => Input::Finish {
-                                clean: worker_clean.load(Ordering::Acquire),
-                                dropped_at: receiver.first_dropped_at(),
-                            },
-                        });
-                    }
-                    match receiver.recv_timeout(timeout) {
-                        Ok(input) => Ok(Input::Adapter(input)),
-                        Err(RecvTimeoutError::Disconnected) => Ok(Input::Finish {
-                            clean: worker_clean.load(Ordering::Acquire),
-                            dropped_at: receiver.first_dropped_at(),
-                        }),
-                        Err(error) => Err(error),
-                    }
+                let result = write_events(recording, |recording, timeout| {
+                    let finished = || {
+                        Some((
+                            worker_clean.load(Ordering::Acquire),
+                            receiver.first_dropped_at(),
+                        ))
+                    };
+                    let input = if receiver.is_stopped() {
+                        match receiver.try_recv() {
+                            Ok(input) => input,
+                            Err(_) => return Ok(finished()),
+                        }
+                    } else {
+                        match receiver.recv_timeout(timeout) {
+                            Ok(input) => input,
+                            Err(RecvTimeoutError::Disconnected) => return Ok(finished()),
+                            Err(RecvTimeoutError::Timeout) => return Ok(None),
+                        }
+                    };
+                    write_adapter_event(recording, input)?;
+                    Ok(None)
                 });
                 if let Err(error) = result {
                     log::error!(
@@ -219,7 +222,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 ready
                     .send(())
                     .context("Recording host stopped during startup")?;
-                write_events(recording, |timeout| receiver.recv_timeout(timeout))
+                write_events(recording, |recording, timeout| {
+                    write_standalone_event(recording, receiver.recv_timeout(timeout))
+                })
             })();
             if result.is_err() {
                 handle.stop();
@@ -337,7 +342,6 @@ enum Input {
     Definitions(Vec<InstrumentAny>),
     Data(CustomData),
     Socket(UnixNanos, bool),
-    Adapter(RecordingEvent),
     Finish {
         clean: bool,
         dropped_at: Option<UnixNanos>,
@@ -416,9 +420,13 @@ impl DataActor for RecorderActor {
     }
 }
 
+// Queue ownership differs between the standalone host and the client
+// recorder. Share only the writer's termination and flush policy.
+type RunEnd = (bool, Option<UnixNanos>);
+
 fn write_events(
     mut recording: Recording,
-    mut receive: impl FnMut(Duration) -> Result<Input, RecvTimeoutError>,
+    mut receive: impl FnMut(&mut Recording, Duration) -> Result<Option<RunEnd>>,
 ) -> Result<()> {
     let result = pump_events(&mut recording, &mut receive);
     match result {
@@ -439,40 +447,16 @@ fn write_events(
 
 fn pump_events(
     recording: &mut Recording,
-    receive: &mut impl FnMut(Duration) -> Result<Input, RecvTimeoutError>,
-) -> Result<(bool, Option<UnixNanos>)> {
+    receive: &mut impl FnMut(&mut Recording, Duration) -> Result<Option<RunEnd>>,
+) -> Result<RunEnd> {
     let flush_interval = Duration::from_secs(1);
     let mut deadline = Instant::now() + flush_interval;
     loop {
-        match receive(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Input::Definitions(definitions)) => recording.instruments(definitions)?,
-            Ok(Input::Data(data)) => {
-                let data = data.data.as_any();
-                if let Some(bar) = data.downcast_ref::<CtpBar>() {
-                    recording.bar(*bar)?;
-                } else {
-                    let tick = data
-                        .downcast_ref::<CtpTick>()
-                        .context("Recording actor received an unexpected custom payload")?;
-                    recording.snapshot(tick.clone())?;
-                }
-            }
-            Ok(Input::Socket(at, connected)) => recording.socket(at, connected)?,
-            Ok(Input::Adapter(event)) => match event {
-                RecordingEvent::Definitions(definitions) => {
-                    recording.instruments(definitions.into_iter().map(Into::into).collect())?;
-                }
-                RecordingEvent::Snapshot(snapshot) => recording.snapshot(snapshot.into_tick())?,
-                RecordingEvent::Bar(bar) => {
-                    if validate_bar_type(bar.bar_type).is_ok() {
-                        recording.bar(bar)?;
-                    }
-                }
-                RecordingEvent::Socket { at, connected } => recording.socket(at, connected)?,
-            },
-            Ok(Input::Finish { clean, dropped_at }) => return Ok((clean, dropped_at)),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok((false, None)),
+        if let Some(finished) = receive(
+            recording,
+            deadline.saturating_duration_since(Instant::now()),
+        )? {
+            return Ok(finished);
         }
         if Instant::now() >= deadline {
             recording.flush()?;
@@ -481,9 +465,105 @@ fn pump_events(
     }
 }
 
+fn write_standalone_event(
+    recording: &mut Recording,
+    input: std::result::Result<Input, RecvTimeoutError>,
+) -> Result<Option<RunEnd>> {
+    match input {
+        Ok(Input::Definitions(definitions)) => recording.instruments(definitions)?,
+        Ok(Input::Data(data)) => {
+            let data = data.data.as_any();
+            if let Some(bar) = data.downcast_ref::<CtpBar>() {
+                recording.bar(*bar)?;
+            } else {
+                let tick = data
+                    .downcast_ref::<CtpTick>()
+                    .context("Recording actor received an unexpected custom payload")?;
+                recording.snapshot(tick.clone())?;
+            }
+        }
+        Ok(Input::Socket(at, connected)) => recording.socket(at, connected)?,
+        Ok(Input::Finish { clean, dropped_at }) => return Ok(Some((clean, dropped_at))),
+        Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => return Ok(Some((false, None))),
+    }
+    Ok(None)
+}
+
+fn write_adapter_event(recording: &mut Recording, event: RecordingEvent) -> Result<()> {
+    match event {
+        RecordingEvent::Definitions(definitions) => {
+            recording.instruments(definitions.into_iter().map(Into::into).collect())?;
+        }
+        RecordingEvent::Snapshot(snapshot) => recording.snapshot(snapshot.into_tick())?,
+        RecordingEvent::Bar(bar) => {
+            if validate_bar_type(bar.bar_type).is_ok() {
+                recording.bar(bar)?;
+            }
+        }
+        RecordingEvent::Socket { at, connected } => recording.socket(at, connected)?,
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_inputs_keep_distinct_queue_payloads_and_finish_semantics() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let calendar = Arc::new(TradingCalendar::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/trading-calendar"),
+        )?);
+        let at = UnixNanos::from(1_791_550_800_000_000_000);
+        let mut recording = Recording::start(root.path(), calendar)?;
+
+        // The standalone queue never carries the larger native payload.
+        assert!(std::mem::size_of::<Input>() < std::mem::size_of::<RecordingEvent>());
+        assert_eq!(
+            write_standalone_event(&mut recording, Err(RecvTimeoutError::Timeout))?,
+            None
+        );
+        assert_eq!(
+            write_standalone_event(&mut recording, Ok(Input::Socket(at, true)))?,
+            None
+        );
+        write_adapter_event(
+            &mut recording,
+            RecordingEvent::Socket {
+                at,
+                connected: false,
+            },
+        )?;
+        assert_eq!(
+            write_standalone_event(&mut recording, Err(RecvTimeoutError::Disconnected))?,
+            Some((false, None))
+        );
+        recording.finish(false)?;
+
+        let run = fs::read_dir(root.path().join("ctp-md-store/runs"))?
+            .next()
+            .context("Missing recording run")??
+            .path();
+        let journal = fs::read_to_string(run.join("events.jsonl"))?;
+        let rows = journal
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"event": "socket", "at": at, "connected": true})
+        );
+        assert_eq!(
+            rows[2],
+            serde_json::json!({"event": "socket", "at": at, "connected": false})
+        );
+        assert_eq!(rows[3]["event"], "stopped");
+        assert_eq!(rows[3]["clean"], false);
+        assert!(!run.join("closed").exists());
+        Ok(())
+    }
 
     #[test]
     fn writer_records_the_first_queue_gap_and_keeps_the_run_unsealed() -> Result<()> {
@@ -493,11 +573,14 @@ mod tests {
         )?);
         let at = UnixNanos::from(1_791_550_800_000_000_000);
         let recording = Recording::start(root.path(), calendar)?;
-        let outcome = write_events(recording, |_| {
-            Ok(Input::Finish {
-                clean: true,
-                dropped_at: Some(at),
-            })
+        let outcome = write_events(recording, |recording, _| {
+            write_standalone_event(
+                recording,
+                Ok(Input::Finish {
+                    clean: true,
+                    dropped_at: Some(at),
+                }),
+            )
         });
         assert!(outcome.unwrap_err().to_string().contains("queue overflow"));
         let run = fs::read_dir(root.path().join("ctp-md-store/runs"))?
