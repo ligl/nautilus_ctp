@@ -94,6 +94,11 @@ Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorde
 
 详见[原生身份与覆盖复核](ctp-6713-native-evidence-review.md)及[费用证据](ctp-6713-commission-verification.md)。缺真实费用、原始身份或窗口覆盖时仍按未知处理。
 
+## 六所行情语义审计工具（2026-12-26）
+
+- 扩展 RB 专用离线原生分窗审计为六所合约限定、原生定义与业务日历驱动的诊断工具，新增量额单位候选、竞价/跨阶段观测、分窗回退及输入 SHA 记录。现有生产 Bar 准入与聚合语义未改。
+- `python3 tests/regression/test-research-native-boundary-latency.py` 10/10；依赖其入口的 `python3 tests/regression/test-research-native-close-policies.py` 6/6，均通过。合成夹具不替代真实行情。本机原六所日盘采集待执行[审计命令](data-acceptance.md#六所原生行情语义审计2026-12-26)，未连接柜台、未运行 Rust 或完整回归。
+
 ## 既有里程碑索引
 
 ### Nautilus 0.71.0 升级（2026-12-18）

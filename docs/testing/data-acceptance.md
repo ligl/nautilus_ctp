@@ -52,6 +52,59 @@ RB2701、RB2709 当日官方终值与所查帧各八项一致；原生 MD 的交
 
 原生与 GM 在明确窗口按负半秒对齐：RB2701 有 10,858 组相等、2 组仅 GM；RB2709 有 10,114 组相等、50 组字段不同、1 组仅 GM。严格匹配均未通过，不能把偏移当作全市场固定规则，也不能据此自动修补原生记录。[逐组结果和 SHA](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/data-acceptance.md#L526-L531) · [WH6 逐键与官方日期独立复核](goldminer-rb2701-20261215.md)
 
+### 六所原生行情语义审计（2026-12-26）
+
+[离线审计工具](../../tests/regression/research-native-boundary-latency.py) 接受
+六所交易所限定的普通期货合约（例如 `CZCE.MA701`），复用对应业务日的
+品种时段与原生 Trader 合约定义。默认要求成功结束的原始 Instrument 查询
+（可与行情采集来自同一文件，也可以显式指定 `--instrument-capture`）。
+仅观测时间时须显式使用 `--time-only`；没有乘数就不给出量额单位判断。
+`--snapshot-only` 仅允许没有订阅证据的快照留样，不证明订阅连续，
+也不把含错误/断连的采集当作成功。
+
+CSV 记录各候选分窗的边界与超截止证据；`--summary` 输出机器可读 JSON，
+包括原采集/合约/日历 SHA、各计划阶段的首末观测和毫秒分布、
+plain 与 exact-half-second 两个候选的映射回退（含零量观测）、
+原生量额增量分别与 `price × quantity`、`price × quantity × multiplier` 的
+精确诊断（区分同阶段、竞价衔接、其他跨阶段与未知；一单位与多单位观察
+分开，保留源文件行号见证）。任何等式匹配都不证明根内成交路径、真实成交额
+单位或竞价归属；候选映射仅作比较。空阶段说明本样本未观察，不证明没有成交。
+原生时间、值和文件不改写，空 ExchangeID 单独计数。失败不产出半成品，
+输出以独占创建模式写入。结果为 `DIAGNOSTIC_ONLY`，不授予生产准入。
+
+复用 2026-12-16 已有九合约采集（不联网、不连接柜台）：
+
+```bash
+cd ~/workspace/nautilus_ctp
+mapfile -d '' -t CAPTURES < <(find test_data/local/evidence -path '*/run-1797397310034017870-71628/events.jsonl' -print0)
+test "${#CAPTURES[@]}" -eq 1 || { echo "需要唯一的已有原生采集"; exit 1; }
+CAPTURE="${CAPTURES[0]}"
+mkdir -p test_data/local/evidence/validation
+RUN=$(mktemp -d test_data/local/evidence/validation/six-exchange-bar-audit.XXXXXX)
+python3 tests/regression/research-native-boundary-latency.py "$CAPTURE" --inspect
+printf 'symbol\texit\n' > "$RUN/status.tsv"
+for symbol in SHFE.rb2701 SHFE.rb2709 DCE.m2701 DCE.jd2709 DCE.y2709 CZCE.MA701 INE.sc2701 CFFEX.IF2701 GFEX.ps2701; do
+    if python3 tests/regression/research-native-boundary-latency.py "$CAPTURE" \
+        --symbol "$symbol" --trading-day 2026-12-16 \
+        --output "$RUN/$symbol.csv" --summary "$RUN/$symbol.json" \
+        > "$RUN/$symbol.log" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\t%s\n' "$symbol" "$rc" >> "$RUN/status.tsv"
+done
+cat "$RUN/status.tsv"
+printf 'Evidence: %s\n' "$RUN"
+```
+
+如原行情文件不含成功终止的原生合约查询，使用 `--instrument-capture`
+指向含相应原生定义的独立已有采集；多重连接时根据 `--inspect`
+输出选择 `--connection`。不伪造乘数或以交换所推测替代原始身份。
+仅在明确需要时间诊断时使用 `--time-only`，此时量额单位不成立。
+旧日盘样本不覆盖所有竞价和夜盘；未覆盖阶段须补用已有独立样本，
+不可由日盘统计外推。原生私有记录及报告不提交 Git。
+
 ## 复跑入口
 
 ```bash
