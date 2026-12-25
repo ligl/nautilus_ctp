@@ -21,6 +21,9 @@ pub use data::replay;
 // Window planning and the history contract do not require a native SDK.
 mod bar_plan;
 pub mod history_source;
+// Consumer-local CtpBar handoff uses the native DataActor API, not an SDK.
+#[path = "data/warmup.rs"]
+pub mod warmup;
 #[cfg(all(feature = "md-store", any(feature = "openctp", feature = "ctp")))]
 pub(crate) use data::recording;
 #[cfg(any(feature = "openctp", feature = "ctp"))]

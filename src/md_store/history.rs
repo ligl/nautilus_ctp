@@ -3,7 +3,10 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     calendar::TradingCalendar,
     exchange::split_future_id,
-    history_source::{BarHistoryQuery, BarHistoryResult, BarHistorySource, bar_window_ends},
+    history_source::{
+        BarHistoryQuery, BarHistoryResult, BarHistorySource, bar_window_ends,
+        select_visible_contract,
+    },
     market_data::CtpBar,
 };
 use anyhow::{Context, Result, ensure};
@@ -55,7 +58,13 @@ impl StoreHistory {
             query.end
         };
         let instrument = query.bar_type.instrument_id();
-        let definition = store.future(instrument)?;
+        let definition = select_visible_contract(
+            store
+                .catalog
+                .query_instruments(Some(&[instrument.to_string()]))?,
+            instrument,
+            query.available_at,
+        )?;
         let exchange = self
             .calendar
             .exchange(split_future_id(&instrument)?.1)

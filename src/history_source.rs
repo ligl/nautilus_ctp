@@ -1,5 +1,9 @@
 //! Standard Bar and CtpBar history supplied by the host that owns the persisted data.
 
+mod contract;
+
+pub use contract::{same_market_contract, select_visible_contract};
+
 use std::num::NonZeroUsize;
 
 use anyhow::{Result, ensure};

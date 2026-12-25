@@ -2,6 +2,17 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `930aa1a20ced4b7498718ba423657df951c94fa3`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## CtpBar 消费会话：2026-12-26 定向验证
+
+默认原厂 CTP 6.7.13、默认精度、Debug，启用 `md-store`，无柜台连接。以下是本次阶段验证，不代替双 SDK 或高精度全量回归。
+
+| 离线命令 | 结果与边界 |
+| --- | --- |
+| `cargo test --locked --offline --features md-store --lib warmup::` | 8/8。真实 DataEngine、CTP Replay 客户端、Parquet Store 和 4 个原生消费者共用行情：预热者去重交付，普通消费者不受影响，提前关闭者不被迟到响应重新打开，历史不完整者收到 2 条部分载荷但交付 0 条；部分历史及运行期缺口失败立即释放其订阅，不影响普通消费者。另验证历史合约可见时刻、多周期、缺口与休市、错误身份、溢出和冲突重复。 |
+| `cargo test --locked --offline --features md-store --lib history_source::contract::` | 4/4。只选最近可见版本；同一初始化时刻定义冲突拒绝，跨时刻非行情属性可变，行情事实及定点精度不能漂移。 |
+
+此阶段在隔离构建副本中使用锁定 revision 的 Nautilus / ctp2rs 源码，registry 的 437 个包名称、版本、来源和校验和均与仓库锁一致。仓库清单与锁未改。未测试实盘、OpenCTP、高精度或完整矩阵。
+
 ## 最近离线专项回归：2026-12-24
 
 以下按实际源码提交分别记录，不与旧全量回归累加。Rust 1.100.1 / Linux x86-64，锁定依赖离线，未连接柜台。

@@ -78,6 +78,14 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 锁定版 Nautilus Core 用响应的时间范围筛选 `ts_init`。若已选中的收线 Bar 在窗口结束后才发布，Adapter 将响应的上界调整到这些记录的实际发布时间。实际选取仍受原请求窗口和请求时点约束，Bar 的两个时间字段保持原值。
 
+### CtpBar 的消费会话
+
+标准 Bar 继续使用 Nautilus 的 `request_bars` / `update_subscriptions`。该机制不缓存 CustomData。需要持仓量的原生 DataActor 或 Strategy 在自己的 [CtpBarSession](../../src/data/warmup.rs) 中声明同一客户端的 BarType、已选合约、历史起止收线标签和缓冲上限，并把启动、CustomData、响应信封及停止四个 hook 委托给 `CtpBarConsumer`。会话通过 Core 的 `subscribe_data` 和 `request_data` 工作；消费者只处理 `on_ctp_bar` 放行的原始 CtpBar，不重复处理 `on_historical_data` 的部分载荷。
+
+一个会话可订阅多个周期，各周期的历史都完整且历史/实时重叠一致才统一放行。历史行按交易日历检验，`ts_init` 不晚于启动截止时刻；完全相同的重叠只交付一次，失败响应即使带有部分行也不启动消费。启动之后只接受下一实际计划窗口；休市不补 Bar，窗口缺失、重复冲突或缓冲溢出都停止本次交付，并立即经 Core 释放本会话取得的订阅；失败通知只发送一次。未收到下一根时无法仅以沉默认定缺口，等待超时属于宿主。会话在自己的 actor 上关闭，不中断使用相同订阅的其他消费者，也不回灌标准 Bar 或共享 Cache。有限观察何时达标由宿主判断，不是预热的完成条件。
+
+历史窗口覆盖使用请求可见时刻的合约定义，不能借用未来版本；同一初始化时刻的不同定义拒绝。不同时间仅非行情属性变化时，可选最近可见版本。此选择与实时启动时的行情属性比对均复用 [history_source](../../src/history_source/contract.rs)。
+
 ## 无 SDK 历史读取与计划窗口
 
 仅启用 `md-store`（关闭默认 SDK feature）即可使用 `md_store::Store`、`market_data::CtpBar`、`calendar` 和 `history_source` 的公共计划窗口函数。`history_source` 的计划功能本身不依赖 `md-store`。`StoreHistory`、`record`、`reconcile`、`aggregate` 实现需同时启用 `md-store` 与 `ctp` 或 `openctp`；Live/Replay 工厂需 SDK 家族 feature；不应把无 SDK 历史读取描述为包含完整客户端或聚合 CLI。
