@@ -7,7 +7,7 @@
 - GM 3.0.193 年度采集首次终端连接失败（1001），重试成功；SHFE 267、INE 69、DCE 255、CZCE 274、CFFEX 32、GFEX 59 个年度重叠合约，INE.ec2702 单查为空，其他 EC 合约提供同品种时段；无 pending 品种。
 - 六所各 243 个交易日；SHFE、INE、DCE、CZCE 各 236 个夜盘锚点，CFFEX、GFEX 无夜盘。逐日核对年度休市安排和节前夜盘锚点通过。保留 2026 年模板及归属，追加 2027 年有效区间。CFFEX 股指/国债覆盖分别至 9 月 17 日/9 月 10 日，GFEX PD/PT 至 12 月 14 日，INE EC 至 12 月 27 日；DCE L-F、PP-F、V-F 缺失年度归属。2027 年末自然日夜盘覆盖仍需 2028 年事实。
 - 本地原始归档（Git 忽略）`test_data/local/evidence/validation/calendar/run-20261226-2027/gm-calendar.tar.gz`，SHA-256 `78e469995cea0aca6cc63cc78988ff2ff16de90907cf3f1538d1b17c63d030dd`；同一归档离线重生成的 12 份 TOML 和报告逐字节一致。
-- Python 生成器测试 29/29；现有本机 `target/debug/ctp-calendar` 对独立候选和合并配置均加载通过，SHFE RB `2026-12-31` 至 `2027-12-30` 覆盖通过，`2026-12-31T21:00:00+08:00` 返回 closed。`cargo test --locked --offline --no-default-features --test calendar` 退出 101，本机缺锁定 Nautilus a9acb694 checkout，未重新编译 Rust 消费端；跨年覆盖断言已同步更新。后续临时调整、品种新挂牌及缺失覆盖仍需验证；未连接 CTP 前置。
+- Python 生成器测试 29/29；现有本机 `target/debug/ctp-calendar` 对独立候选和合并配置均加载通过，SHFE RB `2026-12-31` 至 `2027-12-30` 覆盖通过，`2026-12-31T21:00:00+08:00` 返回 closed。`cargo test --locked --offline --no-default-features --test calendar` 退出 101，本机缺锁定 Nautilus a9acb694 checkout，未重新编译 Rust 消费端；跨年覆盖断言已同步更新，随后 qcore 补验 12/12 通过，见下节。后续临时调整、品种新挂牌及缺失覆盖仍需验证；未连接 CTP 前置。
 
 ## 2026-12-26：Nautilus a9acb694 依赖升级离线回归
 
@@ -19,7 +19,21 @@
 | `cargo test --locked --offline --features md-store,high-precision --no-fail-fast` | 594 项通过、0 失败、22 个原定忽略。 |
 | `cargo test --locked --offline --no-default-features --features openctp,md-store,high-precision --no-fail-fast` | 594 项通过、0 失败、22 个原定忽略。 |
 
-全量驱动退出码为 1；原厂 CTP 与 OpenCTP 的 `native_two_contracts_during_history_requests` 均在云端报 `Operation not permitted (os error 1)`，未完成历史并发证明。需在 qcore 对同一提交补验；之前版本的 qcore 成功记录不能替代本轮。高精度是 Rust 测试矩阵，不是高精度完整原生夹具或 Release 性能验收。没有修改上游 Core、没有绕过测试、没有接入真实或模拟交易柜台。生产准入边界保持不变。
+全量驱动退出码为 1；原厂 CTP 与 OpenCTP 的 `native_two_contracts_during_history_requests` 均在云端报 `Operation not permitted (os error 1)`，未完成历史并发证明。随后在 qcore 以包含新年度日历、Adapter 和夹具源码相同的提交补验，见下节。之前版本的 qcore 成功记录不能替代本轮。高精度是 Rust 测试矩阵，不是高精度完整原生夹具或 Release 性能验收。没有修改上游 Core、没有绕过测试、没有接入真实或模拟交易柜台。生产准入边界保持不变。
+
+## qcore 补验：b3afb42（2026-12-26，上海时间）
+
+本机 Ubuntu 26.04 / Rust 1.100.1 / 默认精度 Debug，`--locked --offline`，`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`。开始时 `HEAD=b3afb42e70a7a524eeda60b659251dd045c68eaf`，相比 `12cb1bc` 无 Adapter 源码、Cargo 清单/锁或回归夹具变更，新增年度日历和相应断言；运行期间仅提交行情审计文档。
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --locked --offline --no-default-features --features ctp,md-store --lib --no-run` | EXIT_0 |
+| `python3 tests/regression/run-native-command-fixture.py --family ctp --md-history-overlap` | PASS，1 项通过，0 失败 |
+| `cargo test --locked --offline --no-default-features --features openctp,md-store --lib --no-run` | EXIT_0 |
+| `python3 tests/regression/run-native-command-fixture.py --family openctp --md-history-overlap` | PASS，1 项通过，0 失败 |
+| `cargo test --locked --offline --no-default-features --test calendar` | 12/12，0 失败，含跨年覆盖断言 |
+
+两 ABI 均观察到 `Fixture MD delivered four callbacks during pending history requests` 和 `CTP history overlap PASS`，补齐本次 Nautilus 升级云端两项 EPERM 验证缺口。和原全量驱动结果分别记录，其他延期和生产阻塞未发生变化。本地证据 `test_data/local/evidence/validation/qcore-latest.Di5yEz`，`SHA256SUMS` 全部核对通过；前一轮 `qcore-latest.be4eO1` 未形成完成结果，未计入通过。未接入真实 SDK 前置，未执行 Release 性能验收。
 
 ## CtpBar 消费会话：2026-12-26 定向验证
 
