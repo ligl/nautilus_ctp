@@ -121,7 +121,7 @@ let builder = builder.add_data_client_with_routing(
 
 `CtpExecutionClientConfig` 包含 Trader 配置、显式命令交易所路由、Nautilus AccountId、investor / native funds account、费率范围及可选资金观测周期。`account_refresh_interval=None` 保留活动触发，`Some(Duration)` 合并周期查询；显式 QueryAccount 独立，不保证严格实时，也不消除正在执行的原生查询阻塞。
 
-**宿主配置：** CTP-only LiveNode 保留 `reconciliation: true`，设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`；定期 open check 使用 `open_check_lookback_mins: None`。`reconciliation_instrument_ids` 可限制启动对账范围，空范围使用全账户。宿主全局策略由调用方确定；Hosted 模式设置有限的 `timeout_reconciliation`，不要假设 stop 能立即取消启动报告等待。参见 [宿主配置依据](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
+**宿主配置：** CTP-only LiveNode 保留 `reconciliation: true`，设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved`；定期 open check 使用 `open_check_lookback_mins: None`。`reconciliation_instrument_ids` 可限制启动对账范围，空范围使用全账户。宿主全局策略由调用方确定；Hosted 模式设置有限的 `timeout_reconciliation`，不要假设 stop 能立即取消启动报告等待。参见 [宿主配置依据](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
 
 ### 只读 LiveNode 示例
 

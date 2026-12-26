@@ -2,6 +2,17 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-26：Execution 生产就绪复审
+
+源码 `2f4041e18d1a3859ac377fd09668f8c8a0d801e7`，锁定 Nautilus a9acb694，qcore、Rust 1.100.1、Debug、默认精度、`--locked --offline`、`RUSTFLAGS=-D warnings`，无实际柜台连接。
+
+| 命令（分别使用 `ctp,md-store` 和 `openctp,md-store`） | CTP | OpenCTP |
+| --- | --- | --- |
+| `cargo test --locked --offline --no-default-features --features <family>,md-store --lib execution::` | 95 通过、11 忽略 | 95 通过、11 忽略 |
+| 同配置 `--lib factories::tests::execution_factory_requires_unresolved_order_retention` | 1/1 | 1/1 |
+
+证据存于本机 `test_data/local/evidence/validation/execution-readiness.MGbsw9`，状态表及 SHA256SUMS 均核对通过。静态复核锁定 Adapter Guide、ExecutionClient、factory builder、ExecutionEngine、LiveNode、ExecutionManager 及 TC-E84–E89 的分工和错误路径；[上游契约](../architecture/nautilus-adapter-contract-study.md) 和[上线清单](production-readiness.md)已补充报告有效性与 Core 应用、隔离命令 scope、未知费用及恢复的具体实施判据。库回归保留现有边界，未运行 ignored Native 命令场景，未改变生产发送、经济投影或对账行为。
+
 ## 2026-12-26：GM 2027 年计划交易日历
 
 - GM 3.0.193 年度采集首次终端连接失败（1001），重试成功；SHFE 267、INE 69、DCE 255、CZCE 274、CFFEX 32、GFEX 59 个年度重叠合约，INE.ec2702 单查为空，其他 EC 合约提供同品种时段；无 pending 品种。
