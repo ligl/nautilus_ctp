@@ -30,3 +30,15 @@ schedule = "TREASURY_1515"
 products = ["T", "TF", "TL", "TS"]
 valid_from = 2026-01-01
 valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "INDEX_1500"
+products = ["IC", "IF", "IH", "IM"]
+valid_from = 2027-01-01
+valid_until = 2027-09-18
+
+[[assignments]]
+schedule = "TREASURY_1515"
+products = ["T", "TF", "TL", "TS"]
+valid_from = 2027-01-01
+valid_until = 2027-09-11

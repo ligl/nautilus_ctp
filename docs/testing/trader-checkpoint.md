@@ -2,6 +2,13 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-26：GM 2027 年计划交易日历
+
+- GM 3.0.193 年度采集首次终端连接失败（1001），重试成功；SHFE 267、INE 69、DCE 255、CZCE 274、CFFEX 32、GFEX 59 个年度重叠合约，INE.ec2702 单查为空，其他 EC 合约提供同品种时段；无 pending 品种。
+- 六所各 243 个交易日；SHFE、INE、DCE、CZCE 各 236 个夜盘锚点，CFFEX、GFEX 无夜盘。逐日核对年度休市安排和节前夜盘锚点通过。保留 2026 年模板及归属，追加 2027 年有效区间。CFFEX 股指/国债覆盖分别至 9 月 17 日/9 月 10 日，GFEX PD/PT 至 12 月 14 日，INE EC 至 12 月 27 日；DCE L-F、PP-F、V-F 缺失年度归属。2027 年末自然日夜盘覆盖仍需 2028 年事实。
+- 本地原始归档（Git 忽略）`test_data/local/evidence/validation/calendar/run-20261226-2027/gm-calendar.tar.gz`，SHA-256 `78e469995cea0aca6cc63cc78988ff2ff16de90907cf3f1538d1b17c63d030dd`；同一归档离线重生成的 12 份 TOML 和报告逐字节一致。
+- Python 生成器测试 29/29；现有本机 `target/debug/ctp-calendar` 对独立候选和合并配置均加载通过，SHFE RB `2026-12-31` 至 `2027-12-30` 覆盖通过，`2026-12-31T21:00:00+08:00` 返回 closed。`cargo test --locked --offline --no-default-features --test calendar` 退出 101，本机缺锁定 Nautilus a9acb694 checkout，未重新编译 Rust 消费端；跨年覆盖断言已同步更新。后续临时调整、品种新挂牌及缺失覆盖仍需验证；未连接 CTP 前置。
+
 ## 2026-12-26：Nautilus a9acb694 依赖升级离线回归
 
 执行源码 [12cb1bcc](https://github.com/ligl/nautilus_ctp/commit/12cb1bccae698ce4fdce132c0007ed3a226313d1)，Nautilus 0.71.0 / a9acb694，与 Capitus develop [6520e04e](https://github.com/ligl/capitus/commit/6520e04e362b12d786f30d70200d83f8d9bcfb12) 使用同一实际 Git 来源。Linux x86-64 云环境、Rust 1.100.1、Debug、锁定依赖、无实际柜台连接。

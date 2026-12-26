@@ -62,3 +62,36 @@ schedule = "NIGHT_2300"
 products = ["BR", "BU", "FU", "HC", "OP", "RB", "RU", "SP"]
 valid_from = 2026-01-01
 valid_until = 2027-01-01
+
+[schedules.DAY_ONLY]
+day = [
+    { start = 08:55:00, end = 08:59:00, phase = "auction_ordering" },
+    { start = 08:59:00, end = 09:00:00, phase = "auction_matching" },
+    { start = 09:00:00, end = 10:15:00, phase = "continuous" },
+    { start = 10:30:00, end = 11:30:00, phase = "continuous" },
+    { start = 13:30:00, end = 15:00:00, phase = "continuous" },
+]
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["WR"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_0100"
+products = ["AD", "AL", "AO", "CU", "NI", "PB", "SN", "SS", "ZN"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_0230"
+products = ["AG", "AU"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_2300"
+products = ["BR", "BU", "CM", "FU", "HC", "OP", "RB", "RU", "SP"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01

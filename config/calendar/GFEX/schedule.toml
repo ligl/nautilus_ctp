@@ -17,3 +17,15 @@ schedule = "DAY_ONLY"
 products = ["LC", "PD", "PS", "PT", "SI"]
 valid_from = 2026-01-01
 valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["PD", "PT"]
+valid_from = 2027-01-01
+valid_until = 2027-12-15
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["LC", "LI", "PS", "SI"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01

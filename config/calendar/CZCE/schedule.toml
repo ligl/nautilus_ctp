@@ -49,3 +49,15 @@ schedule = "NIGHT_2300"
 products = ["SO"]
 valid_from = 2026-11-13
 valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["AP", "CJ", "JR", "PK", "PM", "RI", "RS", "SF", "SM", "UR", "WH"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_2300"
+products = ["CF", "CY", "FG", "MA", "OI", "PF", "PL", "PR", "PX", "RM", "SA", "SH", "SO", "SR", "TA", "ZC"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01

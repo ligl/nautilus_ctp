@@ -149,7 +149,7 @@ cargo run --locked --offline --features md-store --example ctp_livenode
 
 其他已验证环境使用 `-- --config <私有路径>`；OpenCTP 构建为 `--no-default-features --features openctp,md-store`，在真实 SDK 兼容性及环境获得独立验收和授权前不连接。Native 连接状态不是行情新鲜度或交易就绪证明。详见 [测试环境](docs/development/test-environments.md) 和 [配置说明](config/test-environments/README.md)。
 
-交易日历的格式与覆盖见 [Trading Calendar](docs/design/trading-calendar-format.md)。未知覆盖不默认为休市或全天交易；当前仓库年度文件为 2026 年，使用其他年度前生成并验证。
+交易日历的格式与覆盖见 [Trading Calendar](docs/design/trading-calendar-format.md)。未知覆盖不默认为休市或全天交易；当前仓库年度文件覆盖 2026、2027 年；品种时段覆盖依各自有效区间确定，使用其他年度前生成并验证。
 
 ## 测试
 

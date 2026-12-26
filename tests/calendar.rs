@@ -777,7 +777,7 @@ fn production_shfe_2026_uses_published_holidays_and_night_assignments() {
         );
         assert_eq!(
             shfe.validate_coverage(product, end, end),
-            Err(OutOfCoverage)
+            Ok(())
         );
         assert_eq!(shfe.sessions(product, end).unwrap().len(), 8);
         for (cancelled, reopen, next) in [

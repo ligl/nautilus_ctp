@@ -77,3 +77,27 @@ schedule = "NIGHT_2300"
 products = ["LU", "NR"]
 valid_from = 2026-01-01
 valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["EC"]
+valid_from = 2027-01-01
+valid_until = 2027-12-28
+
+[[assignments]]
+schedule = "NIGHT_0100"
+products = ["BC"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_0230"
+products = ["SC"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01
+
+[[assignments]]
+schedule = "NIGHT_2300"
+products = ["LU", "NR"]
+valid_from = 2027-01-01
+valid_until = 2028-01-01

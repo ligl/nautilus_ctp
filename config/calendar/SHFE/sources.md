@@ -20,10 +20,16 @@
 | 国庆节 | 2026-09-30 | 2026-10-08 | [上期发〔2026〕327 号](https://www.shfe.com.cn/publicnotice/notice/202609/t20260921_833503.html) |
 
 夜盘归属所属交易日；周五夜盘可归属下周一交易日。节后首个交易日没有前一晚夜盘，恢复交易当晚的夜盘归属下一交易日。跨年夜盘和自然日覆盖仍须结合下一年度日历判断。
-由于尚无 2027 年交易日及夜盘事实，自然日连续覆盖目前只能验证至 2026-12-30；2026-12-31 的交易日和日盘时段仍可查询。
+2027 年度文件已补充，2026 年末夜盘归属可由下一年度交易日核验。
 
 ```bash
 cargo run --locked --bin ctp-calendar -- --root config/calendar check
 cargo run --locked --bin ctp-calendar -- --root config/calendar check --coverage SHFE RB 2026-01-01 2026-12-30
 cargo run --locked --bin ctp-calendar -- --root config/calendar at SHFE RB 2026-10-09T21:00:00+08:00
 ```
+
+## 2027 年计划日历（2026-12-26）
+
+- GM 3.0.193 年度采集返回 243 个交易日、236 个夜盘起始自然日，与[年度休市公告或转载](https://www.shfe.com.cn/publicnotice/notice/202612/t20261218_834543.html)所列休市安排核对一致。夜盘锚点按相邻交易日推导。
+- 品种归属按 GM 已返回合约存续期与标准时段生成。新增 GM 返回的 CM、WR 时段归属。 缺失覆盖保留未知，待新的合约证据更新；临时调整仍需交易所公告核验。
+- 原始归档及校验摘要见[当前验收记录](../../../docs/testing/trader-checkpoint.md)。

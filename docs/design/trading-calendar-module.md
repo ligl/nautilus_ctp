@@ -6,7 +6,7 @@
 
 - `TradingCalendar::load(root)` 校验日历、夜盘归属和品种时段，编译为可共享的绝对时间区间；`exchange(CtpExchange)` 取得某交易所的视图。品种输入为规范化代码，不从 `.CTP` venue 猜实际交易所。
 - 交易日和夜盘自然日分别记录。自然日的盘中查询需要该日的日盘、前一天和当天起始的夜盘映射，以及相关品种时段都可判定；缺年度、缺归属、缺品种覆盖不能解释为休市。自然日查询与业务交易日查询并不等价。
-- 现有 [config/calendar](../../config/calendar) 为六所各提供 `2026.toml`、`schedule.toml` 及数据来源说明。这不是任意年度、所有品种或异常调整的覆盖承诺。核对合约生存期和实际来源后再使用；[生成器](../../tools/ctp-calendar-generator/README.md)输出的是待复核文件。
+- 现有 [config/calendar](../../config/calendar) 为六所各提供 `2026.toml`、`2027.toml`、`schedule.toml` 及数据来源说明。这不是任意年度、所有品种或异常调整的覆盖承诺。核对合约生存期和实际来源后再使用；[生成器](../../tools/ctp-calendar-generator/README.md)输出的是待复核文件。
 
 ## 公共查询契约
 

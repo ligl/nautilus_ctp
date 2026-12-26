@@ -6,3 +6,9 @@
 - **Scope and caveats:** This is the user-approved third-party fallback, not an official CTP calendar. The product list is the dataset's live-linked roster, not a complete CTP instrument dump. Except for SO, the dataset's `scheduleValidFrom` dates are applied across 2026 because prior schedule snapshots were unavailable. All session and auction hours are secondary-source data; verify exchange notices and intra-year changes before production trading.
 
 - **SO launch exception:** [CZCE listing notice reproduced by CITIC Futures](https://www.citicsf.com/e-futures/content/000204/826710?mobile=1). First trading day 2026-11-12 starts with the morning auction. Night trading begins that evening for 2026-11-13. Earlier trading dates have no SO assignment. Templates and other products remain unchanged.
+
+## 2027 年计划日历（2026-12-26）
+
+- GM 3.0.193 年度采集返回 243 个交易日、236 个夜盘起始自然日，与[年度休市公告或转载](https://www.eastmoneyfutures.com/pages/notice-detail.html?channelID=936&newscode=202612183959069892)所列休市安排核对一致。夜盘锚点按相邻交易日推导。
+- 品种归属按 GM 已返回合约存续期与标准时段生成。GM 返回的品种范围包含 JR、PM、RI、RS、WH、ZC；按返回合约存续区间生成。 缺失覆盖保留未知，待新的合约证据更新；临时调整仍需交易所公告核验。
+- 原始归档及校验摘要见[当前验收记录](../../../docs/testing/trader-checkpoint.md)。
