@@ -2,6 +2,18 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-26：Nautilus a9acb694 依赖升级离线回归
+
+执行源码 [12cb1bcc](https://github.com/ligl/nautilus_ctp/commit/12cb1bccae698ce4fdce132c0007ed3a226313d1)，Nautilus 0.71.0 / a9acb694，与 Capitus develop [6520e04e](https://github.com/ligl/capitus/commit/6520e04e362b12d786f30d70200d83f8d9bcfb12) 使用同一实际 Git 来源。Linux x86-64 云环境、Rust 1.100.1、Debug、锁定依赖、无实际柜台连接。
+
+| 执行命令 / 范围 | 实际结果 |
+| --- | --- |
+| `CARGO_NET_OFFLINE=true bash test.sh --full` | 外层 12 个命令通过、2 个失败、11 个预定延期或生产准入阻塞。无 SDK Rust 75 项通过、1 忽略；CTP / OpenCTP 默认精度各 582 项通过、21 忽略。Execution/Account 31 项命令通过（含本轮 Redis 跨进程恢复），MD Recovery 11 项通过，双 SDK Provider 构建及生命周期/发现均通过，Data 子驱动 27 项通过、0 失败。 |
+| `cargo test --locked --offline --features md-store,high-precision --no-fail-fast` | 594 项通过、0 失败、22 个原定忽略。 |
+| `cargo test --locked --offline --no-default-features --features openctp,md-store,high-precision --no-fail-fast` | 594 项通过、0 失败、22 个原定忽略。 |
+
+全量驱动退出码为 1；原厂 CTP 与 OpenCTP 的 `native_two_contracts_during_history_requests` 均在云端报 `Operation not permitted (os error 1)`，未完成历史并发证明。需在 qcore 对同一提交补验；之前版本的 qcore 成功记录不能替代本轮。高精度是 Rust 测试矩阵，不是高精度完整原生夹具或 Release 性能验收。没有修改上游 Core、没有绕过测试、没有接入真实或模拟交易柜台。生产准入边界保持不变。
+
 ## CtpBar 消费会话：2026-12-26 定向验证
 
 默认原厂 CTP 6.7.13、默认精度、Debug，启用 `md-store`，无柜台连接。以下是本次阶段验证，不代替双 SDK 或高精度全量回归。
