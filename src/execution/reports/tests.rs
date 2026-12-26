@@ -740,7 +740,7 @@ fn position_report_does_not_net_or_invent_venue_identity() {
         ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
     mass.add_position_reports(reports);
     assert!(
-        ensure_cache_covered(&Cache::default(), &mass, "20261202", &MassScope::default()).is_err()
+        ensure_cache_covered(&Cache::default(), &mass, "20261202", &MassScope::default()).is_ok()
     );
 }
 
@@ -1116,7 +1116,28 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
         Some(info),
     );
     order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
-    let position = Position::new(&instrument, fill);
+    let position = Position::new(&instrument, fill.clone());
+    // A net match must not conceal two logical sides when the native report
+    // has no position identity and Core compares a single direction to net.
+    let mut gross_cache = Cache::default();
+    let mut long_fill = fill.clone();
+    long_fill.last_qty = Quantity::from(2);
+    let mut short_fill = fill;
+    short_fill.order_side = OrderSide::Sell;
+    short_fill.position_id = Some(PositionId::from("P-SHORT"));
+    short_fill.client_order_id = ClientOrderId::from("O-SHORT");
+    short_fill.trade_id = TradeId::from("T-SHORT");
+    gross_cache.add_instrument(instrument.clone()).unwrap();
+    for fill in [long_fill, short_fill] {
+        gross_cache.add_position_without_order(&Position::new(&instrument, fill), OmsType::Hedging).unwrap();
+    }
+    gross_cache.build_index();
+    let mut gross_mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
+    gross_mass.add_position_reports(vec![nautilus_model::reports::PositionStatusReport::new(
+        account, id, PositionSide::Long, Quantity::from(1), at, at, None, None, None,
+    )]);
+    assert!(ensure_cache_covered(&gross_cache, &gross_mass, "20261201", &MassScope::default()).is_err());
+
     let mut cache = Cache::default();
     cache.add_instrument(instrument).unwrap();
     cache
@@ -1686,6 +1707,13 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
     use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
     use std::{cell::RefCell, rc::Rc};
 
+    use nautilus_model::{accounts::{AccountAny, MarginAccount}, enums::AccountType,
+        events::AccountState, types::AccountBalance};
+    cache.add_account(AccountAny::Margin(MarginAccount::new(AccountState::new(
+        account, AccountType::Margin,
+        vec![AccountBalance::new(Money::from("100000 CNY"), Money::from("0 CNY"), Money::from("100000 CNY"))],
+        vec![], true, UUID4::new(), at, at, Some(Currency::CNY()),
+    ), false))).unwrap();
     let cache = Rc::new(RefCell::new(cache));
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let adapter = CtpExecutionClient::new(
@@ -1721,8 +1749,10 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
         .borrow_mut()
         .register_client(Box::new(adapter))
         .unwrap();
-    let mut manager =
-        ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+    let mut manager = ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig {
+        generate_missing_orders: false,
+        ..ExecutionManagerConfig::default()
+    }).unwrap();
     let before = {
         let cache = cache.borrow();
         let order = cache.order(&client_order).unwrap();
@@ -1774,6 +1804,47 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             1
         );
     }
+
+    // The standard reports can carry an explicit venue difference. Core,
+    // with synthetic position corrections disabled, detects the unresolved
+    // quantity without touching the original order, fill or position.
+    for quantity in [2, 0] {
+        let differing_mass = {
+            let cache = cache.borrow();
+            let mut positions = native_positions.clone();
+            positions[0].quantity = quantity;
+            positions[0].today = quantity;
+            compose_read_only_mass(
+                MassBatches {
+                    orders: &batch(ReportRows::Orders(native_orders.clone())),
+                    trades: &batch(ReportRows::Trades(native_trades.clone())),
+                    positions: &batch(ReportRows::Positions(positions)),
+                },
+                ReportContext { cache: &cache, client, account },
+                ctp_venue(), observed, &CancelTimes::new(), None, &MassScope::default(),
+            ).unwrap()
+        };
+        assert_eq!(differing_mass.position_reports()[&id][0].quantity, Quantity::from(quantity as u64));
+        let result = manager.try_reconcile_execution_mass_status(&differing_mass, &engine).unwrap();
+        assert_eq!(result.unresolved_positions.len(), 1);
+        assert!(result.unresolved_positions[0].contains("generate_missing_orders is disabled"));
+        assert!(result.events.is_empty() && result.external_orders.is_empty());
+        let cache = cache.borrow();
+        assert_eq!(cache.order(&client_order).unwrap().events().len(), before.0);
+        let position = cache.position(&position_id).unwrap();
+        assert_eq!(position.events, before.1);
+        assert_eq!(position.realized_pnl, before.2);
+    }
+    let missing_position = compose_read_only_mass(
+        MassBatches {
+            orders: &batch(ReportRows::Orders(native_orders.clone())),
+            trades: &batch(ReportRows::Trades(native_trades.clone())),
+            positions: &batch(ReportRows::Positions(vec![])),
+        },
+        ReportContext { cache: &cache.borrow(), client, account },
+        ctp_venue(), observed, &CancelTimes::new(), None, &MassScope::default(),
+    ).unwrap_err();
+    assert!(missing_position.to_string().contains("absent from native coverage"));
 
     // A valid forward status difference is not a pre-matching error.
     // Preserve all existing economic facts and add an accepted order

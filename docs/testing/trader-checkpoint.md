@@ -2,6 +2,24 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-26：启动仓位报告契约收敛
+
+基线 `b72e151`；实际验证源码及测试 diff SHA-256 `9bd7c085bac2335ce9e39a087427841b405e3a79e900acbf0b63c6eaddc92be1`，qcore、Rust 1.100.1、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。非测试发送门禁保持关闭。
+
+- 首先在原 guard 添加实际 Core 消费测试，复现 `CTP physical and Core gross positions differ`（退出 101）。显式 2 手/Flat 现在生成标准报告，Core 在禁止合成纠正时确认未解决仓位，并保留已记入的订单、成交及经济数据。保留遗漏非零敞口、负方向预计敞口及净量一致但双向 gross 无法表达的限制。
+- 两套 ABI 新增真实 LiveNode 启动范围夹具：原生实际开仓 1 手与手续费 3.1062 CNY，持仓快照分别为 2 手和显式零仓。Core 各入账一笔真实成交及原始费估算、保留 1 手仓位，随后因 `Unresolved positions during startup reconciliation` 拒绝启动策略；无原生报撤或虚构纠正。原范围外未知费用、范围内缺费用拒绝及迟到成交恢复判据仍通过。
+- 首轮双 SDK 库各 549 通过、1 失败、21 忽略；失败均为 2027 年日历扩展后旧 Data 测试把 2026-12-31 当作未知覆盖。负例改用现有固定测试日历，保持失败断言，无 Data 运行逻辑改动。
+
+| 离线命令 | CTP | OpenCTP |
+| --- | --- | --- |
+| `cargo test --locked --offline --no-default-features --features <family>,md-store --lib` | 550 通过、21 忽略 | 550 通过、21 忽略 |
+| `python3 tests/regression/run-native-command-fixture.py --family <family> --startup-scope` | 5/5 | 5/5 |
+| 同入口 `--canceled-fill-recovery` | 5/5 | 5/5 |
+| 同入口 `--persistence` | 4/4 两进程场景 | 4/4 两进程场景 |
+| `cargo test --locked --offline --no-default-features` | 75 通过、1 忽略（无 SDK） | — |
+
+最终九项命令均退出 0。原基线和首轮证据 `test_data/local/evidence/validation/startup-position-scope.ijPhyi` 单独保留；最终日志 `test_data/local/evidence/validation/startup-position-scope.MQnUQc`，SHA256SUMS 逐项通过，源码及测试 diff 与执行前一致。宿主须显式 `generate_missing_orders=false`、`filter_position_reports=false`；公开 Core factory API 不暴露该全局配置，不能由 Adapter 强制。未运行完整项目驱动、Release、高精度或真实前置，经济事实及生产发送准入仍未验收。
+
 ## 2026-12-26：Execution 生产就绪复审
 
 源码 `2f4041e18d1a3859ac377fd09668f8c8a0d801e7`，锁定 Nautilus a9acb694，qcore、Rust 1.100.1、Debug、默认精度、`--locked --offline`、`RUSTFLAGS=-D warnings`，无实际柜台连接。

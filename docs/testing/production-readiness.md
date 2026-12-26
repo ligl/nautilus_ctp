@@ -19,18 +19,18 @@
 
 | 优先级 | 现行路径与具体限制 | 下一阶段验收 |
 | --- | --- | --- |
-| P0 | [启动报告](../../src/execution/reports/mass.rs) 的 `ensure_no_unverified_position_correction` 预演 Core gross 并要求相等；锁定 Core 在关闭 `generate_missing_orders` 时会保留未解决的显式仓位差异，LiveNode 会因此启动失败。该 guard 还检查缺失覆盖，Core 只检查存在的报告；两者须分开。 | 用实际 LiveNode/ExecutionManager 验证单向合法差异可以交付标准报告、真实补报成交可修复差异、修复不了则由 Core 明确拒绝启动。保留缺行、双向无身份、原始费用以及防合成成交安全约束；确认宿主配置后再收敛临时 guard。 |
+| P0（离线实现已收敛） | [启动报告](../../src/execution/reports/mass.rs) 的 `ensure_position_report_coverage` 保留缺行及无原生仓位身份的预计双向敞口限制；显式的单向/Flat 数量差异交给 Core。关闭合成纠正的 LiveNode 能先应用真实成交，再拒绝未解决的仓位差异。 | 在真实目标账户验证原始成交、费用及覆盖，以及宿主必须使用的 `generate_missing_orders=false` 和 `filter_position_reports=false` 配置。锁定 Core 的 `generate_missing_orders` 默认开启，factory 接口无法强制此全局配置；宿主必须显式关闭。 |
 | P0 | [命令准备](../../src/execution/commands.rs) 的 `prepare_member` 和 `validate_recovered_commands` 仍固定 SHFE；[启动入口](../../src/execution.rs) 在隔离发送模式改用全账户 scope，native seed 强制检查所有历史活动单及逻辑持仓。 | 把标准报告 scope 与本次命令的物理/逻辑可用量、OrderRef 种子、工作单及费率证据独立验证。已验证范围内的命令不得因无关市场未证条件失败；真实账户无归属或不完整的事实继续限制受影响命令。保留首发市场约束直到取得该市场证据。 |
 | P0 | [私有成交通道](../../src/execution/orders/witness.rs) 隔离本地 typed fill 允许 `commission=None` 并阻止后续开仓；[标准报告路线](../../src/execution/routing/delivery.rs) 必须构造已知手续费，失败由 worker 结束活动会话。锁定指南 TC-E89 要求无法构造费用时不消费成交去重键或终态，并由后续事实恢复。现有 typed 例外和整会话失效尚非同一已验标准行为。 | 明确真实费用无法表达时 Core 的风险与经济状态契约；用真实 Core 消费者验证无未知费用替代为零、无重复成交、晚到原始费可安全恢复。保留已观察的物理成交事实；未证明可修正已入账经济记录前不得把历史费率估算、填零或伪造撤销作补救。 |
 | P0 | [TraderWorker](../../src/execution/worker.rs) 活动 report route 失效后释放会话；[报告任务](../../src/execution/report_tasks.rs) 可使用本代次本地选择器查询待确认单，但 `supports_order_status_query=false` 保留 Core 的未决处理，跨代次未确认身份仍无法关联。 | 同日已确认订单、未决提交、迟到回报、跨日缺失查询分别进行真实恢复。按原生身份与 Core 索引对账；只能证明部分查询能力时保留能力边界，不猜测重发或关闭。首发宿主演练停发、重启、标准对账及人工处置。 |
 | P0 | [账户报告](../../src/execution/account.rs) 已消费 CNY Available 和实际冻结；Adapter 原生层尚无结算确认请求流程，费率预取也没有最终逐笔实收。 | 以正式柜台或 SimNow 仿真的实际结算状态、账户作用域、账单完整性、费用和保证金为输入，按[确认授权契约](../development/test-environments.md#生产与结算确认)实施最小 native admission。显式只读路径不确认结算。 |
 | P1 | [订单见证](../../src/execution/orders.rs) 单代次本地订单含退休见证上限 4096，[命令尝试](../../src/execution/commands.rs) 本地/报告各 8192，[报告见证](../../src/execution/routing/witnesses.rs) 成交上限 16384、报告订单 4096。 | 使用首发峰值及整个交易会话测量保留量、队列压力与停发/恢复，保留迟到回报正确性。必要时研究有原生覆盖证据的安全回收，不能按订单终态或时间直接删除。 |
 
-第一项是当前可离线推进的标准对账契约收敛。第二项须把已验市场/命令规则移入实际命令适用范围，而不是直接改动 `native_send_enabled`。第三至五项涉及真实外部经济事实与生产运行契约，未决部分需要后续证据或明确的 Core 表达限制。双向启动 gross 无 native position ID 的限制仍保留；首发限定范围须由账户实际状态证明满足。
+第一项已完成离线实施和标准 Core 验证。第二项须把已验市场/命令规则移入实际命令适用范围，而不是直接改动 `native_send_enabled`。第三至五项涉及真实外部经济事实与生产运行契约，未决部分需要后续证据或明确的 Core 表达限制。双向启动 gross 无 native position ID 的限制仍保留；首发限定范围须由账户实际状态证明满足。
 
 ## 宿主运行边界
 
-CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved` 和有限的启动对账超时；若启用运行期 open check，不指定 lookback。多 Adapter 共用宿主时须评估全局合成订单策略。若启用周期持仓检查，启动延迟至少覆盖 `position_check_lookback_mins * 60` 秒；窗口超出当前会话时保留未完成状态及告警。详见[宿主配置与依据](system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
+CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: false`、`filter_position_reports: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved` 和有限的启动对账超时；若启用运行期 open check，不指定 lookback。多 Adapter 共用宿主时须评估全局合成订单策略。若启用周期持仓检查，启动延迟至少覆盖 `position_check_lookback_mins * 60` 秒；窗口超出当前会话时保留未完成状态及告警。详见[宿主配置与依据](system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
 
 ## 怎样解读回归门禁
 

@@ -834,7 +834,12 @@ public:
                 if (gross_recovery) emit(fee_symbol(), THOST_FTDC_PD_Short, 1);
             }
         }
-        if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
+        if (public_mass()) {
+            const auto scope = std::getenv("CTP_FIXTURE_MASS_SCOPE");
+            const int quantity = scope && std::strcmp(scope, "funded-position-difference") == 0 ? 2
+                : scope && std::strcmp(scope, "funded-flat-difference") == 0 ? 0 : 1;
+            emit(fee_symbol(), THOST_FTDC_PD_Long, quantity);
+        }
         if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2

@@ -384,7 +384,7 @@ pub(super) fn ensure_cache_covered(
     scope: &MassScope<'_>,
 ) -> Result<()> {
     ensure_order_ownership(cache, report.account_id, report.client_id, scope)?;
-    ensure_no_unverified_position_correction(cache, report, scope)?;
+    ensure_position_report_coverage(cache, report, scope)?;
     ensure_active_order_coverage(cache, report, Some(day), scope)
 }
 
@@ -442,10 +442,11 @@ pub(in crate::execution) fn ensure_active_order_coverage(
     Ok(())
 }
 
-/// Temporary economic representability guard: the locked Core may create
-/// synthetic position fills even when requires_authoritative_fills is true.
-/// Do not treat this as a permanent report producer or position ledger rule.
-fn ensure_no_unverified_position_correction(
+/// Preserve missing-position coverage and reject gross states which the
+/// locked startup consumer cannot compare by direction without position IDs.
+/// Explicit single-direction differences belong to Core reconciliation;
+/// the CTP host must disable synthetic position correction.
+fn ensure_position_report_coverage(
     cache: &Cache,
     report: &ExecutionMassStatus,
     scope: &MassScope<'_>,
@@ -463,8 +464,8 @@ fn ensure_no_unverified_position_correction(
             .checked_add(position.quantity.as_decimal())
             .context("CTP Core gross overflow")?;
     }
-    // Compare the native gross with Core after only the actual missing
-    // fills in this batch. No synthetic position correction or cache writes.
+    // Account for the actual missing fills only when checking omitted or
+    // unrepresentable exposure. Core applies the reports and compares quantity.
     let orders = report.order_reports();
     for fill in report.fill_reports().values().flatten() {
         let order = orders
@@ -490,17 +491,14 @@ fn ensure_no_unverified_position_correction(
             .context("CTP fill gross overflow")?;
     }
     for row in report.position_reports().values().flatten() {
-        if row.position_side == PositionSide::Flat {
-            ensure!(row.quantity.is_zero(), "CTP nonzero flat report");
-            continue;
-        }
-        let cached = gross
-            .remove(&(row.instrument_id, row.position_side))
-            .unwrap_or_default();
-        ensure!(
-            cached == row.quantity.as_decimal(),
-            "CTP physical and Core gross positions differ"
-        );
+        ensure!(row.position_side != PositionSide::Flat || row.quantity.is_zero(),
+            "CTP nonzero flat report");
+        let long = gross.remove(&(row.instrument_id, PositionSide::Long)).unwrap_or_default();
+        let short = gross.remove(&(row.instrument_id, PositionSide::Short)).unwrap_or_default();
+        ensure!(long >= Decimal::ZERO && short >= Decimal::ZERO,
+            "CTP close fills lack covered opening exposure");
+        ensure!(long.is_zero() || short.is_zero(),
+            "CTP projected Core gross position cannot be reconciled without venue position identity");
     }
     ensure!(
         gross.values().all(Decimal::is_zero),

@@ -588,6 +588,8 @@ fn standard_bar_commands_track_each_subscription_independently() {
         reader()[&id].bars[&long].period,
         BarPeriod::Intraday(3600 * bar_schedule::SECOND)
     );
+    // Use the fixed fixture for the missing-coverage case; production calendars extend annually.
+    client.config.calendar = Arc::new(test_calendar());
     clock.borrow_mut().advance_time(
         trade_snapshot("20261231", "20261231", "09:00:00", 0, 100).received,
         true,

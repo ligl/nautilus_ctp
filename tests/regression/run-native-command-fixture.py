@@ -535,7 +535,7 @@ def main():
                 assert expected in result.stdout and not marker.exists(), case
             return
         if args.startup_scope:
-            for scope in ("funded", "unpriced", "account"):
+            for scope in ("funded", "unpriced", "account", "funded-position-difference", "funded-flat-difference"):
                 marker = Path(directory) / f"scope-{scope}"
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="public-mass",
                                  CTP_FIXTURE_MASS_SCOPE=scope,
@@ -556,6 +556,8 @@ def main():
                 assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scope
                 assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scope
                 expected = ("standard LiveNode execution: public-mass PASS" if scope == "funded"
+                            else "Scoped startup Core retained unresolved position after applying the native fill"
+                            if scope in ("funded-position-difference", "funded-flat-difference")
                             else "Scoped startup rejected missing commission as expected")
                 assert expected in result.stdout, scope
                 assert not marker.exists(), scope

@@ -863,7 +863,7 @@ async fn native_live_node_orders() -> Result<()> {
     }).transpose()?;
     let reconciliation_instrument_ids = match mass_scope.as_deref() {
         None | Some("account") => None,
-        Some("funded") => Some(vec![fee_id.to_string()]),
+        Some("funded" | "funded-position-difference" | "funded-flat-difference") => Some(vec![fee_id.to_string()]),
         Some("unpriced") => Some(vec![other_definition.as_ref().unwrap().id.to_string()]),
         Some(value) => anyhow::bail!("Unknown startup fixture scope {value}"),
     };
@@ -1217,6 +1217,27 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(terminal.borrow().is_none(), "Strategy ran without complete recovery evidence");
         node.dispose();
         println!("Canceled startup recovery refused: {expected}");
+        return Ok(());
+    }
+    if matches!(mass_scope.as_deref(), Some("funded-position-difference" | "funded-flat-difference")) {
+        let error = run.expect_err("Unresolved native position must fail startup in Core");
+        assert!(format!("{error:#}").contains("Unresolved positions during startup reconciliation"), "{error:#}");
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        assert!(terminal.borrow().is_none(), "Strategy ran despite unresolved startup position");
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].status(), OrderStatus::Filled);
+            assert_eq!(orders[0].filled_qty(), Quantity::from(1));
+            assert_eq!(orders[0].trade_ids().len(), 1);
+            let positions = cache.positions_open_refs(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from(1));
+            assert_eq!(positions[0].commissions(), vec![Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?]);
+        }
+        node.dispose();
+        println!("Scoped startup Core retained unresolved position after applying the native fill");
         return Ok(());
     }
     if matches!(mass_scope.as_deref(), Some("unpriced" | "account")) {
