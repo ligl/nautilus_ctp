@@ -1,6 +1,6 @@
 # 依赖、SDK 家族与运行库
 
-当前适配器用 [NautilusTrader 0.71.0 / 930aa1a2](https://github.com/nautechsystems/nautilus_trader/tree/930aa1a20ced4b7498718ba423657df951c94fa3) 和 [ctp2rs 0.2.0 / c116be68](https://github.com/pseudocodes/ctp2rs/tree/c116be6813aded017e155e36daf77d3dda84b33a)。[Cargo.toml](../../Cargo.toml) 选择 feature，[Cargo.lock](../../Cargo.lock) 固定来源。ctp2rs 本版以 Rust 生成绑定；构建与离线回归不要求接入柜台。
+当前适配器用 [NautilusTrader 0.71.0 / a9acb694](https://github.com/nautechsystems/nautilus_trader/tree/a9acb69496241fb96051cbfdc0b40ffe04cdb16c) 和 [ctp2rs 0.2.0 / c116be68](https://github.com/pseudocodes/ctp2rs/tree/c116be6813aded017e155e36daf77d3dda84b33a)。[Cargo.toml](../../Cargo.toml) 选择 feature，[Cargo.lock](../../Cargo.lock) 固定来源。ctp2rs 本版以 Rust 生成绑定；构建与离线回归不要求接入柜台。
 
 | Adapter 构建 | 对应 ABI | Linux 工厂参数（MD / Trader） |
 |---|---|---|
@@ -21,7 +21,7 @@
 
 根包、`ctp-md-store`、`market-replay` 和 `tests/core-consumers` 各自提供默认关闭的同名 feature。精度的唯一来源为锁定的 `nautilus-model/high-precision`；同一依赖图通过 Cargo feature 合并选择同一模型，锁定版生产序列化/持久化和消费者按实际模型精度转换。不额外打开无关的上游可选依赖。单独构建工具时，在该工具的 Cargo 命令中显式启用；只读取原生 SDK 的 `ctp-capture` 不使用 Nautilus 模型，无需选择精度。
 
-两个模式都将 CtpBar 的价格、成交量及持仓量写为 `Decimal128(38,16)`。高精度构建可直接读取标准模式的历史，无需迁移。反向读取仅限每个值都在标准模式的范围内、能以 9 位小数精确表示且声明精度不超过 9 的记录；不可表示即报错，不做舍入。见 [CtpBar 编解码](../../src/market_data/bar/arrow.rs) 与[锁定的上游 Arrow 实现](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/serialization/src/arrow/mod.rs)。
+两个模式都将 CtpBar 的价格、成交量及持仓量写为 `Decimal128(38,16)`。高精度构建可直接读取标准模式的历史，无需迁移。反向读取仅限每个值都在标准模式的范围内、能以 9 位小数精确表示且声明精度不超过 9 的记录；不可表示即报错，不做舍入。见 [CtpBar 编解码](../../src/market_data/bar/arrow.rs) 与[锁定的上游 Arrow 实现](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/serialization/src/arrow/mod.rs)。
 
 日常开发采用默认精度；关键节点在两套 SDK 各自启用 `md-store` 分别验证默认及高精度。此前精度专项记录中，四组锁定离线库测试均通过（各 530 通过、21 原定忽略），包括最大整手持仓量与双精度 Catalog 断言；独立高精度 store 3 项、配对 CtpBar 回放及 Core 消费探针亦通过。此为精度专项，不替代全仓原生夹具回归或真实柜台验收；后续 Recorder 专项及最新执行范围见[当前验收记录](../testing/trader-checkpoint.md)。
 

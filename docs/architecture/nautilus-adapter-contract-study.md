@@ -1,8 +1,12 @@
 # Nautilus 的 Adapter 消费契约
 
-此页描述锁定的 NautilusTrader 0.71.0 实际调用方。依赖升级须重查 trait、调用者、响应终止及测试，不把其他 Adapter 的市场特例当作通则。
+此页描述 NautilusTrader 0.71.0 的实际调用方，具体源码证据保留其验证时的 revision。依赖升级须重查 trait、调用者、响应终止及测试，不把其他 Adapter 的市场特例当作通则。
 
-## 0. 锁定版复核（0.71.0，930aa1a2）
+## 0. 当前依赖（0.71.0，a9acb694）
+
+当前上游锁定于 [a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)。源码复核确认 [ExecutionClient::generate_startup_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/common/src/clients/execution.rs#L505) 保留合约范围参数，[LiveNode 调用方](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/node/mod.rs#L885-L936) 仍在总超时内传递该范围并应用报告，[BarAggregatorWarmup](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/data/src/engine/bar.rs#L1454-L1510) 仍以历史去重后按到达顺序释放暂存行情。这些接口核对不替代完整回归；历史运行证据不自动适用于新 revision。
+
+## 1. 历史锁定版复核（0.71.0，930aa1a2）
 
 - [Adapter Developer Guide](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/docs/developer_guide/adapters.md) 和 [ExecutionClient](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/common/src/clients/execution.rs#L484) 保留标准账户和报告入口。Core 将 `reconciliation_instrument_ids` 传给 `generate_startup_mass_status`。公开 CTP 客户端在经济投影和 Core 覆盖检查前应用该范围，避免范围外未知手续费阻断所选合约。原生查询保留账户、交易日及会话校验。范围为空时使用全账户投影。范围限定此次报告及其启动见证，持续私有回报仍按现有会话路径处理。
 - [LiveNode](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/mod.rs#L852) 在有限超时内收集报告、应用启动对账并初始化 Portfolio，然后启动策略。[Hosted 的停止状态](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/state.rs#L199) 仍由标志位传递，[启动对账等待](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/mod.rs#L3209) 在 Owned 模式可由进程信号中断。CTP-only 宿主继续使用有限 `timeout_reconciliation`、无 lookback，并显式关闭 `generate_missing_orders`。

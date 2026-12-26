@@ -1,6 +1,6 @@
 # Adapter 运行契约
 
-工程使用 NautilusTrader 0.71.0（`930aa1a2`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。SDK 家族 `ctp`、`openctp` 分开构建，无 SDK 模块可以独立使用。版本、运行库来源和柜台验证不可相互替代。
+工程使用 NautilusTrader 0.71.0（`a9acb694`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。SDK 家族 `ctp`、`openctp` 分开构建，无 SDK 模块可以独立使用。版本、运行库来源和柜台验证不可相互替代。
 
 ## 连接、会话和原生资源
 
