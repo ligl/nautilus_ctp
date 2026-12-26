@@ -116,7 +116,11 @@ Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorde
 ## 六所行情语义审计工具（2026-12-26）
 
 - 扩展 RB 专用离线原生分窗审计为六所合约限定、原生定义与业务日历驱动的诊断工具，新增量额单位候选、竞价/跨阶段观测、分窗回退及输入 SHA 记录。现有生产 Bar 准入与聚合语义未改。
-- `python3 tests/regression/test-research-native-boundary-latency.py` 10/10；依赖其入口的 `python3 tests/regression/test-research-native-close-policies.py` 6/6，均通过。合成夹具不替代真实行情。本机原六所日盘采集待执行[审计命令](data-acceptance.md#六所原生行情语义审计2026-12-26)，未连接柜台、未运行 Rust 或完整回归。
+- `python3 tests/regression/test-research-native-boundary-latency.py` 10/10；依赖其入口的 `python3 tests/regression/test-research-native-close-policies.py` 6/6，均通过。合成夹具不替代真实行情。本机六所日盘采集补验结果见下节；该工具变更阶段未连接柜台、未运行 Rust 或完整回归。
+
+### qcore 六所实际行情审计补验（2026-12-26）
+
+源码 `b3afb42`，使用既有九合约原厂 SimNow 下午采集及独立成功结束的原生 Instrument 查询，9/9 退出 0（`DIAGNOSTIC_ONLY`），共 59,551 帧；首轮未提供 Instrument 证据的 9 项退出 2，随后补入真实查询复跑。两种分窗候选在五周期均未观察到映射回退，CZCE MA 与 INE SC 的量额候选存在显著不匹配，未观察竞价/夜盘，真实市场 Bar 最终性仍待验。详见[行情分项及证据](data-acceptance.md#qcore-实际离线审计2026-12-26)。未改变生产聚合策略或连接外部柜台。
 
 ## 既有里程碑索引
 
