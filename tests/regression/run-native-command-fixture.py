@@ -822,7 +822,7 @@ def main():
             (("cancel-denied", ""), ("batch-cancel-denied", "")) if args.cancel_denied else
             (("batch-cancel-rejected", ""), ("batch-cancel-late", "")) if args.command_races else
             (("r3-working", ""), ("r3-close-working", ""), ("r3-recovered-close-fill", ""), ("r3-close-offset-conflict", ""), ("r4-prior-active-conflict", ""), ("r4-prior-active-observe", ""), ("r3-physical-refresh", "")) if args.working_recovery else
-            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates")) if args.settlement_cents else (
+            (("r1-partial", "unknown"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-recovered-close-fill", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "r4-prior-active-observe", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied", "batch-cancel-rejected", "batch-cancel-late")),
             ("r1-fill", "rates"), ("commission-empty", "rates-missing"), ("commission-empty", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates"), ("r1-partial", "unknown"),
@@ -966,6 +966,10 @@ def main():
                 if scenario == "r1-fill":
                     assert result.stdout.splitlines().count("Fixture Trader entered ReqQryInstrument") == 1, scenario
                     assert result.stdout.index("Fixture Trader rate query commission completed") < result.stdout.index("Fixture Trader entered ReqOrderInsert"), scenario
+            if fee_mode == "unknown":
+                assert "Unpriced local execution left pending for authoritative reconciliation" in result.stdout, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 1, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
 
 

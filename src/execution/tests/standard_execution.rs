@@ -635,11 +635,8 @@ nautilus_strategy!(FixtureStrategy, {
             assert!(self.rejected_cancel.is_some());
             assert!(!event.reconciliation);
         }
-        if self.fee_mode == "unknown" {
-            self.submit(None).unwrap();
-        } else {
-            self.finish(OrderStatus::Canceled);
-        }
+        assert_ne!(self.fee_mode, "unknown", "Unpriced execution cannot terminalize the order");
+        self.finish(OrderStatus::Canceled);
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
         if std::env::var("CTP_FIXTURE_MASS_SCOPE").as_deref() == Ok("funded-bad-ref") {
@@ -664,10 +661,7 @@ nautilus_strategy!(FixtureStrategy, {
             self.finish(OrderStatus::Filled);
             return;
         }
-        assert_eq!(self.fee_mode, "unknown");
-        assert_eq!(event.client_order_id, ClientOrderId::from("O-RETRY"));
-        assert_eq!(event.reason.as_str(), "CTP prior commission unknown");
-        self.finish(OrderStatus::Canceled);
+        panic!("Unexpected denied order: {event:?}");
     }
     fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
         if matches!(self.scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
@@ -770,17 +764,16 @@ nautilus_strategy!(FixtureStrategy, {
                 "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
                 "settlement-rates" => Some(Money::from_decimal_exact("3.1062".parse().unwrap(), Currency::CNY()).unwrap()),
                 "settlement-cents" => Some(Money::from("3.11 CNY")),
-                "unknown" => None,
+                "unknown" => panic!("Unpriced execution must not enter Core"),
                 _ => Some(Money::from("2 CNY")),
             };
             assert_eq!(event.commission, expected);
             let source = event.info.as_ref().unwrap().iter()
                 .find(|(key, _)| key.as_str() == "ctp.commission_source").unwrap().1.as_str();
-            assert_eq!(source, if self.fee_mode == "unknown" { "unknown" } else { "calculated_from_rate" });
+            assert_eq!(source, "calculated_from_rate");
             let receipt = event.info.as_ref().unwrap().iter()
                 .find(|(key, _)| key.as_str() == "ctp.rate_received_at_ns");
-            if self.fee_mode == "unknown" { assert!(receipt.is_none()); }
-            else { assert!(receipt.unwrap().1.as_str().parse::<u64>().unwrap() < event.ts_event.as_u64()); }
+            assert!(receipt.unwrap().1.as_str().parse::<u64>().unwrap() < event.ts_event.as_u64());
             self.opening_position.replace(Some(id));
             self.advance_availability().unwrap();
             if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
@@ -1142,7 +1135,31 @@ async fn native_live_node_orders() -> Result<()> {
     // startup mass-status collection. Its handle only sets STOP_REQUESTED.
     // Owned mode owns SIGTERM and can interrupt that same collection.
     let mode = if scenario == "startup-stop" { NodeRunMode::Owned } else { NodeRunMode::Hosted };
-    let run = if runtime_recovery {
+    let run = if fee_mode == "unknown" {
+        let engine = node.kernel().exec_engine().clone();
+        let stopped = async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    let submitted = cache.try_borrow().is_ok_and(|cache|
+                        cache.order(&ClientOrderId::from("O-OPEN"))
+                            .is_some_and(|order| order.venue_order_id().is_some()));
+                    let disconnected = engine.try_borrow().is_ok_and(|engine|
+                        engine.get_client(&ClientId::from("CTP"))
+                            .is_some_and(|client| !client.is_connected()));
+                    if submitted && disconnected { break; }
+                    tick.tick().await;
+                }
+            }).await.context("Missing unpriced fill session stop")?;
+            handle.stop();
+            Ok::<(), anyhow::Error>(())
+        };
+        let (run, stopped) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(mode)), stopped,
+        );
+        stopped?;
+        run
+    } else if runtime_recovery {
         let marker = pending_order.as_ref().context("Missing runtime query marker")?;
         let finish_marker = marker.with_extension("finish");
         ensure!(!finish_marker.exists(), "Runtime completion marker must start absent");
@@ -1233,6 +1250,25 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(terminal.borrow().is_none(), "Strategy ran without complete recovery evidence");
         node.dispose();
         println!("Canceled startup recovery refused: {expected}");
+        return Ok(());
+    }
+    if fee_mode == "unknown" {
+        let error = run.expect_err("An unpriced local execution must end native command ownership");
+        assert!(format!("{error:#}").contains("Failed to disconnect execution clients: CTP"), "{error:#}");
+        assert!(terminal.borrow().is_none());
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            assert_eq!(orders.len(), 1);
+            let order = &orders[0];
+            assert_eq!(order.status(), OrderStatus::PendingCancel);
+            assert_eq!(order.filled_qty(), Quantity::from(0));
+            assert!(order.trade_ids().is_empty());
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+        }
+        node.dispose();
+        println!("Unpriced local execution left pending for authoritative reconciliation");
+        println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
     if mass_scope.as_deref() == Some("funded-bad-ref") {
@@ -1533,7 +1569,7 @@ async fn native_live_node_orders() -> Result<()> {
     }
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "commission-empty" | "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover" | "r3-recovered-close-fill") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "commission-empty" | "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover" | "r3-recovered-close-fill") { 2 } else { 1 });
         let opening_id = if scenario == "external-cancel-retry" {
             let venue = native_facts::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
             *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
@@ -1664,10 +1700,6 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             assert_eq!(position.quantity, Quantity::from(1));
-            if fee_mode == "unknown" {
-                let denied = cache.order(&ClientOrderId::from("O-RETRY")).context("Missing denied subsequent open")?;
-                assert_eq!(denied.status(), OrderStatus::Denied);
-            }
         } else {
             assert_eq!(open.filled_qty(), Quantity::from(0));
         }

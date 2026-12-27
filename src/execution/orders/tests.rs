@@ -703,3 +703,79 @@ fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<(
     assert_eq!(routes.query_commission(1, account, failed_id, venue, &failed)?, Some(fee));
     Ok(())
 }
+
+#[test]
+fn report_fee_failure_keeps_private_route_available_for_replay() -> Result<()> {
+    use crate::{ctp_api::{OrderState, TraderSessionEvidence}, execution::commands::tests::contract};
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let definition = contract();
+    let id = definition.id();
+    let account = AccountId::from("CTP-TEST");
+    let day = "20261201";
+    let at = native_facts::event_time(day, "09:02:00")?;
+    let venue = order_id(id, day, "42")?;
+    let trade_id = native_facts::trade_id(id, day, "75")?;
+    let mut cache = Cache::default();
+    cache.add_instrument(definition)?;
+    let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
+    let order = OrderSnapshot {
+        local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() },
+        order_status: b'3' as i8, order_submit_status: b'3' as i8,
+        exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+        side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+        is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+        price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+        cancel_time: String::new(), trading_day: day.into(),
+    };
+    let trade = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
+        order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+        system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+        offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+        date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+    }, "test", "investor"));
+    let event = || TraderPrivateEvent::Trade(at, Arc::clone(&trade));
+    for (public, scoped) in [(true, false), (false, false), (false, true)] {
+        let routes = Arc::new(ExecutionRoutes::default());
+        routes.activate(RouteActivation { generation: 1, current: &AtomicU64::new(1),
+            evidence: &TraderSessionEvidence::for_test() }, &cache, &mass, &[], &[], public)?;
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let (data, _rx) = unbounded_channel::<DataEvent>();
+        let mut worker = test_worker(emitter, None, Arc::clone(&routes), PhysicalAvailability::new(account, data.into()));
+        if public {
+            worker.physical = None;
+        } else {
+            worker.baseline_day = Some(day.into());
+            if scoped { worker.command_scope = vec!["hc2701-XSGE.CTP".parse()?]; }
+            worker.physical.as_mut().unwrap().install(Some(Default::default()), []);
+        }
+        worker.observe_private(1, day, TraderPrivateEvent::Order(at, Arc::new(
+            InvestorRow::order_for_test(order.clone(), "test", "investor", "funds", "     42"))))?;
+        assert!(matches!(events.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
+        worker.observe_private(1, day, event())?;
+        assert!(events.try_recv().is_err());
+        assert_eq!(routes.trade_coverage(1, account, trade_id, venue, trade.trade())?, None);
+        assert!(worker.consumes_private(1));
+        if !public {
+            assert!(worker.unknown_fee);
+            assert!(!worker.command_allowed(id));
+            assert_eq!(worker.physical.as_ref().unwrap().is_valid(), scoped);
+        }
+        // The fixture supplies an independently proven pre-execution observation.
+        worker.rates = Some(Arc::new(CommissionRateObservations::fixture_by_volume(day, id,
+            native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3))));
+        worker.observe_private(1, day, event())?;
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+            anyhow::bail!("Expected repaired standard fill report");
+        };
+        assert_eq!((fill.trade_id, fill.commission), (trade_id, Money::from("2 CNY")));
+        worker.observe_private(1, day, event())?;
+        assert!(events.try_recv().is_err());
+    }
+    Ok(())
+}

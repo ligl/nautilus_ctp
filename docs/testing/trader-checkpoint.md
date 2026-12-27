@@ -2,6 +2,24 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-27：私有成交费用失败及标准恢复
+
+基线 `9f55338`；验证源码及测试 diff SHA-256 `680ec847d798dcf8fa2bfccb98e61dd11a371ef38c1dc566947f4760512a3b59`。qcore、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。
+
+- 锁定 Core `reconcile_fill_report` 对已有 TradeID 去重，Position 只累计实际给出的手续费，故移除 `commission=None` 的本地首次交付例外。两 ABI 原生 `r1-partial/unknown` 夹具产生真实部分成交、重复回报及未能证明早于成交的费率。Worker 退出并释放模拟 SDK，Core 保留 `PendingCancel`（真实原生报撤各一次），累计成交 0、无 TradeID、无持仓，LiveNode 在停机时返回执行客户端断开失败。该错误为原生代次失效的预期结果。
+- 实际 ExecutionEngine 消费测试中，缺费标准报告没有 Fill 或已交付去重键；独立原始费用 2 CNY 的夹具证据修复后，Core 重复应用只保留一笔真实成交、1 手仓位和 2 CNY 费用。另验证 public/隔离/范围外三种 worker 路径，费用失败维持有效报告会话，隔离路径限制受影响合约和新增资金暴露，范围外缺费不使已覆盖物理投影失效；后续有成交前费率证据的重放只交付一次。
+- 前两轮 CTP 专项运行分别因测试观察者在 Core 启动阶段借用冲突、将预期断开错误当成成功返回而失败；已修正测试观测与断言，保留真实命令、成交和 Core 状态判据。早期日志 `commission-recovery.a3JV69`、`commission-recovery.Mw43rW` 分别保存。
+
+| 离线命令 | CTP | OpenCTP |
+| --- | --- | --- |
+| `cargo test --locked --offline --no-default-features --features <family>,md-store --lib` | 551 通过、21 忽略 | 551 通过、21 忽略 |
+| `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents` | 11/11 | 11/11 |
+| 同入口 `--startup-scope` | 7/7 | 7/7 |
+| 同入口 `--canceled-fill-recovery` | 5/5 | 5/5 |
+| 同入口 `--working-recovery` | 7/7 | 7/7 |
+
+最终十项命令全部退出 0。日志及状态表 `test_data/local/evidence/validation/commission-recovery.NITm3p`，SHA256SUMS 全部核对通过，执行前后源码及测试 diff 一致。缺费用的标准报告可重试；本地 typed 缺费仍需停止本代次、由宿主重建并标准对账。真实原始逐笔费用来源、历史已入账 None 的修正契约与结算仍需证据。未连接真实或模拟柜台，公开发送门禁关闭，本次专项未覆盖全量、高精度和 Release。
+
 ## 2026-12-27：标准报告与隔离原生命令准入
 
 基线 `8d29ad4`；实际验证源码及测试 diff SHA-256 `a1a80517f2d0b83e509bff0fc3920e4250ba2b007425f08711311790d5837aa8`，qcore、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。

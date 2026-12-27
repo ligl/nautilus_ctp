@@ -810,6 +810,12 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
     let trader: TraderId = get_message_bus().borrow().trader_id;
     let mut cache = Cache::default();
     cache.add_instrument(instrument)?;
+    use nautilus_model::{accounts::{AccountAny, MarginAccount}, enums::AccountType, events::AccountState, types::AccountBalance};
+    cache.add_account(AccountAny::Margin(MarginAccount::new(AccountState::new(
+        account, AccountType::Margin,
+        vec![AccountBalance::new(Money::from("100000 CNY"), Money::from("0 CNY"), Money::from("100000 CNY"))],
+        vec![], true, UUID4::new(), UnixNanos::default(), UnixNanos::default(), Some(Currency::CNY()),
+    ), false)))?;
     let cache = Rc::new(RefCell::new(cache));
     let adapter = CtpExecutionClient::new(trader, client, CacheView::new(cache.clone()),
         CtpExecutionClientConfig {
@@ -921,9 +927,13 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
         date: "20261201".into(), time: "09:01:00".into(), trading_day: "20261201".into(),
     };
     let observed_trade = Arc::new(InvestorRow::trade_for_test(trade.clone(), "test", "investor"));
-    assert!(routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
-        Arc::clone(&observed_trade))).is_err());
+    let error = routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
+        Arc::clone(&observed_trade))).unwrap_err();
+    assert!(error.downcast_ref::<super::super::commission::UnpricedTrade>().is_some());
+    let trade_id = native_facts::trade_id(id, "20261201", "75")?;
+    assert_eq!(routes.trade_coverage(1, account, trade_id, venue, &trade)?, None);
     assert!(rx.try_recv().is_err(), "No fabricated fill or invalid status may reach Core");
+    assert!(cache.borrow().order(&owner).unwrap().trade_ids().is_empty());
 
     // A late new trade with a real independent original-fee witness
     // takes the recovered report path; never construct a typed lifecycle
@@ -945,10 +955,26 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
     assert_eq!(fill.commission, fee);
     assert_eq!(fill.last_qty, Quantity::from(1));
     assert!(routes.ensure_unclaimed_trade(1, fill.trade_id).is_err());
+    let report = ExecutionReport::Fill(fill);
+    engine.reconcile_execution_report(&report);
+    engine.reconcile_execution_report(&report);
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&owner).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from(1));
+        assert_eq!(order.trade_ids().len(), 1);
+        assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+    }
     // Proof dedup is shared by recovered and external report routes.
     routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at, observed_trade))?;
     assert!(rx.try_recv().is_err());
-    assert!(cache.borrow().positions_open_refs(None, None, None, Some(&account), None).is_empty());
+    {
+        let cache = cache.borrow();
+        let positions = cache.positions_open_refs(None, None, None, Some(&account), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from(1));
+        assert_eq!(positions[0].commissions(), vec![fee]);
+    }
     // A known-fee external trade before its order remains held. Sending
     // it immediately would let Core create a fill-only Market order.
     let mut later_order = native.clone();

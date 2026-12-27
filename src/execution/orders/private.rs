@@ -53,7 +53,13 @@ impl TraderWorker {
     /// The same worker consumes private facts in public and isolated mode.
     pub(in crate::execution) fn observe_private(&mut self, epoch: u64, day: &str, event: TraderPrivateEvent) -> Result<()> {
         if self.physical.is_none() {
-            return self.execution_routes.deliver_live(epoch, day, &self.emitter, event, self.rates.as_deref());
+            let result = self.execution_routes.deliver_live(epoch, day, &self.emitter, event, self.rates.as_deref());
+            if let Err(error) = &result
+                && error.downcast_ref::<commission::UnpricedTrade>().is_some() {
+                log::warn!("{error:#}; awaiting authoritative fill reconciliation");
+                return Ok(());
+            }
+            return result;
         }
         let result = (|| -> Result<()> {
             let routes = &*self.execution_routes;
@@ -152,11 +158,17 @@ impl TraderWorker {
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
                 |_, _| None,
                 self.rates.as_deref());
-            let invalidated = if affects_inventory { self.suspend_inventory() } else { Ok(()) };
-            delivery?;
-            invalidated
+            if affects_inventory { self.suspend_inventory()?; }
+            delivery
         })();
-        if result.is_err() {
+        if let Err(error) = &result {
+            if let Some(commission::UnpricedTrade { instrument, .. }) = error.downcast_ref() {
+                log::warn!("{error:#}; awaiting authoritative fill reconciliation");
+                self.unknown_fee = true;
+                self.blocked_commands.insert(*instrument);
+                if self.physical_in_scope(*instrument) { self.suspend_inventory()?; }
+                return Ok(());
+            }
             let _ = self.invalidate_availability();
         }
         result
@@ -344,8 +356,11 @@ impl TraderWorker {
                         definition, row, offset, fact.id, fact.price, fact.at);
                     routes.0.retain_held_local(routes.1, self.emitter.account_id(),
                         fact.id, fact.venue, ReceivedTrade { received: *at, native: observation }, commission)?;
-                    if commission.fee.is_none() { self.unknown_fee = true; }
                     self.pending_local += 1;
+                    if commission.fee.is_none() {
+                        self.unknown_fee = true;
+                        anyhow::bail!("CTP pending local trade {} commission unavailable; reconciliation required", fact.id);
+                    }
                 }
             }
         }

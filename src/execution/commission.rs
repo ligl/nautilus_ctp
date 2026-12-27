@@ -6,12 +6,26 @@
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    identifiers::TradeId, instruments::{Instrument, InstrumentAny},
+    identifiers::{InstrumentId, TradeId}, instruments::{Instrument, InstrumentAny},
     types::{Currency, Money, Price},
 };
 use rust_decimal::Decimal;
 
 use crate::{common::exchange_rules::CommissionAllocation, ctp_api::{Offset, CommissionRateObservations, TradeSnapshot}};
+
+/// Private report construction can retry a fee failure without treating
+/// the native session or order identity as invalid.
+#[derive(Debug)]
+pub(super) struct UnpricedTrade {
+    pub instrument: InstrumentId,
+    pub trade: TradeId,
+}
+
+impl std::fmt::Display for UnpricedTrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CTP private trade {} commission unavailable", self.trade)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct CommissionObservation {
@@ -63,8 +77,7 @@ fn from_amount(amount: Decimal, observed: u64, executed: UnixNanos)
     })
 }
 
-/// A standard report requires a known fee; the isolated typed-event
-/// exception for unknown commission cannot enter this API.
+/// A standard report requires a known fee.
 pub(super) fn report_fee(
     original: Option<Money>, rates: Option<&CommissionRateObservations>, definition: &InstrumentAny,
     day: &str, allocation: CommissionAllocation, trade: &super::native_facts::ValidatedTrade<'_>,
@@ -80,8 +93,8 @@ pub(super) fn report_fee(
 }
 
 
-/// Typed delivery can retain unknown commission, but it cannot bypass
-/// the same calculation and time validation used for standard reports.
+/// Retain the first fee observation for typed delivery. An unknown fee
+/// cannot be emitted as an economic fill.
 pub(super) fn observe_commission(rates: Option<&CommissionRateObservations>, definition: &InstrumentAny,
     row: &TradeSnapshot, offset: Offset, trade: TradeId,
     price: Price, at: UnixNanos) -> CommissionObservation {

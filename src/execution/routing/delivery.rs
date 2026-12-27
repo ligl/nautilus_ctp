@@ -54,6 +54,7 @@ impl ExecutionRoutes {
         ensure!(routes.trades.get(&fill.trade_id).is_none_or(|prior|
             matches!(prior.coverage, TradeCoverage::HeldLocal { .. })),
             "CTP local fill already observed without pending association");
+        ensure!(fill.commission.is_some(), "CTP local fill commission unavailable");
         let trade = fill.trade_id;
         let venue = fill.venue_order_id;
         let was_held = routes.trades.contains_key(&trade);
@@ -273,7 +274,7 @@ impl ExecutionRoutes {
         } else {
             let allocation = CommissionAllocation::from_observed_offset(offset, row.quantity as u32);
             commission::report_fee(original_fee(venue, trade), live_rates, definition,
-                day, allocation, &fact)?
+                day, allocation, &fact).with_context(|| commission::UnpricedTrade { instrument, trade })?
         };
         if native_order.is_none() {
             ensure!(was_held || routes.held_count < MAX_HELD_REPORT_TRADES,

@@ -268,7 +268,6 @@ impl Tracked {
         // Native inventory advances on the authoritative fact, before
         // commission resolution or Core delivery. A delivery failure stops
         // admission; it must not erase the already-observed execution.
-        self.ensure_query_acceptance(emitter, received)?;
         physical.observe_fill(instrument, self.native_side(), self.offset, i64::from(row.quantity));
         // A held trade already has its first-observation commission. Do not
         // reprice it when its native order arrives.
@@ -277,8 +276,9 @@ impl Tracked {
                 trade_id, price, at));
         if fee.is_none() {
             *unknown_fee = true;
-            log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
+            anyhow::bail!("CTP local trade {trade_id} commission unavailable; reconciliation required");
         }
+        self.ensure_query_acceptance(emitter, received)?;
         // Keep the existing Core info keys and values without an
         // intermediate Vec or owned copies of constant/native text.
         let offset = match self.offset {
