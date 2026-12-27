@@ -1,17 +1,17 @@
 //! CTP host example using the public Nautilus DataActor and LiveNode APIs in read-only mode.
 
-#[cfg(not(any(feature = "ctp", feature = "openctp")))]
+#[cfg(not(feature = "ctp"))]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("Select one SDK family with --features ctp or --features openctp")
+    anyhow::bail!("Enable the official CTP SDK with --features ctp")
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     read_only::run().await
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 mod read_only {
     use std::{cell::RefCell, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -408,7 +408,7 @@ mod read_only {
     }
 }
 
-#[cfg(all(test, any(feature = "ctp", feature = "openctp")))]
+#[cfg(all(test, feature = "ctp"))]
 #[test]
 #[ignore = "seeds the isolated read-only SDK fixture Catalog"]
 fn seed_history_catalog() -> anyhow::Result<()> {

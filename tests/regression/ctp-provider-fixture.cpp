@@ -67,7 +67,7 @@ public:
                 for (unsigned i = 0; i < 10000; ++i) {
                     spi_->OnRspQryInstrument(&row, nullptr, id, false);
                 }
-                std::strcpy(row.ExchangeID, "TTS");
+                std::strcpy(row.ExchangeID, "UNKNOWN");
                 std::strcpy(row.InstrumentID, "TEST");
                 row.ProductClass = THOST_FTDC_PC_Futures;
                 spi_->OnRspQryInstrument(&row, nullptr, id, true);
@@ -121,11 +121,7 @@ private:
 };
 }
 
-#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
-#else
-CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
-#endif
     return new ProviderFixture;
 }
-const char* CThostFtdcTraderApi::GetApiVersion() { return FIXTURE_VERSION; }
+const char* CThostFtdcTraderApi::GetApiVersion() { return "v6.7.13_fixture"; }

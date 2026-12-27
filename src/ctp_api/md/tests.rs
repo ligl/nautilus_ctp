@@ -12,8 +12,7 @@ fn md_recovery_classifies_only_supported_failure_facts() {
         assert_eq!(MdRecoveryAction::for_error(&error), TryNextFront);
     }
     let unspecified_disconnect = anyhow::Error::new(NativeSessionFailure::Disconnected(0));
-    assert_eq!(MdRecoveryAction::for_error(&unspecified_disconnect),
-        if cfg!(feature = "openctp") { TryNextFront } else { RetryCurrent });
+    assert_eq!(MdRecoveryAction::for_error(&unspecified_disconnect), RetryCurrent);
     for failure in [NativeSessionFailure::Invalid, NativeSessionFailure::CallbackOverflow,
         NativeSessionFailure::Disconnected(0x2003), NativeSessionFailure::Disconnected(-1)] {
         assert_eq!(MdRecoveryAction::for_error(&failure.into()), RetryCurrent);
@@ -62,10 +61,7 @@ async fn md_login_validates_supplied_identity_and_current_native_session() {
     }
     assert!(validate(response, Some(&login)).unwrap());
     assert!(!validate(Response { request_id: 2, ..response }, Some(&login)).unwrap());
-    assert_eq!(
-        validate(Response { request_id: 0, ..response }, Some(&login)).unwrap(),
-        cfg!(feature = "ctp")
-    );
+    assert!(validate(Response { request_id: 0, ..response }, Some(&login)).unwrap());
     assert!(!validate(Response { last: false, ..response }, Some(&login)).unwrap());
     assert_eq!(login.trading_day, "20261207");
     assert!(!validity.is_valid());
@@ -108,9 +104,8 @@ fn md_login_accepts_missing_echoes_but_rejects_conflicting_identity() {
         user_id: String::new(),
         trading_day: "20261207".into(),
     };
-    assert_eq!(
+    assert!(
         validate_login_reply(Response { request_id: 0, ..response }, Some(&login), "9999", "test").unwrap(),
-        cfg!(feature = "ctp"),
     );
     assert!(!validate_login_reply(Response { request_id: 2, ..response }, Some(&login), "9999", "test").unwrap());
     assert!(!validate_login_reply(Response { last: false, ..response }, Some(&login), "9999", "test").unwrap());

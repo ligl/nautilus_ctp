@@ -13,19 +13,12 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "openctp")]
-use std::{thread, time::Instant};
-
 use anyhow::{Context, Result, ensure};
 use ctp2rs::v1alpha1::get_api_version;
 
-// Keep this prefix aligned with the SDK family and ABI selected in Cargo.toml.
+// Keep this prefix aligned with the official CTP ABI selected in Cargo.toml.
 // A version string is a compatibility guard, not proof of the full native ABI.
-const SDK_VERSION_PREFIX: &str = if cfg!(feature = "openctp") {
-    "openctp-tts v6.7.2"
-} else {
-    "v6.7.13"
-};
+const SDK_VERSION_PREFIX: &str = "v6.7.13";
 
 fn sdk_version_matches(version: &str) -> bool {
     version
@@ -155,7 +148,6 @@ struct NativeResources<A, S: ?Sized> {
     api: A,
     spi: Box<S>,
     flow: tempfile::TempDir,
-    quiet: OpenCtpCallbackQuiet,
     lease: NativeFrontLease,
 }
 
@@ -169,12 +161,11 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         api: A,
         spi: Box<S>,
         flow: tempfile::TempDir,
-        quiet: OpenCtpCallbackQuiet,
         release: fn(&A),
         lease: NativeFrontLease,
     ) -> Self {
         Self {
-            resources: Some(NativeResources { api, spi, flow, quiet, lease }),
+            resources: Some(NativeResources { api, spi, flow, lease }),
             release,
         }
     }
@@ -215,11 +206,10 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         // Retain resources even if Release unwinds or the release worker
         // cannot be started. Only a normal return permits destruction.
         Some(move || {
-            resources.quiet.wait_before_release();
             release(&resources.api);
-            let NativeResources { api, spi, flow, quiet, lease } =
+            let NativeResources { api, spi, flow, lease } =
                 ManuallyDrop::into_inner(resources);
-            drop((api, spi, flow, quiet));
+            drop((api, spi, flow));
             lease.complete();
         })
     }
@@ -259,45 +249,6 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
             && let Err(error) = Self::release_in_background(close)
         {
             log::error!("CTP native Drop could not start Release: {error:#}");
-        }
-    }
-}
-
-/// Compatibility heuristic motivated by OpenCTP 6.7.11 evidence, retained
-/// for OpenCTP 6.7.2 pending native shutdown validation. In the official
-/// SDK build this is a zero-sized value with no shared allocation.
-#[derive(Clone, Default)]
-pub(super) struct OpenCtpCallbackQuiet {
-    #[cfg(feature = "openctp")]
-    last_callback: Arc<Mutex<Option<Instant>>>,
-}
-
-impl OpenCtpCallbackQuiet {
-    pub(super) fn mark_callback(&self) {
-        #[cfg(feature = "openctp")]
-        if let Ok(mut timestamp) = self.last_callback.lock() {
-            *timestamp = Some(Instant::now());
-        }
-    }
-
-    fn wait_before_release(&self) {
-        // OpenCTP 6.7.11 ran more native work after returning from SPI callbacks.
-        // Retain the quiet interval before Release pending evidence for 6.7.2.
-        #[cfg(feature = "openctp")]
-        {
-            const QUIET_PERIOD: Duration = Duration::from_millis(250);
-            let deadline = Instant::now() + QUIET_PERIOD * 2;
-            loop {
-                let last = self.last_callback.lock().ok().and_then(|at| *at);
-                let Some(last) = last else { break };
-                let remaining = QUIET_PERIOD
-                    .saturating_sub(last.elapsed())
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                if remaining.is_zero() {
-                    break;
-                }
-                thread::sleep(remaining);
-            }
         }
     }
 }
@@ -454,28 +405,13 @@ mod tests {
     }
 
     #[test]
-    fn sdk_version_requires_the_selected_family_and_exact_abi_version() {
+    fn sdk_version_requires_official_ctp_and_exact_abi_version() {
         for version in [
             "v6.7.13",
             "v6.7.13_20260225 14:16:30.12079",
             "v6.7.13 vendor build",
         ] {
-            assert_eq!(
-                sdk_version_matches(version),
-                cfg!(feature = "ctp"),
-                "{version}"
-            );
-        }
-        for version in [
-            "openctp-tts v6.7.2",
-            "openctp-tts v6.7.2_fixture",
-            "openctp-tts v6.7.2 vendor build",
-        ] {
-            assert_eq!(
-                sdk_version_matches(version),
-                cfg!(feature = "openctp"),
-                "{version}"
-            );
+            assert!(sdk_version_matches(version), "{version}");
         }
         for version in [
             "",
@@ -490,6 +426,9 @@ mod tests {
             "openctp-tts v6.7.11_20261111",
             "openctp-tts v6.7.110",
             "openctp-tts v6.7.20",
+            "openctp-tts v6.7.2",
+            "openctp-tts v6.7.2_fixture",
+            "openctp-tts v6.7.2 vendor build",
             "openctp-tts v6.7.2.1",
             "openctp-tts v6.7.2unexpected",
             "openctp-tts v6.7.13",
@@ -522,7 +461,6 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            OpenCtpCallbackQuiet::default(),
             |_| panic!("test release failure"),
             slot.acquire().unwrap(),
         );
@@ -558,7 +496,6 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            OpenCtpCallbackQuiet::default(),
             |_| panic!("partial initialization must not attempt native Release"),
             slot.acquire().unwrap(),
         );
@@ -584,7 +521,6 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            OpenCtpCallbackQuiet::default(),
             |_| panic!("release worker was never started"),
             slot.acquire().unwrap(),
         );
@@ -612,7 +548,6 @@ mod tests {
             },
             Box::new(()),
             tempfile::tempdir().unwrap(),
-            OpenCtpCallbackQuiet::default(),
             |control| {
                 control.started.lock().unwrap().take().unwrap().send(()).unwrap();
                 control.finish.recv().unwrap();
@@ -656,7 +591,6 @@ mod tests {
             },
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            OpenCtpCallbackQuiet::default(),
             |control| {
                 control.started.lock().unwrap().take().unwrap().send(()).unwrap();
                 control.finish.recv().unwrap();
@@ -702,7 +636,6 @@ mod tests {
             (),
             Box::new(()),
             tempfile::tempdir().unwrap(),
-            OpenCtpCallbackQuiet::default(),
             |_| {},
             lease,
         );

@@ -1,4 +1,4 @@
-"""Cut or pause a local relay to test the read-only CTP LiveNode."""
+"""Cut or pause a local relay, or use a native fixture, to test the read-only CTP LiveNode."""
 
 import argparse
 import asyncio
@@ -9,7 +9,6 @@ import os
 import time
 from pathlib import Path
 import re
-import shlex
 import signal
 import subprocess
 import tempfile
@@ -100,41 +99,29 @@ def clean_environment():
     return env
 
 
+SIMNOW_ENVIRONMENTS = ("simnow-simulation", "simnow-7x24")
+
+
 def config(environment):
+    if environment not in SIMNOW_ENVIRONMENTS:
+        raise ValueError("Select an explicit SimNow environment")
     root = Path("config/test-environments")
     env = clean_environment()
-    if environment == "simnow":
-        settings = tomllib.loads((root / "simnow.local.toml").read_text())
-        sdk = tomllib.loads((root / "simnow.example.toml").read_text())["sdk"]
-        front = settings["connection"]
-        credentials = settings["credentials"]
-        env.update(
-            CTP_MD_LIBRARY=sdk["md_library"],
-            CTP_TRADER_LIBRARY=sdk["trader_library"],
-            CTP_PRODUCTION_MODE=str(front["production_mode"]).lower(),
-            CTP_BROKER_ID=credentials["broker_id"],
-            CTP_USER_ID=credentials["user_id"],
-            CTP_PASSWORD=credentials["password"],
-            CTP_APP_ID=credentials["app_id"],
-            CTP_AUTH_CODE=credentials["auth_code"],
-            CTP_INSTRUMENT="rb2701-XSGE.CTP",
-        )
-        return env, front
-
-    profile = tomllib.loads((root / "tts-7x24.example.toml").read_text())
-    for line in (root / "tts-7x24.local.env").read_text().splitlines():
-        if line.strip().startswith("export "):
-            key, value = line.strip()[7:].split("=", 1)
-            env[key] = shlex.split(value)[0]
-    sdk, front, credentials = (profile[key] for key in ("sdk", "connection", "credentials"))
+    settings = tomllib.loads((root / f"{environment}.local.toml").read_text())
+    sdk = tomllib.loads((root / "simnow.example.toml").read_text())["sdk"]
+    front = settings["connection"]
+    credentials = settings["credentials"]
+    if not isinstance(front["production_mode"], bool):
+        raise ValueError("SimNow production_mode must be an explicit boolean")
     env.update(
         CTP_MD_LIBRARY=sdk["md_library"],
         CTP_TRADER_LIBRARY=sdk["trader_library"],
-        CTP_TEST_MARKET_DATA_MODE="historical-test",
         CTP_PRODUCTION_MODE=str(front["production_mode"]).lower(),
-        CTP_BROKER_ID=front["broker_id_published"],
-        CTP_USER_ID=env[credentials["user_id_env"]],
-        CTP_PASSWORD=env[credentials["password_env"]],
+        CTP_BROKER_ID=credentials["broker_id"],
+        CTP_USER_ID=credentials["user_id"],
+        CTP_PASSWORD=credentials["password"],
+        CTP_APP_ID=credentials["app_id"],
+        CTP_AUTH_CODE=credentials["auth_code"],
         CTP_INSTRUMENT="rb2701-XSGE.CTP",
     )
     return env, front
@@ -400,7 +387,6 @@ async def run_md_failover(args):
     # Keep the same logical client, credentials and market semantics across
     # both relay endpoints. Distinct upstreams require explicit operator input.
     env, front = config(args.environment)
-    market_mode = env.get("CTP_TEST_MARKET_DATA_MODE", "live")
     for key in list(env):
         if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
             env.pop(key)
@@ -411,7 +397,7 @@ async def run_md_failover(args):
         env.pop("CTP_TRADER_FRONT", None)
     env.update(
         CTP_INSTRUMENT=symbol,
-        CTP_TEST_MARKET_DATA_MODE=market_mode,
+        CTP_TEST_MARKET_DATA_MODE="live",
         CTP_TEST_RAW="1",
         CTP_TEST_BOOK_DEPTH="1",
         CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
@@ -733,7 +719,6 @@ def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
 async def run_md_soak(args):
     """Alternate two relay routes in one read-only LiveNode; never merge streams."""
     env, front = config(args.environment)
-    market_mode = env.get("CTP_TEST_MARKET_DATA_MODE", "live")
     for key in list(env):
         if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
             env.pop(key)
@@ -749,7 +734,7 @@ async def run_md_soak(args):
     flow_root = args.log.with_suffix(args.log.suffix + ".flow")
     flow_root.mkdir(exist_ok=False)
     env.update(CTP_INSTRUMENT=symbol,
-               CTP_TEST_MARKET_DATA_MODE=market_mode, CTP_TEST_RAW="1",
+               CTP_TEST_MARKET_DATA_MODE="live", CTP_TEST_RAW="1",
                CTP_TEST_BOOK_DEPTH="1", CTP_TEST_STOP_SIGNAL="1",
                CTP_TEST_SOAK_RECEIPTS="1", CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
                TMPDIR=str(flow_root.resolve()), NAUTILUS_LOG="stdout=Info;is_colored=false")
@@ -893,19 +878,15 @@ async def run_md_soak(args):
             await server.wait_closed()
 
 
-def fixture_sdk_defines(header):
-    # Use the same header-family discriminator as the Provider fixture.
+def require_ctp_header(header):
     private = re.search(r"virtual void SubscribePrivateTopic\(([^)]*)\)", header)
-    if not private:
-        raise ValueError("Cannot identify SDK family from Trader header")
-    if "," in private[1]:
-        return ('-DFIXTURE_VERSION="v6.7.13"', "-DFIXTURE_HAS_PRODUCTION_MODE=1")
-    return ('-DFIXTURE_VERSION="openctp-tts v6.7.2_fixture"', "-DFIXTURE_HAS_PRODUCTION_MODE=0")
+    if not private or len(private[1].split(",")) != 2:
+        raise ValueError("Trader header does not match the official CTP ABI")
 
 
 def compile_trader_fixture(headers, directory):
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
-    defines = fixture_sdk_defines(header)
+    require_ctp_header(header)
     source = Path(__file__).with_name("ctp-session-fixture.cpp")
     implemented = source.read_text().split("class FixtureTrader", 1)[1]
     stubs = []
@@ -922,7 +903,7 @@ def compile_trader_fixture(headers, directory):
     library = directory / "fixture-trader.so"
     subprocess.run(
         ["c++", "-std=c++20", "-shared", "-fPIC", "-pthread", "-I", str(headers),
-         "-I", str(directory), *defines, str(source), "-o", str(library)],
+         "-I", str(directory), str(source), "-o", str(library)],
         check=True,
     )
     return library
@@ -1436,7 +1417,8 @@ if __name__ == "__main__":
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
-    parser.add_argument("--environment", choices=["tts", "simnow"], default="tts")
+    parser.add_argument("--environment", choices=SIMNOW_ENVIRONMENTS,
+                        help="Explicit SimNow profile for online probes; native fixtures never connect")
     parser.add_argument("--headers", type=Path, help="Linux CTP header directory matching the Trader fixture ABI")
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
     parser.add_argument("--peer-instrument", "--same-venue-peer", help="Also subscribe and recover another CTP instrument on the same MD front")
@@ -1447,6 +1429,11 @@ if __name__ == "__main__":
     parser.add_argument("--instrument-capture", type=Path,
                         help="Completed native Trader instrument query recording; no online Trader bootstrap")
     options = parser.parse_args()
+    native_fixtures = (*TRADER_FIXTURES, MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE, MD_LIVE_FIXTURE_CASE)
+    if options.fault not in native_fixtures and options.environment is None:
+        parser.error("Online probes require explicit --environment simnow-simulation or simnow-7x24")
+    if options.fault in native_fixtures and options.environment is not None:
+        parser.error("Native fixtures do not accept an online environment")
     if options.observe_secs is None:
         options.observe_secs = default_soak_observe_secs(options.cycles) if options.fault == MD_SOAK_CASE else 65
     if options.instrument_capture is not None:

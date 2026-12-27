@@ -3,17 +3,12 @@ use super::*;
 
 const HOT: &str = "hc2701";
 const PRODUCTS: [&str; 2] = [SYMBOL, HOT];
-const ENVIRONMENT: &str = if cfg!(feature = "simnow") {
-    "simnow-first"
-} else {
-    "tts-7x24"
-};
+const ENVIRONMENT: &str = "simnow-simulation";
 type Inventory = [[[u64; 2]; 2]; 2];
 
 fn verify_environment(state: &Value) -> Result<()> {
     ensure!(
-        state["environment"] == ENVIRONMENT
-            || ENVIRONMENT == "tts-7x24" && state.get("environment").is_none(),
+        state["environment"] == ENVIRONMENT,
         "Carry state belongs to another simulation environment"
     );
     Ok(())
@@ -116,9 +111,6 @@ fn prepare(test: &mut Test<'_>, products: &[&str]) -> Result<()> {
 }
 
 fn current_quote(test: &mut Test<'_>) -> Result<Value> {
-    if ENVIRONMENT != "simnow-first" {
-        return test.quote();
-    }
     let minimum = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
@@ -226,10 +218,6 @@ fn unique_fill(snapshot: &Snapshot, order: &Value) -> Result<Value> {
 }
 
 pub(super) fn open_reserves(test: &mut Test<'_>, dir: &Path) -> Result<()> {
-    ensure!(
-        ENVIRONMENT == "simnow-first",
-        "Reserves require SimNow first"
-    );
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -339,11 +327,9 @@ fn open(test: &mut Test<'_>, dir: &Path) -> Result<()> {
     );
     bump_ref(test, &before);
     prepare(test, &PRODUCTS)?;
-    if ENVIRONMENT == "simnow-first" {
-        for symbol in PRODUCTS {
-            test.symbol = symbol;
-            current_quote(test)?;
-        }
+    for symbol in PRODUCTS {
+        test.symbol = symbol;
+        current_quote(test)?;
     }
     publish_checkpoint(
         dir,

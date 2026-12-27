@@ -171,7 +171,7 @@ fn recovers_completed_batches_from_an_abandoned_run_once() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 #[test]
 fn adapter_aggregation_keeps_only_complete_windows_across_disconnect() -> Result<()> {
     use nautilus_common::{

@@ -6,11 +6,10 @@
 
 ```bash
 cargo build --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml
-cargo build --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features openctp
 cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features
 ```
 
-默认 `ctp`，另选 `openctp`；两族互斥。`high-precision` 由宿主/工具明确选择。无 SDK 构建仍通过间接依赖启用 Adapter 的 `md-store`，提供共用存储读写接口，不支持 CLI 的 `record`、`reconcile`、`aggregate`；后两者虽需 SDK feature 编译，但正常运行处理本地证据和回放，不连接柜台。记录命令需要明确的原生连接授权。详见 [SDK 与精度](../../docs/development/ctp-binding-selection.md)。
+默认 `ctp`，仅支持官方 CTP SDK。`high-precision` 由宿主/工具明确选择。无 SDK 构建仍通过间接依赖启用 Adapter 的 `md-store`，提供共用存储读写接口，不支持 CLI 的 `record`、`reconcile`、`aggregate`；后两者虽需 SDK feature 编译，但正常运行处理本地证据和回放，不连接柜台。记录命令需要明确的原生连接授权。详见 [SDK 与精度](../../docs/development/ctp-binding-selection.md)。
 
 <a id="52-独立运行"></a>
 
@@ -43,7 +42,7 @@ cargo run --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml -- \
   record --config test_data/local/ctp-md-store.local.toml
 ```
 
-默认构建原厂 CTP。使用 OpenCTP 时在 `--` 前加 `--no-default-features --features openctp`，[SDK 证据边界](../../docs/development/ctp-binding-selection.md)区分静态检查、夹具与柜台实测。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
+默认构建原厂 CTP，[SDK 证据边界](../../docs/development/ctp-binding-selection.md)区分静态检查、夹具与柜台实测。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
 
 `catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、`CtpBar` 和按合约分区的原始快照。`ctp-md-store/staging/live/` 是原始快照提交前的暂存区。`ctp-md-store/runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 

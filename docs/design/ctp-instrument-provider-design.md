@@ -17,4 +17,4 @@
 - 原生限价和市价单数量上下限作为信息存于 `FuturesContract.info.ctp_order_quantity_limits`；缺失不填零。不将某类委托的约束提升成对所有开平和订单类型通用的 `min_quantity`/`max_quantity`；已有宿主定义不得无声覆盖。
 - Provider 持有加载结果，不写宿主 Cache。[DataClient](../../src/data.rs) 在冷路径优先使用有效的已有定义，只对缺项查询；异步返回后重查宿主事实，同一市场定义不重复发布，冲突拒绝。经标准行情事件交给 Core，不在行情热路径查询。
 
-[双 SDK 离线验证入口](../testing/README.md)。[原 I1–I4 研究和旧环境实测](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/design/ctp-instrument-provider-design.md)仅对应记录中的 revision、SDK 和账户。
+[官方 CTP 离线验证入口](../testing/README.md)。[原 I1–I4 研究和旧环境实测](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/design/ctp-instrument-provider-design.md)仅对应记录中的 revision、SDK 和账户。

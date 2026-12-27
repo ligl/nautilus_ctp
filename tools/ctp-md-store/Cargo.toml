@@ -8,7 +8,6 @@ publish = false
 high-precision = ["nautilus-ctp/high-precision", "nautilus-model/high-precision"]
 default = ["ctp"]
 ctp = ["nautilus-ctp/ctp", "dep:tokio"]
-openctp = ["nautilus-ctp/openctp", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"

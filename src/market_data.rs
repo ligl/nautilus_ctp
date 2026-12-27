@@ -62,17 +62,17 @@ pub struct CtpTick {
     pub ts_init: UnixNanos,
 }
 
-// The pinned CTP and OpenCTP SDKs use char[81] for instrument identifiers
+// The pinned official CTP SDK uses char[81] for instrument identifiers
 // and char[9] for exchange/date/time fields. Preserve arbitrary replay text
 // and lossy native decoding without allocating for ordinary wire fields.
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 #[derive(Clone, Debug)]
 pub(crate) enum WireText<const N: usize> {
     Inline { bytes: [u8; N], len: usize },
     Owned(String),
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 impl<const N: usize> WireText<N> {
     pub(crate) fn from_sdk(field: &[i8; N]) -> Self {
         let mut bytes = [0; N];
@@ -103,14 +103,14 @@ impl<const N: usize> WireText<N> {
     }
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 impl<const N: usize> Default for WireText<N> {
     fn default() -> Self {
         Self::Inline { bytes: [0; N], len: 0 }
     }
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 impl<const N: usize> From<String> for WireText<N> {
     fn from(text: String) -> Self {
         if text.len() > N {
@@ -120,7 +120,7 @@ impl<const N: usize> From<String> for WireText<N> {
     }
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 impl<const N: usize> From<&str> for WireText<N> {
     fn from(text: &str) -> Self {
         if text.len() > N {
@@ -134,7 +134,7 @@ impl<const N: usize> From<&str> for WireText<N> {
 
 /// Owned MD callback fields before the Data worker resolves instrument identity.
 /// No SDK handle, subscription policy or normalized market state is retained.
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 #[derive(Debug)]
 pub(crate) struct RawMarketData<Receipt = std::time::Instant> {
     pub sdk_instrument_id: WireText<81>,
@@ -170,7 +170,7 @@ pub(crate) struct RawMarketData<Receipt = std::time::Instant> {
     pub received_at: Receipt,
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 impl<Receipt> RawMarketData<Receipt> {
     // Replay re-validates raw SDK fields through the same production path;
     // the previously parsed exchange timestamp is not authoritative.
@@ -260,7 +260,7 @@ impl<Receipt> RawMarketData<Receipt> {
     }
 }
 
-#[cfg(all(test, any(feature = "openctp", feature = "ctp")))]
+#[cfg(all(test, feature = "ctp"))]
 #[test]
 fn wire_text_preserves_sdk_lossy_trimming_and_replay_text() {
     for field in [
@@ -339,7 +339,7 @@ impl CustomDataTrait for CtpTick {
     }
 }
 
-#[cfg(all(test, any(feature = "ctp", feature = "openctp")))]
+#[cfg(all(test, feature = "ctp"))]
 mod tests {
     use super::*;
 

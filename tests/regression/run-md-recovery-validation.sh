@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# Offline dual-ABI MD regression and native fixture evidence. No Trader login.
+# Offline official CTP MD regression and native fixture evidence. No Trader login.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
 umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
-if (( $# != 2 )); then echo "Usage: bash tests/regression/run-md-recovery-validation.sh CTP_HEADERS OPENCTP_HEADERS" >&2; exit 2; fi
+if (( $# != 1 )); then echo "Usage: bash tests/regression/run-md-recovery-validation.sh CTP_HEADERS" >&2; exit 2; fi
 ctp="$(realpath "$1")" || exit 2
-openctp="$(realpath "$2")" || exit 2
-for headers in "$ctp" "$openctp"; do
-    [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
-done
+[[ -f "$ctp/ThostFtdcMdApi.h" && -f "$ctp/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $ctp" >&2; exit 2; }
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
 parent="${CTP_VALIDATION_PARENT:-$root/test_data/local/evidence/validation}"
 mkdir -p "$parent" || exit 1
@@ -18,7 +15,7 @@ out="$(mktemp -d "$parent/md-recovery.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn;is_colored=false}"
-printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$head" "$ctp" "$openctp" > "$out/environment.txt"
+printf 'HEAD=%s\nCTP_HEADERS=%s\n' "$head" "$ctp" > "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
 failed=0
@@ -40,20 +37,16 @@ run() {
     return "$rc"
 }
 run verifier python3 tests/regression/test-md-failover-evidence.py
-for family in ctp openctp; do
-    headers="$ctp"
-    [[ "$family" != openctp ]] || headers="$openctp"
-    run "$family-unit" cargo test --locked --no-default-features --features "$family"
-    if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
-        for case in md-login-timeout-fixture md-projection-recovery-fixture md-live-recovery-fixture; do
-            run "$family-$case" python3 tests/regression/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"
-        done
-    else
-        for case in md-login-timeout-fixture md-projection-recovery-fixture md-live-recovery-fixture; do
-            printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
-        done
-    fi
-done
+run ctp-unit cargo test --locked --no-default-features --features ctp
+if run ctp-build cargo build --locked --example node_data_tester --no-default-features --features ctp; then
+    for case in md-login-timeout-fixture md-projection-recovery-fixture md-live-recovery-fixture; do
+        run "ctp-$case" python3 tests/regression/ctp-front-faults.py "$case" "$out/ctp-$case.native.log" --headers "$ctp"
+    done
+else
+    for case in md-login-timeout-fixture md-projection-recovery-fixture md-live-recovery-fixture; do
+        printf 'ctp-%s\tDEFERRED_BUILD_FAILED\t-\n' "$case" >> "$out/status.tsv"
+    done
+fi
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"
     failed=1

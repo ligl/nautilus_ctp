@@ -194,8 +194,6 @@ impl TraderSpi for Callbacks {
             if row.is_some_and(excluded_from_discovery) {
                 if last {
                     self.events.emit(Event::Instrument(response, None));
-                } else {
-                    self.events.mark_callback();
                 }
                 return;
             }

@@ -47,12 +47,12 @@
 | **模块和公共 API** | 用官方客户端、工厂和配置命名，按需落在 `data.rs`、`execution.rs`、`factories.rs`、`config.rs`。CTP SDK、SPI、查询和连接状态放在内部协议模块。公共 API 只暴露构建、接入和外部调用所需的类型，优先采用 Nautilus 模型。模块按生命周期和状态所有权拆分，验证工具调用生产接口。 |
 | **运行时和状态** | 由宿主 `LiveNode` 管理应用生命周期。Adapter 复用 Nautilus 的时钟、DST、任务组、事件发送和只读缓存视图。同步 trait 方法将异步工作交给共享运行时，原生回调只复制字段并交接控制权。关闭和重连按会话代次取消与排空。Nautilus 引擎维护其标准领域状态；Adapter 仅维护 SDK、协议及实际消费者需要但 Nautilus 无法表达的最小外部事实和短期关联；不独立拥有 CTP 业务状态。 |
 | **配置、错误和日志** | 使用类型化客户端配置和 Nautilus `SecretString`。可恢复或需分类的协议失败用类型化错误，编排入口可用 `anyhow::Result` 补充上下文。外部数据使用可失败的解析和校验。日志复用宿主的 `log`，连接、恢复和对账摘要用 INFO，逐消息细节用 DEBUG。凭据及柜台敏感字段在诊断边界脱敏，错误由所属边界报告。 |
-| **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 使用 ctp2rs 的公开 Rust API，按实际 SDK 版本及部署配置调用。ctp2rs 负责绑定生成、FFI 与 SDK 加载实现；本项目不重复管理头文件、检查虚表/符号、构建 ABI 校验器或 SDKManager。其他模块通过私有原生层的 Rust 请求、回报和错误类型交互。Adapter 负责自身 API/SPI/flow 的生命周期、会话身份、事件交付及 Nautilus 接口所必需的 CTP 事实转换；已证版本特定生命周期缺陷按最小必要措施处理，优先向上游报告，不扩展为通用 SDK 管理。 |
+| **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 使用 ctp2rs 的公开 Rust API，只按锁定的官方 CTP SDK 版本及部署配置调用。ctp2rs 负责绑定生成、FFI 与 SDK 加载实现；本项目不重复管理头文件、检查虚表/符号、构建 ABI 校验器或 SDKManager。其他模块通过私有原生层的 Rust 请求、回报和错误类型交互。Adapter 负责自身 API/SPI/flow 的生命周期、会话身份、事件交付及 Nautilus 接口所必需的 CTP 事实转换；已证版本特定生命周期缺陷按最小必要措施处理，优先向上游报告，不扩展为通用 SDK 管理。 |
 | **验证和交付** | 普通测试离线运行，实收样本放在 `test_data/` 并注明来源。使用 `rstest`、公开客户端集成测试和 Nautilus 确定性入口。按能力补 `DataTester`、`ExecTester` 和受控柜台验收。公开 API、配置、例子和能力说明随实现更新。 |
 
 ## 时间、事件与正确性（已确认）
 
-禁止通过任意固定延迟解决事件顺序、状态同步或数据正确性。优先采用协议回调、请求关联、ACK、序列/批次边界、明确状态转换及领域证据。Timer 仅触发时间相关业务；Timeout 只能确定超时，不能产生成功事实；Rate limit/Backoff 仅控制请求或重试频率。允许有独立语义、实际证据及明确截止政策的 Bar 发布宽限，但时间经过不证明数据完整。不同语义的时间参数独立命名与校验，不因数值相同而共享常量。优先复用 Nautilus Clock、Timer、DST 与 TaskGroup，遵守宿主/worker 所有权边界，不机械要求所有定时任务移入 Core 或消除 sleep。实时与确定性回放使用同一业务转换规则；原生 SDK 特殊等待仅作为有证据、限定版本的兼容措施，不能冒充生命周期安全证明。详细执行契约见[编码设计规范 §9.1](https://github.com/ligl/nautilus_ctp/blob/46c9e5c4a147585b48922dec8b357eb091de4722/docs/ctp-refactoring-implementation.md#91-时间与事件驱动契约)。
+禁止通过任意固定延迟解决事件顺序、状态同步或数据正确性。优先采用协议回调、请求关联、ACK、序列/批次边界、明确状态转换及领域证据。Timer 仅触发时间相关业务；Timeout 只能确定超时，不能产生成功事实；Rate limit/Backoff 仅控制请求或重试频率。允许有独立语义、实际证据及明确截止政策的 Bar 发布宽限，但时间经过不证明数据完整。不同语义的时间参数独立命名与校验，不因数值相同而共享常量。优先复用 Nautilus Clock、Timer、DST 与 TaskGroup，遵守宿主/worker 所有权边界，不机械要求所有定时任务移入 Core 或消除 sleep。实时与确定性回放使用同一业务转换规则；原生会话释放必须以实际完成事实及明确所有权为准，不引入为第三方兼容实现服务的等待或生命周期分支。详细执行契约见[编码设计规范 §9.1](https://github.com/ligl/nautilus_ctp/blob/46c9e5c4a147585b48922dec8b357eb091de4722/docs/ctp-refactoring-implementation.md#91-时间与事件驱动契约)。
 
 ## 审查与本地验证
 

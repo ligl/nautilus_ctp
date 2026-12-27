@@ -2,7 +2,13 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
-## 2026-12-27：完整离线项目回归
+## 单 SDK 迁移验收边界
+
+当前工程仅支持官方 CTP。见[迁移场景覆盖与证据边界](ctp-single-sdk-migration.md)。以下按各次实际执行的旧提交保留双 SDK、TTS、LocalCTP 及其他历史结果；这些不是当前单 SDK 版本的通过数。
+
+<a id="2026-12-27完整离线项目回归"></a>
+
+## 2026-12-27：完整离线项目回归（迁移前）
 
 验证提交 `33799d6c0fedc0fa3e9b188d7a204ed8cefe728c`，qcore、锁定 Nautilus a9acb694、默认精度 Debug。`CARGO_NET_OFFLINE=true RUSTFLAGS='-D warnings' CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 bash test.sh --full` 退出 0；工作区在整个运行期间保持干净，HEAD 一致。
 
@@ -186,7 +192,9 @@ Recorder 测试细节及复跑命令见[行情验收](data-acceptance.md#recorde
 
 此前完整 Release 对应 **另一提交、另一 OpenCTP ABI**：`e2e706f` 顶层实际 14 项成功、9 项延期、2 项阻塞；原厂 6.7.13 和当时 OpenCTP 6.7.11 的库测试各 527 通过、21 忽略，[证据记录](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/trader-checkpoint.md#L1376-L1382)。不可与本轮累加。
 
-## 当前 SDK 边界
+<a id="当前-sdk-边界"></a>
+
+## SDK 边界（迁移前历史证据）
 
 | 家族 | 工厂签名（Linux） | 版本见证 |
 | --- | --- | --- |

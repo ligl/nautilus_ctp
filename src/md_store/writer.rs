@@ -74,11 +74,11 @@ enum RunEvent<'a> {
         at: UnixNanos,
         clean: bool,
     },
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    #[cfg(feature = "ctp")]
     RecordingGap {
         at: UnixNanos,
     },
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    #[cfg(feature = "ctp")]
     WriteFailed {
         at: UnixNanos,
         reason: &'a str,
@@ -293,12 +293,12 @@ impl Recording {
         self.raw.flush()
     }
 
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    #[cfg(feature = "ctp")]
     pub(crate) fn recording_gap(&mut self, at: UnixNanos) -> Result<()> {
         event(&mut self.events, RunEvent::RecordingGap { at })
     }
 
-    #[cfg(any(feature = "ctp", feature = "openctp"))]
+    #[cfg(feature = "ctp")]
     pub(crate) fn write_failed(&mut self, reason: &str) -> Result<()> {
         event(
             &mut self.events,
@@ -309,7 +309,7 @@ impl Recording {
     /// Finishes pending writes; unclean runs retain their coverage state.
     pub fn finish(mut self, clean: bool) -> Result<()> {
         let closed = self.raw.close();
-        #[cfg(any(feature = "ctp", feature = "openctp"))]
+        #[cfg(feature = "ctp")]
         if let Err(error) = &closed {
             let _ = self.write_failed(&format!("{error:#}"));
         }

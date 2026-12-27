@@ -79,8 +79,6 @@ impl MdSpi for Callbacks {
                 let received = get_atomic_clock_realtime().get_time_ns();
                 Event::Md(MdEvent::Quote(raw_snapshot(quote, received)))
             });
-        } else {
-            self.events.mark_callback();
         }
     }
 

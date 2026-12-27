@@ -6,18 +6,17 @@
 
 ## 离线构建
 
-从仓库根目录执行。工具有[自己的 Cargo.toml](Cargo.toml)和锁文件；`tts` 与 `simnow` 是该工具的 feature，不是根工程的 feature 名。
+从仓库根目录执行。工具有[自己的 Cargo.toml](Cargo.toml)和锁文件，仅使用锁定原厂 CTP 6.7.13。
 
 ```bash
 cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml
-cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --no-default-features --features simnow
 ```
 
-默认 `tts` 使用 6.7.2 绑定，`simnow` 使用原厂 6.7.13。编译和隔离测试不验证运行库登录能力。运行实际库前须核对来源、哈希、ABI 和本机 profile；连接、账户查询、结算确认或写操作各自需要授权。
+绑定统一使用原厂 6.7.13。编译和隔离测试不验证运行库登录能力。运行实际库前须核对来源、哈希、ABI 和本机 profile；连接、账户查询、结算确认或写操作各自需要授权。
 
 ## 只读测试
 
-TTS 模板的库哈希和版本探测对应原厂 6.7.2 文件，不是从 TTS 下载包加载的记录。供方包静态核查与实际连接状态见[SDK 边界](../../docs/development/ctp-binding-selection.md)。不要用该模板连接 TTS。旧 6.7.11 只读及跨日流程见[固定版本记录](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/tools/ctp-capture/README.md)；旧登录/复验不适用于新绑定。
+真实运行库的来源、版本、准入及连接授权独立核实，见[SDK 边界](../../docs/development/ctp-binding-selection.md)。退役环境的历史采集及失败证据见[迁移证据](../../docs/testing/ctp-single-sdk-migration.md)。
 
 ## SimNow 6.7.13 探针
 

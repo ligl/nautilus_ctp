@@ -3,9 +3,10 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
-    "front_faults", Path(__file__).with_name("tts-front-faults.py"))
+    "front_faults", Path(__file__).with_name("ctp-front-faults.py"))
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
@@ -182,13 +183,48 @@ class TestFailoverEvidence(unittest.TestCase):
         with self.assertRaises(AssertionError):
             probe.summarize_delivery(lines[:-1], {"raw": 2, "bar": 1})
 
-    def test_fixture_defines_match_header_family(self):
-        self.assertEqual(probe.fixture_sdk_defines("virtual void SubscribePrivateTopic(int type, int seq)"),
-                         ('-DFIXTURE_VERSION="v6.7.13"', "-DFIXTURE_HAS_PRODUCTION_MODE=1"))
-        self.assertEqual(probe.fixture_sdk_defines("virtual void SubscribePrivateTopic(int type)"),
-                         ('-DFIXTURE_VERSION="openctp-tts v6.7.2_fixture"', "-DFIXTURE_HAS_PRODUCTION_MODE=0"))
+    def test_fixture_requires_official_ctp_header(self):
+        probe.require_ctp_header("virtual void SubscribePrivateTopic(int type, int seq)")
         with self.assertRaises(ValueError):
-            probe.fixture_sdk_defines("")
+            probe.require_ctp_header("virtual void SubscribePrivateTopic(int type)")
+        with self.assertRaises(ValueError):
+            probe.require_ctp_header("")
+
+    def test_simnow_profiles_are_explicit_and_use_shared_sdk(self):
+        sdk = '[sdk]\nmd_library = "fixture-md.so"\ntrader_library = "fixture-trader.so"\n'
+        credentials = (
+            '[credentials]\nbroker_id = "fixture"\nuser_id = "fixture"\n'
+            'password = "fixture"\napp_id = "fixture"\nauth_code = "fixture"\n'
+        )
+        for environment, port, mode in (
+            ("simnow-simulation", 1, False), ("simnow-7x24", 2, True),
+        ):
+            with self.subTest(environment=environment):
+                profile = (
+                    '[connection]\n'
+                    f'md_front = "tcp://127.0.0.1:{port}"\n'
+                    f'production_mode = {str(mode).lower()}\n'
+                    + credentials
+                )
+                files = {
+                    Path("config/test-environments") / f"{environment}.local.toml": profile,
+                    Path("config/test-environments/simnow.example.toml"): sdk,
+                }
+                with mock.patch.object(probe, "clean_environment", return_value={}), \
+                     mock.patch.object(Path, "read_text", autospec=True, side_effect=files.__getitem__):
+                    env, front = probe.config(environment)
+                self.assertEqual(front["md_front"], f"tcp://127.0.0.1:{port}")
+                self.assertEqual(env["CTP_PRODUCTION_MODE"], str(mode).lower())
+                self.assertEqual(env["CTP_MD_LIBRARY"], "fixture-md.so")
+                self.assertEqual(env["CTP_TRADER_LIBRARY"], "fixture-trader.so")
+                self.assertNotIn("CTP_TEST_MARKET_DATA_MODE", env)
+
+    def test_simnow_profile_never_implicitly_selects_a_front(self):
+        with mock.patch.object(Path, "read_text") as read:
+            for environment in (None, "", "simnow"):
+                with self.subTest(environment=environment), self.assertRaises(ValueError):
+                    probe.config(environment)
+            read.assert_not_called()
 
     def test_all_down_startup_is_bounded(self):
         lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),

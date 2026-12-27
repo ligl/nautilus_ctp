@@ -1,4 +1,4 @@
-//! Counter-side lot selection on a separate contract in the TTS test account.
+//! Counter-side lot selection on a separate contract in the SimNow simulation account.
 use super::*;
 
 const CONTRACT: &str = "rb2705";

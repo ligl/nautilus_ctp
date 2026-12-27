@@ -7,7 +7,6 @@ publish = false
 [features]
 default = ["ctp"]
 ctp = ["nautilus-ctp/ctp"]
-openctp = ["nautilus-ctp/openctp"]
 high-precision = ["nautilus-ctp/high-precision", "nautilus-model/high-precision"]
 
 [dependencies]

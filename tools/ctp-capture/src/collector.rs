@@ -6,8 +6,10 @@ pub(super) fn replay_command_rejection(read_only_restart: bool, event: &Value) -
     read_only_restart
         && event["domain"] == "Trader"
         && event["connection"] == "primary"
-        && matches!(event["kind"].as_str(),
-            Some("insert_response" | "insert_error" | "cancel_response" | "cancel_error"))
+        && matches!(
+            event["kind"].as_str(),
+            Some("insert_response" | "insert_error" | "cancel_response" | "cancel_error")
+        )
         && event["error_id"].as_i64().is_some_and(|code| code != 0)
 }
 
@@ -120,7 +122,9 @@ impl Collector {
                                             == Some(reference))
                             }),
                     "SDK reported error {code} during {phase} (domain={}, kind={}, request_id={}); raw error text suppressed",
-                    e["domain"], e["kind"], e["request_id"]
+                    e["domain"],
+                    e["kind"],
+                    e["request_id"]
                 );
             }
             if done(&e) {
@@ -128,7 +132,7 @@ impl Collector {
             }
         }
     }
-    #[cfg(not(feature = "localctp"))]
+
     pub(super) fn query(&mut self, kind: &str, id: i32, return_code: i32) -> Result<()> {
         ensure!(return_code == 0, "{kind} request returned {return_code}");
         self.wait(kind, |e| {

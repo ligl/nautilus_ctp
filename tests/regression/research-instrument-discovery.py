@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 root = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("front_faults", root / "tests/regression/tts-front-faults.py")
+spec = importlib.util.spec_from_file_location("front_faults", root / "tests/regression/ctp-front-faults.py")
 front_faults = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(front_faults)
 
@@ -15,7 +15,8 @@ spec.loader.exec_module(front_faults)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--environment", choices=["tts", "simnow"], default="tts")
+    parser.add_argument("--environment", choices=front_faults.SIMNOW_ENVIRONMENTS,
+                        required=True, help="Explicit SimNow profile for this online probe")
     parser.add_argument("--exchange", choices=["SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX"])
     parser.add_argument("--provider", action="store_true", help="Exercise production load_all instead of raw research")
     args = parser.parse_args()
@@ -28,9 +29,7 @@ def main():
     if args.exchange:
         env["CTP_DISCOVERY_EXCHANGE"] = args.exchange
     # Only test-only instrument discovery opens a native session.
-    cmd = ["cargo", "test", "--locked", "--lib"]
-    if args.environment == "tts":
-        cmd += ["--no-default-features", "--features", "openctp"]
+    cmd = ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp", "--lib"]
     test = "instrument_provider_discovery_native_probe" if args.provider else "instrument_discovery_native_probe"
     cmd += [f"ctp_api::trader::tests::{test}",
             "--", "--ignored", "--exact", "--nocapture"]

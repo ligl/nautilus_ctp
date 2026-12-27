@@ -158,7 +158,6 @@ from allocator_evidence import test_allocator_evidence
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true",help="Validate workload parser without Cargo or SDK")
-    p.add_argument("--family",choices=("ctp","openctp","both"),default="both")
     p.add_argument("--repeats",type=int,default=5)
     p.add_argument("--cpu",type=int)
     p.add_argument("--skip-data",action="store_true")
@@ -174,8 +173,7 @@ def main():
     spec=importlib.util.spec_from_file_location("native_fixture",ROOT/"tests/regression/run-native-command-fixture.py")
     helper=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
-    families=("ctp","openctp") if a.family=="both" else (a.family,)
-    headers={f:str(helper.resolve_headers(f)) for f in families}
+    headers={"ctp":str(helper.resolve_headers())}
     os.umask(0o077)
     parent=a.output_parent.resolve() if a.output_parent else ROOT/"test_data/local/evidence/validation"
     parent.mkdir(parents=True,exist_ok=True)
@@ -195,18 +193,17 @@ def main():
         raise ValueError("M5 requires the Nautilus-aligned lib-test allocator")
     (out/"environment.json").write_text(json.dumps(meta,indent=2)+"\n")
     results=[]
-    for f in families:
-        env["CTP_API_INCLUDE_DIR"]=headers[f]
-        cargo=["cargo","test","--locked","--offline","--release","--no-default-features","--features",f,"--lib"]
+    env["CTP_API_INCLUDE_DIR"]=headers["ctp"]
+    cargo=["cargo","test","--locked","--offline","--release","--no-default-features","--features","ctp","--lib"]
+    for i in range(a.repeats):
+        log=out/f"ctp-execution-{i+1}.log"
+        rows=records(run([*cargo,"benchmark_m5_","--","--ignored","--nocapture","--test-threads=1"],env,log,a.cpu))
+        results.extend(dict(r,family="ctp",repeat=i+1) for r in rows)
+        (out/"samples.json").write_text(json.dumps(results,indent=2)+"\n")
+    if not a.skip_data:
         for i in range(a.repeats):
-            log=out/f"{f}-execution-{i+1}.log"
-            rows=records(run([*cargo,"benchmark_m5_","--","--ignored","--nocapture","--test-threads=1"],env,log,a.cpu))
-            results.extend(dict(r,family=f,repeat=i+1) for r in rows)
-            (out/"samples.json").write_text(json.dumps(results,indent=2)+"\n")
-        if not a.skip_data and f==families[0]:
-            for i in range(a.repeats):
-                data_rows(run([*cargo,"data::tests::benchmark_data_projection_profiles","--","--ignored","--nocapture","--test-threads=1"],
-                    env,out/f"{f}-data-{i+1}.log",a.cpu))
+            data_rows(run([*cargo,"data::tests::benchmark_data_projection_profiles","--","--ignored","--nocapture","--test-threads=1"],
+                env,out/f"ctp-data-{i+1}.log",a.cpu))
     if capture(["git","rev-parse","HEAD"])!=head or capture(["git","status","--porcelain","--untracked-files=no"]):
         raise RuntimeError("Source changed during measurement")
     summary=[]

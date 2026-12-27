@@ -1,4 +1,4 @@
-//! One-lot carry with a durable opening identity and an inventory gate on the new day.
+//! Shared carry directory and retained deterministic dated-inventory evidence checks.
 use super::*;
 
 pub(super) fn directory() -> Result<PathBuf> {
@@ -10,14 +10,7 @@ pub(super) fn directory() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn read(dir: &Path, name: &str) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(dir.join(name))?)?)
-}
-
-fn has_no_orders(snapshot: &Snapshot) -> bool {
-    snapshot.orders.iter().all(terminal)
-}
-
+#[cfg(test)]
 fn live_detail<'a>(
     snapshot: &'a Snapshot,
     opening_day: &Value,
@@ -45,6 +38,7 @@ fn live_detail<'a>(
     Ok(detail)
 }
 
+#[cfg(test)]
 fn one_lot<'a>(snapshot: &'a Snapshot, day: &Value, prior: bool, frozen: u64) -> Result<&'a Value> {
     let live: Vec<_> = snapshot
         .positions
@@ -70,19 +64,12 @@ fn one_lot<'a>(snapshot: &'a Snapshot, day: &Value, prior: bool, frozen: u64) ->
     Ok(row)
 }
 
-fn clean_flat(snapshot: &Snapshot) -> bool {
-    has_no_orders(snapshot)
-        && snapshot
-            .positions
-            .iter()
-            .all(|row| row["Position"] == 0 && row["ShortFrozen"] == 0 && row["LongFrozen"] == 0)
-        && snapshot.details.iter().all(|row| row["Volume"] == 0)
-}
-
+#[cfg(test)]
 fn carry_offset_reported(raw: &Value) -> bool {
-    raw == "4" || cfg!(feature = "tts") && raw == "1"
+    raw == "4"
 }
 
+#[cfg(test)]
 fn carry_close_fill<'a>(snapshot: &'a Snapshot, reference: &str, day: &str) -> Result<&'a Value> {
     let orders: Vec<_> = snapshot
         .orders
@@ -124,269 +111,6 @@ fn carry_close_fill<'a>(snapshot: &'a Snapshot, reference: &str, day: &str) -> R
     Ok(trade)
 }
 
-pub(super) fn open(test: &mut Test<'_>, dir: &Path) -> Result<()> {
-    ensure!(
-        !dir.join("opening-reservation.json").exists() && !dir.join("carry.json").exists(),
-        "This carry directory already reserved its one opening order"
-    );
-    let quote = test.quote()?;
-    let ask = price(&quote, "AskPrice1")?;
-    let limit = price(&quote, "UpperLimitPrice").map_or(ask + 2.0, |max| (ask + 2.0).min(max));
-    ensure!(limit >= ask, "Invalid carry opening price");
-    let expected = test
-        .next_ref
-        .checked_add(1)
-        .context("OrderRef overflow")?
-        .to_string();
-    publish_checkpoint(
-        dir,
-        "opening-reservation.json",
-        &json!({"day":test.session["TradingDay"],
-        "reference":expected,"limit":limit,"quantity":1,"instrument":SYMBOL,"exchange":EXCHANGE}),
-    )?;
-    let reference = test.submit(50, b'0' as i8, b'0' as i8, limit)?;
-    let verified = (|| -> Result<()> {
-        ensure!(reference == expected, "Opening identity changed");
-        let order = test.wait_order(&reference, true)?;
-        ensure!(order["OrderStatus"] == "0", "Carry opening did not execute");
-        let snapshot = test.complete_snapshot(60, |_| Ok(()))?;
-        ensure!(
-            has_no_orders(&snapshot) && real_fill(&snapshot.trades, &reference, "0"),
-            "Carry opening does not match actual isolated execution"
-        );
-        let trade = snapshot
-            .trades
-            .iter()
-            .find(|trade| same_ref(trade, &reference))
-            .context("Missing opening fill")?;
-        let day = &test.session["TradingDay"];
-        let detail = live_detail(&snapshot, day, &trade["TradeID"])?;
-        let position = one_lot(&snapshot, day, false, 0)?;
-        publish_checkpoint(
-            dir,
-            "carry.json",
-            &json!({"status":"WAITING_FOR_NEW_TRADER_DAY","trading_day":day,
-            "opening_order":order,"opening_trade":trade,"position_detail":detail,"position":position}),
-        )?;
-        println!("CTP_CARRY WAITING_FOR_NEW_TRADER_DAY");
-        Ok(())
-    })();
-    if let Err(error) = verified {
-        let (positions, orders, _) = test.snapshot(90)?;
-        if let Some(order) = orders
-            .iter()
-            .find(|row| same_ref(row, &reference) && !terminal(row))
-        {
-            test.cancel(51, &reference, Some(order))?;
-        }
-        if today_long(&positions)? == 1 {
-            test.flatten()?;
-        }
-        let snapshot = test.complete_snapshot(110, |_| Ok(()))?;
-        ensure!(
-            clean_flat(&snapshot),
-            "Unverified carry opening required manual reconciliation"
-        );
-        return Err(error.context("Unverified carry opening was cleaned up"));
-    }
-    Ok(())
-}
-
-pub(super) fn resume(test: &mut Test<'_>, dir: &Path) -> Result<()> {
-    if dir.join("result.json").is_file() {
-        let previous = read(dir, "result.json")?;
-        println!(
-            "CTP_CARRY {}",
-            previous["status"]
-                .as_str()
-                .context("Missing carry outcome")?
-        );
-        return Ok(());
-    }
-    let carried = read(dir, "carry.json")?;
-    let opening_day = carried["trading_day"]
-        .as_str()
-        .context("Missing original day")?;
-    let day = test.session["TradingDay"]
-        .as_str()
-        .context("Missing new trader day")?
-        .to_owned();
-    ensure!(
-        day.len() == 8
-            && opening_day.len() == 8
-            && day
-                .bytes()
-                .chain(opening_day.bytes())
-                .all(|b| b.is_ascii_digit())
-            && day.as_str() >= opening_day,
-        "Invalid or backward Trader day"
-    );
-    let snapshot = test.complete_snapshot(130, |_| Ok(()))?;
-    ensure!(
-        has_no_orders(&snapshot),
-        "Working orders prevent a carry decision"
-    );
-    if day == opening_day {
-        live_detail(
-            &snapshot,
-            &carried["trading_day"],
-            &carried["opening_trade"]["TradeID"],
-        )?;
-        one_lot(&snapshot, &test.session["TradingDay"], false, 0)?;
-        println!("CTP_CARRY WAITING_FOR_NEW_TRADER_DAY");
-        return Ok(());
-    }
-    ensure!(
-        !dir.join("close-reservation.json").exists(),
-        "A previous close reservation needs reconciliation before concluding anything about the carry"
-    );
-    if clean_flat(&snapshot) {
-        publish_checkpoint(
-            dir,
-            "result.json",
-            &json!({"status":"CARRY_MISSING_AFTER_DAY_CHANGE",
-            "opening_day":opening_day,"new_day":day}),
-        )?;
-        println!("CTP_CARRY CARRY_MISSING_AFTER_DAY_CHANGE");
-        return Ok(());
-    }
-    let detail = live_detail(
-        &snapshot,
-        &carried["trading_day"],
-        &carried["opening_trade"]["TradeID"],
-    )?;
-    let yesterday = one_lot(&snapshot, &test.session["TradingDay"], true, 0)?;
-    for order in &snapshot.orders {
-        if let Some(reference) = order["OrderRef"]
-            .as_str()
-            .and_then(|r| r.trim().parse::<u64>().ok())
-        {
-            test.next_ref = test.next_ref.max(reference);
-        }
-    }
-    let mut request = CThostFtdcQryInstrumentField::default();
-    put(&mut request.InstrumentID, SYMBOL, "InstrumentID")?;
-    std::thread::sleep(Duration::from_millis(1100));
-    let code = test.trader.api.req_qry_instrument(&mut request, 135);
-    let contracts = test.query_rows("instrument", 135, code)?;
-    ensure!(
-        matches!(contracts.as_slice(),[c] if c["ExchangeID"]==EXCHANGE && c["InstrumentID"]==SYMBOL
-        && c["PriceTick"]=="1" && c["ProductClass"]=="1"),
-        "Carried instrument changed"
-    );
-    ensure!(
-        test.md.subscribe_market_data(&[SYMBOL]) == 0,
-        "Market data subscription failed"
-    );
-    let quote = test.quote()?;
-    let ask = price(&quote, "AskPrice1")?;
-    let limit = price(&quote, "UpperLimitPrice").map_or(ask + 30.0, |max| (ask + 30.0).min(max));
-    ensure!(limit > ask, "No passive CloseYesterday price");
-    publish_checkpoint(
-        dir,
-        "close-reservation.json",
-        &json!({"new_day":day,"previous_opening":carried["opening_trade"]["TradeID"],
-        "yesterday":yesterday,"detail":detail,"close_limit":limit}),
-    )?;
-    let working_ref = test.submit(70, b'1' as i8, b'4' as i8, limit)?;
-    let working = test.wait_order(&working_ref, false);
-    let verified = (|| -> Result<Value> {
-        let accepted = working.as_ref().map_err(|err| anyhow::anyhow!("{err:#}"))?;
-        ensure!(
-            accepted["OrderStatus"] == "3" && carry_offset_reported(&accepted["CombOffsetFlag"]),
-            "CloseYesterday did not enter the working state"
-        );
-        let frozen = test.complete_snapshot(140, |_| Ok(()))?;
-        one_lot(&frozen, &test.session["TradingDay"], true, 1)?;
-        ensure!(
-            frozen
-                .orders
-                .iter()
-                .filter(|row| !terminal(row))
-                .eq(std::iter::once(accepted)),
-            "Frozen lot is not attributable to the requested CloseYesterday"
-        );
-        Ok(accepted.clone())
-    })();
-    let cancellation = if working.as_ref().is_ok_and(|row| !terminal(row)) {
-        Some(test.cancel(71, &working_ref, working.as_ref().ok())?)
-    } else if working.is_err() {
-        let current = test.complete_snapshot(150, |_| Ok(()))?;
-        if let Some(order) = current
-            .orders
-            .iter()
-            .find(|row| same_ref(row, &working_ref) && !terminal(row))
-        {
-            Some(test.cancel(71, &working_ref, Some(order))?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let before_final = test.complete_snapshot(160, |_| Ok(()))?;
-    let closing_trade = if clean_flat(&before_final) {
-        carry_close_fill(&before_final, &working_ref, &day)?.clone()
-    } else {
-        one_lot(&before_final, &test.session["TradingDay"], true, 0)?;
-        ensure!(
-            has_no_orders(&before_final),
-            "Original CloseYesterday remains active"
-        );
-        let quote = test.quote()?;
-        let bid = price(&quote, "BidPrice1")?;
-        let price = price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |min| (bid - 2.0).max(min));
-        ensure!(price <= bid, "Invalid CloseYesterday liquidation price");
-        let close = test.submit(100, b'1' as i8, b'4' as i8, price)?;
-        match test.wait_order(&close, true) {
-            Ok(order) => ensure!(
-                order["OrderStatus"] == "0",
-                "Liquidating CloseYesterday was terminal without a fill"
-            ),
-            Err(error) => {
-                let canceled = test.cancel(101, &close, None);
-                return Err(error.context(format!(
-                    "CloseYesterday cleanup cancellation completed: {}",
-                    canceled.is_ok()
-                )));
-            }
-        }
-        let final_state = test.complete_snapshot(170, |_| Ok(()))?;
-        ensure!(
-            clean_flat(&final_state),
-            "CloseYesterday did not flatten the carried lot"
-        );
-        carry_close_fill(&final_state, &close, &day)?.clone()
-    };
-    let (status, passive) = match (verified, cancellation) {
-        (Ok(working), Some(canceled))
-            if canceled["OrderStatus"] == "5"
-                && canceled["OrderSysID"] == working["OrderSysID"] =>
-        {
-            let status = if closing_trade["OffsetFlag"] == "1" {
-                "CLOSE_YESTERDAY_VERIFIED_WITH_NORMALIZED_OFFSET"
-            } else {
-                "CLOSE_YESTERDAY_VERIFIED"
-            };
-            (status, Some(working))
-        }
-        _ => (
-            "CLOSE_YESTERDAY_FILLED_WITHOUT_COMPLETE_PASSIVE_PROOF",
-            None,
-        ),
-    };
-    publish_checkpoint(
-        dir,
-        "result.json",
-        &json!({"status":status,"opening_day":opening_day,
-        "closing_day":day,"opening_trade":carried["opening_trade"]["TradeID"],
-        "requested_offset":"4","reported_offset":closing_trade["OffsetFlag"],
-        "closing_trade":closing_trade,"passive":passive,"final_position_lots":0}),
-    )?;
-    println!("CTP_CARRY {status}");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,10 +127,7 @@ mod tests {
             "ExchangeID":"SHFE","InstrumentID":"rb2701","Direction":"1",
             "Volume":1,"OffsetFlag":"1",
         }));
-        assert_eq!(
-            carry_close_fill(&snapshot, "3", "20261130").is_ok(),
-            cfg!(feature = "tts")
-        );
+        assert!(carry_close_fill(&snapshot, "3", "20261130").is_err());
         snapshot.orders[0]["CombOffsetFlag"] = json!("4");
         snapshot.trades[0]["OffsetFlag"] = json!("4");
         assert!(carry_close_fill(&snapshot, "3", "20261130").is_ok());

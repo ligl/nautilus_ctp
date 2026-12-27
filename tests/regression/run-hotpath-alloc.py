@@ -102,7 +102,6 @@ def self_test():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
-    p.add_argument("--family", choices=("ctp", "openctp", "both"), default="both")
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--cpu", type=int)
     p.add_argument("--output-parent", type=Path)
@@ -119,8 +118,7 @@ def main():
     if m5.capture(["git", "status", "--porcelain", "--untracked-files=no"]):
         p.error("Tracked source must be clean")
     head = m5.capture(["git", "rev-parse", "HEAD"])
-    families = ("ctp", "openctp") if a.family == "both" else (a.family,)
-    headers = {f: str(native.resolve_headers(f)) for f in families}
+    headers = {"ctp": str(native.resolve_headers())}
     os.umask(0o077)
     parent = a.output_parent.resolve() if a.output_parent else ROOT / "test_data/local/evidence/validation"
     parent.mkdir(parents=True, exist_ok=True)
@@ -146,34 +144,32 @@ def main():
          {k: v for k, v in expected.items() if k[0].startswith("data_projection_")}),
     ]
     results = []
-    for family in families:
-        env["CTP_API_INCLUDE_DIR"] = headers[family]
-        cargo = ["cargo", "test", "--locked", "--offline", "--release",
-                 "--no-default-features", "--features", family + ",hotpath-alloc", "--lib"]
-        calibration = m5.run([*cargo, "hotpath_alloc::allocation_counter_self_test",
-                              "--", "--exact", "--test-threads=1"], env, out / f"{family}-calibration.log", a.cpu)
-        if "1 passed; 0 failed" not in calibration:
-            raise RuntimeError("Allocation calibration did not execute exactly one passing test")
-        for repeat in range(1, a.repeats + 1):
-            for index, (filter_, keys) in enumerate(groups):
-                log = out / f"{family}-{repeat}-{index}.log"
-                output = m5.run([*cargo, filter_, "--", "--ignored", "--nocapture", "--test-threads=1"], env, log, a.cpu)
-                if "M5_BENCH " in output or "DATA_BENCH " in output:
-                    raise RuntimeError("Timing output mixed with allocation measurement")
-                results.extend(dict(row, family=family, repeat=repeat) for row in parse(output, keys))
-            (out / "samples.json").write_text(json.dumps(results, indent=2) + "\n")
+    env["CTP_API_INCLUDE_DIR"] = headers["ctp"]
+    cargo = ["cargo", "test", "--locked", "--offline", "--release",
+             "--no-default-features", "--features", "ctp,hotpath-alloc", "--lib"]
+    calibration = m5.run([*cargo, "hotpath_alloc::allocation_counter_self_test",
+                          "--", "--exact", "--test-threads=1"], env, out / "ctp-calibration.log", a.cpu)
+    if "1 passed; 0 failed" not in calibration:
+        raise RuntimeError("Allocation calibration did not execute exactly one passing test")
+    for repeat in range(1, a.repeats + 1):
+        for index, (filter_, keys) in enumerate(groups):
+            log = out / f"ctp-{repeat}-{index}.log"
+            output = m5.run([*cargo, filter_, "--", "--ignored", "--nocapture", "--test-threads=1"], env, log, a.cpu)
+            if "M5_BENCH " in output or "DATA_BENCH " in output:
+                raise RuntimeError("Timing output mixed with allocation measurement")
+            results.extend(dict(row, family="ctp", repeat=repeat) for row in parse(output, keys))
+        (out / "samples.json").write_text(json.dumps(results, indent=2) + "\n")
     if m5.capture(["git", "rev-parse", "HEAD"]) != head or m5.capture(["git", "status", "--porcelain", "--untracked-files=no"]):
         raise RuntimeError("Source changed during measurement")
     summary = []
-    for family in families:
-        for path, scale in sorted(expected):
-            group = [r for r in results if (r["family"], r["path"], r["scale"]) == (family, path, scale)]
-            if len(group) != a.repeats:
-                raise RuntimeError("Incomplete allocation repetition set")
-            summary.append(dict(family=family, path=path, scale=scale, repeats=len(group),
-                samples=expected[path, scale],
-                median_per_op={k: statistics.median(r["counts"][k] / r["samples"] for r in group) for k in FIELDS},
-                max_per_op_average={k: max(r["counts"][k] / r["samples"] for r in group) for k in FIELDS}))
+    for path, scale in sorted(expected):
+        group = [r for r in results if (r["family"], r["path"], r["scale"]) == ("ctp", path, scale)]
+        if len(group) != a.repeats:
+            raise RuntimeError("Incomplete allocation repetition set")
+        summary.append(dict(family="ctp", path=path, scale=scale, repeats=len(group),
+            samples=expected[path, scale],
+            median_per_op={k: statistics.median(r["counts"][k] / r["samples"] for r in group) for k in FIELDS},
+            max_per_op_average={k: max(r["counts"][k] / r["samples"] for r in group) for k in FIELDS}))
     report = dict(status="MEASURED_REVIEW_REQUIRED", head=head, summary=summary,
                   allocator=meta["allocator"],
                   latency="NOT_MEASURED", native_query_rtt="NOT_MEASURED", production_admission="NONE")

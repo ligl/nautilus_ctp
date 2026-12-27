@@ -5,13 +5,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use tokio::sync::{Notify, mpsc};
 
-use super::native::{NativeSessionFailure, NativeSessionValidity, OpenCtpCallbackQuiet};
+use super::native::{NativeSessionFailure, NativeSessionValidity};
 
 pub(super) struct CallbackSink<T> {
     sender: mpsc::Sender<T>,
     validity: Arc<NativeSessionValidity>,
     overflow_notify: Arc<Notify>,
-    openctp_quiet: OpenCtpCallbackQuiet,
 }
 
 pub(super) struct CallbackStream<T> {
@@ -29,7 +28,6 @@ pub(super) fn callback_queue<T>(capacity: usize) -> (CallbackSink<T>, CallbackSt
             sender,
             validity: Arc::clone(&validity),
             overflow_notify: Arc::clone(&overflow_notify),
-            openctp_quiet: OpenCtpCallbackQuiet::default(),
         },
         CallbackStream { receiver, validity, overflow_notify },
     )
@@ -49,14 +47,6 @@ impl<T> CallbackSink<T> {
         self.validity.front_disconnected(reason);
     }
 
-    pub(super) fn openctp_quiet(&self) -> OpenCtpCallbackQuiet {
-        self.openctp_quiet.clone()
-    }
-
-    pub(super) fn mark_callback(&self) {
-        self.openctp_quiet.mark_callback();
-    }
-
     fn fail_overflow(&self) {
         self.validity.mark_overflow();
         // A receiver may drain the full queue before the producer publishes
@@ -72,7 +62,6 @@ impl<T> CallbackSink<T> {
     /// The single SPI producer must finish this reservation before emitting
     /// another callback. A cutoff can therefore count in-flight copies too.
     pub(super) fn emit_with(&self, event: impl FnOnce() -> T) {
-        self.mark_callback();
         if self.validity.is_overflowed() {
             return;
         }

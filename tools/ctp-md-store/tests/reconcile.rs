@@ -1,4 +1,4 @@
-#![cfg(any(feature = "ctp", feature = "openctp"))]
+#![cfg(feature = "ctp")]
 
 mod support;
 

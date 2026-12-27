@@ -7,16 +7,13 @@ pub mod close;
 // Preserve the original import paths used by existing Rust callers and probes.
 pub use common::{enums as exchange, parse as instruments};
 
-#[cfg(all(feature = "openctp", feature = "ctp"))]
-compile_error!("Select exactly one SDK family: ctp or openctp");
-
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub mod config;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 mod ctp_api;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 mod data;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub use data::replay;
 // Window planning and the history contract do not require a native SDK.
 mod bar_plan;
@@ -24,13 +21,13 @@ pub mod history_source;
 // Consumer-local CtpBar handoff uses the native DataActor API, not an SDK.
 #[path = "data/warmup.rs"]
 pub mod warmup;
-#[cfg(all(feature = "md-store", any(feature = "openctp", feature = "ctp")))]
+#[cfg(all(feature = "md-store", feature = "ctp"))]
 pub(crate) use data::recording;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 mod execution;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub mod factories;
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub mod provider;
 pub mod market_data;
 #[cfg(feature = "md-store")]
@@ -38,9 +35,9 @@ pub mod md_store;
 
 // The test executable chooses the same allocator as Nautilus CLI. A normal
 // rlib has no allocator declaration and inherits the final host binary.
-#[cfg(all(test, not(all(feature = "hotpath-alloc", any(feature = "ctp", feature = "openctp")))))]
+#[cfg(all(test, not(all(feature = "hotpath-alloc", feature = "ctp"))))]
 #[global_allocator]
 static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(all(test, feature = "hotpath-alloc", any(feature = "ctp", feature = "openctp")))]
+#[cfg(all(test, feature = "hotpath-alloc", feature = "ctp"))]
 mod hotpath_alloc;

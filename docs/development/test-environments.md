@@ -1,6 +1,6 @@
 # 测试环境与上线边界
 
-正式交付目标是期货公司指定的原厂 CTP 柜台。隔离 SDK 夹具验证 Adapter 与 Nautilus 在构造场景中的行为；SimNow、TTS 或 LocalCTP 的观察均不能替代目标账户和真实交易所的验收。没有授权不连接任何模拟或实盘前置，不报撤单、不确认结算。
+正式交付目标是期货公司指定的原厂 CTP 柜台。隔离 SDK 夹具验证 Adapter 与 Nautilus 在构造场景中的行为；SimNow 的观察不能替代目标账户和真实交易所的验收。没有授权不连接任何模拟或实盘前置，不报撤单、不确认结算。
 
 <a id="simnow-environments"></a>
 
@@ -12,7 +12,6 @@
 |---|---|---|
 | SimNow 仿真环境 | `simnow-simulation` | SimNow 第一套 |
 | SimNow 7×24 测试环境 | `simnow-7x24` | SimNow 第二套、7×24 API 测试 |
-| OpenCTP TTS 7×24 测试环境 | `tts-7x24` | TTS 7×24 |
 
 SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标识表达连接对象及业务能力，不是 SDK feature、生产模式或授权。7×24 保留供方命名，不代表连续开放。历史报告、原始记录、证据状态码及显式授权 token 维持原值，不追溯重写。新文档、CLI 参数占位符、操作指引使用规范名称。
 
@@ -25,7 +24,7 @@ SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标�
 | 仿真环境第3组 | tcp://182.254.243.31:30003 | tcp://182.254.243.31:30013 | 同上 | 同套备用组 |
 | 7×24 测试环境 | tcp://182.254.243.31:40001 | tcp://182.254.243.31:40011 | 交易日16:00至次日09:00；非交易日16:00至次日12:00 | 盘后接口调试；不提供完整结算服务 |
 
-来源：[CTP SimNow 接入说明镜像](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html) 列出以上地址和服务时段；[ctp-python 开发指南](https://cloudquant.github.io/ctp-python/development-guide/) 对主组地址交叉核对。2026-12-16 记录中官方站 https://www.simnow.com.cn/ 及 openctp 监控页无法直接访问，因此保留公开说明及既有实测的来源边界，而不是称为本轮重新取得官方服务承诺。较早资料的非交易日截止时刻曾写15:00，不覆盖现行研究基线的12:00。7×24是环境名称，不是全天可连接保证；节假日、维护与实际可达性仍可能变化。
+来源：[CTP SimNow 接入说明镜像](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html) 列出以上地址和服务时段；[ctp-python 开发指南](https://cloudquant.github.io/ctp-python/development-guide/) 对主组地址交叉核对。2026-12-16 记录中官方站 https://www.simnow.com.cn/ 无法直接访问，因此保留公开说明及既有实测的来源边界，而不是称为本轮重新取得官方服务承诺。较早资料的非交易日截止时刻曾写15:00，不覆盖现行研究基线的12:00。7×24是环境名称，不是全天可连接保证；节假日、维护与实际可达性仍可能变化。
 
 仿真环境具体品种的连续交易、竞价、夜盘及实际业务日参见 config/calendar 下年度日历和 schedule.toml；这些是市场时段，不是 MD/Trader 前置精确开关时间。公开说明未明确仿真环境午间登录可用性、盘前开启分钟、盘后断开分钟，不将其推定为固定保证。日终观察在日盘收盘前已连接仿真环境后保持订阅至盘后，实际断开与未收到盘后帧如实记录。
 
@@ -40,16 +39,16 @@ SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标�
 ## SDK 与测试边界
 
 - **SimNow**：使用原厂 6.7.13 和匹配的 SDK 模式。仿真环境的只读登录、账户查询和官方模拟撮合也不能证明正式柜台的历史、费用、资金及交易权限。
-- **TTS**：第三方兼容柜台。6.7.2 供方包已静态核查，当前 profile 的哈希却来自 ctp2rs 中的原厂 6.7.2，不能用于证明 TTS 准入。旧 TTS 6.7.11 的在线证据只属于旧包和旧 binding。参见[运行库与证据分层](ctp-binding-selection.md)。
-- **LocalCTP**：本地替换实现，适合有控制输入的状态回放，不证明真实网络、认证、交易所限流或柜台结算行为。
-- **离线 fixture**：两套原生 ABI 各自构建，不访问外部前置。通过只能证明执行到的代码路径；不把真实账户状态、服务时间或标的覆盖写成由 fixture 推出。
+- **离线 fixture**：使用锁定的原厂 ABI 构建，不加载第三方兼容库或访问外部前置。通过只能证明执行到的代码路径；不把真实账户状态、服务时间或标的覆盖写成由 fixture 推出。
 
 ## 生产与结算确认
 
-Nautilus Environment、SDK 家族、原厂 `production_mode`、柜台服务时段和账户权限是独立维度。MD 可按顺序切换同一服务的多个前置；Trader 当前只支持单一前置。公开 ExecutionClient 不开放原生报撤单；只读查询、连接状态、账户报告或隔离成交不会自动打开生产门禁。正式上线还需期货公司确认的包和终端认证要求，以及目标账户的原生事实与标准对账。见[上线条件](../testing/production-readiness.md)。
+Nautilus Environment、官方 SDK 版本及 ABI、原厂 `production_mode`、柜台服务时段和账户权限是独立维度。MD 可按顺序切换同一服务的多个前置；Trader 当前只支持单一前置。公开 ExecutionClient 不开放原生报撤单；只读查询、连接状态、账户报告或隔离成交不会自动打开生产门禁。正式上线还需期货公司确认的包和终端认证要求，以及目标账户的原生事实与标准对账。见[上线条件](../testing/production-readiness.md)。
 
 原厂支持可选客户端认证和普通密码登录；是否须使用 AppID/AuthCode、何种终端信息采集及上报方式，要按期货公司的接入拓扑与审核要求确认。登录身份不能代替 investor 和资金账户绑定；不要把 SDK 头文件列出接口等同于当前实现支持中继、操作员代理登录、OTP 或国密登录。
 
 对未来已获交易授权的 ExecutionClient，设计要求按经纪合同默认自动确认适用的柜台结算结果；**不是**当前启用的生产行为。Provider 和显式只读采集不确认。确认必须绑定正确 investor、资金账户和币种，先查权威状态：已确认则不发；明确待确认才发送一次并核实结果；空或歧义结果、失联或超时不能视为成功，重连先重查，不盲目重发。确认不代表完成对账、费用正确或交易已获准。
+
+退役第三方环境的历史实测保留于[迁移证据](../testing/ctp-single-sdk-migration.md)；不用于官方 CTP 当前准入，也不将 7×24 接口调试或固定时钟回放等同真实业务日切换。
 
 [配置文件与私有数据](../../config/test-environments/README.md) · [历史环境实测与结算流程依据](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/development/test-environments.md)。

@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# Offline dual-ABI account regression and controlled native Trader fixtures.
+# Offline official CTP account regression and controlled native Trader fixtures.
 # No actual broker connection or settlement confirmation; sends only to the compiled local SDK fixture.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
 umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
-if (( $# != 2 )) || [[ -z "$1" || -z "$2" ]]; then
-    echo "Usage: bash tests/regression/run-execution-account-validation.sh CTP_HEADERS OPENCTP_HEADERS (both paths must be nonempty)" >&2
+if (( $# != 1 )) || [[ -z "$1" ]]; then
+    echo "Usage: bash tests/regression/run-execution-account-validation.sh CTP_HEADERS (path must be nonempty)" >&2
     exit 2
 fi
 ctp="$(realpath "$1")" || exit 2
-openctp="$(realpath "$2")" || exit 2
-for headers in "$ctp" "$openctp"; do
-    [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
-done
+[[ -f "$ctp/ThostFtdcMdApi.h" && -f "$ctp/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $ctp" >&2; exit 2; }
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
 parent="${CTP_VALIDATION_PARENT:-$root/test_data/local/evidence/validation}"
 mkdir -p "$parent" || exit 1
@@ -37,7 +34,7 @@ if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
 else
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Dwarnings"
 fi
-printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$head" "$ctp" "$openctp" > "$out/environment.txt"
+printf 'HEAD=%s\nCTP_HEADERS=%s\n' "$head" "$ctp" > "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 printf 'RUST_WARNING_POLICY=-Dwarnings\nCARGO_INCREMENTAL=%s\n' "$CARGO_INCREMENTAL" >> "$out/environment.txt"
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
@@ -56,7 +53,7 @@ run() {
     fi
     state="EXIT_$rc"
     case "$name" in
-        *-unit|*-build|*-native-commands|*-core-persistence|*-read-only-example|*-startup-scope|*-canceled-fill-recovery|*-runtime-canceled-fill|*-periodic-*-position|*-periodic-canceled-fill)
+        *-unit|*-build|*-native-commands|*-dated-inventory|*-core-persistence|*-read-only-example|*-startup-scope|*-canceled-fill-recovery|*-runtime-canceled-fill|*-periodic-*-position|*-periodic-canceled-fill)
             # Catch Cargo/build-script/C++ diagnostics outside rustc lint
             # control. Keep actual command exit unchanged in status.tsv.
             if grep -E '^warning(:|\[)|: warning:' "$out/$name.log" > "$out/$name.warnings"; then
@@ -77,37 +74,33 @@ run() {
     [[ "$state" == EXIT_0 ]]
 }
 run verifier python3 tests/regression/test-md-failover-evidence.py
-for family in ctp openctp; do
-    headers="$ctp"
-    [[ "$family" != openctp ]] || headers="$openctp"
-    run "$family-unit" cargo test --locked --no-default-features --features "$family"
-    run "$family-read-only-example" env NAUTILUS_LOG='stdout=Info;is_colored=false' \
-        python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --read-only-example
-    run "$family-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family"
-    for suite in startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
-        run "$family-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" "--$suite"
+run "ctp-unit" cargo test --locked --no-default-features --features "ctp"
+run "ctp-read-only-example" env NAUTILUS_LOG='stdout=Info;is_colored=false' \
+    python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --read-only-example
+run "ctp-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp"
+for suite in dated-inventory startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
+    run "ctp-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" "--$suite"
+done
+if run "ctp-build" cargo build --locked --example node_data_tester --no-default-features --features "ctp"; then
+    for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
+        run "ctp-$case" python3 tests/regression/ctp-front-faults.py "$case" "$out/ctp-$case.native.log" --headers "$ctp"
     done
-    if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
-        for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
-            run "$family-$case" python3 tests/regression/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"
-        done
-    else
-        for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
-            printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
-        done
-    fi
-    # Standard two-process recovery, not the removed identity-store probe.
-    # The test starts a dedicated loopback Redis; absence is explicitly deferred.
-    if command -v redis-server >/dev/null 2>&1; then
-        run "$family-core-persistence" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --persistence
-    else
-        printf '%s-%s\tDEFERRED_REDIS_UNAVAILABLE\t-\n' "$family" core-persistence >> "$out/status.tsv"
-    fi
-    # These entries describe the retired recovery protocol. Standard consumer
-    # coverage is recorded under the native, reconciliation and persistence suites above.
-    for case in trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do
-        printf '%s-%s\tDEFERRED_STANDARD_RECONCILIATION\t-\n' "$family" "$case" >> "$out/status.tsv"
+else
+    for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
+        printf 'ctp-%s\tDEFERRED_BUILD_FAILED\t-\n' "$case" >> "$out/status.tsv"
     done
+fi
+# Standard two-process recovery, not the removed identity-store probe.
+# The test starts a dedicated loopback Redis; absence is explicitly deferred.
+if command -v redis-server >/dev/null 2>&1; then
+    run "ctp-core-persistence" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --persistence
+else
+    printf 'ctp-core-persistence\tDEFERRED_REDIS_UNAVAILABLE\t-\n' >> "$out/status.tsv"
+fi
+# These entries describe the retired recovery protocol. Standard consumer
+# coverage is recorded under the native, reconciliation and persistence suites above.
+for case in trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do
+    printf 'ctp-%s\tDEFERRED_STANDARD_RECONCILIATION\t-\n' "$case" >> "$out/status.tsv"
 done
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"

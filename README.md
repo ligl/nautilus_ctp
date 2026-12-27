@@ -1,8 +1,8 @@
 # nautilus_ctp
 
-[NautilusTrader](https://github.com/nautechsystems/nautilus_trader) 的原生 Rust Adapter，为 Nautilus 提供中国期货市场的行情和交易接口。通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，不修改上游 Core，也不依赖 Python 运行时。
+[NautilusTrader](https://github.com/nautechsystems/nautilus_trader) 的原生 Rust Adapter，为 Nautilus 提供中国期货市场的行情和交易接口。通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入上期技术官方 CTP SDK，不修改上游 Core，也不依赖 Python 运行时。
 
-**当前状态：** 行情投影、交易日历、合约查询、CtpBar 历史存储及标准历史请求已实现；Trader 公开接入保持只读，报撤单仅在隔离 SDK 测试中启用。独立回放、双 SDK 离线验证、真实柜台经济事实与生产验收是不同的证据层级。具体结果、未决限制见 [当前验收记录](docs/testing/trader-checkpoint.md) 与 [上线清单](docs/testing/production-readiness.md)。
+**当前状态：** 行情投影、交易日历、合约查询、CtpBar 历史存储及标准历史请求已实现；Trader 公开接入保持只读，报撤单仅在隔离 SDK 测试中启用。独立回放、原厂 ABI 隔离验证、真实柜台经济事实与生产验收是不同的证据层级。具体结果、未决限制见 [当前验收记录](docs/testing/trader-checkpoint.md) 与 [上线清单](docs/testing/production-readiness.md)。
 
 完整文档入口：[docs/README.md](docs/README.md)。
 
@@ -70,24 +70,22 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 ## 构建
 
-根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store`、`market-replay` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。两套 SDK 分别构建，不在同一次命令中同时开启 CTP 与 OpenCTP。
+根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store`、`market-replay` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。原生接入仅支持锁定的上期技术官方 CTP SDK；无 SDK 构建仍可使用公共模块及独立 md-store。
 
 - Rust 1.100.1（Edition 2024，与锁定 Nautilus 版本一致）。
-- Native 构建需要 C/C++ 编译工具；ctp2rs 0.2.0 使用纯 Rust 绑定生成。真实连接需要与构建 ABI 及家族匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
+- Native 构建需要 C/C++ 编译工具；ctp2rs 0.2.0 使用纯 Rust 绑定生成。真实连接需要与锁定原厂 ABI 匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
 
-| Cargo feature | SDK family | ABI |
+| Cargo feature | SDK | ABI |
 | --- | --- | --- |
 | `ctp`（默认） | 原厂 CTP | 6.7.13 |
-| `openctp` | OpenCTP TTS | 6.7.2 |
 | `--no-default-features` | 无原生 SDK | — |
 
-`high-precision` 与 SDK 家族独立，默认关闭。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
+`high-precision` 与 SDK feature 独立，默认关闭。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
 
-两种 SDK feature 互斥，不使用 `--all-features`。当前锁定 NautilusTrader [0.71.0 / a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。新版 OpenCTP 使用 6.7.2 工厂 ABI（MD 三参、Trader 一参），不接受旧 TTS 6.7.11 或原厂 6.7.2 的版本串。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参）。两套隔离夹具均已验证；TTS 供方包只完成静态核对，尚未证实实际动态加载、释放或前置连接。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
+当前锁定 NautilusTrader [0.71.0 / a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参），必须核实官方运行库来源、版本与准入证据。第三方兼容 SDK 不在当前支持范围；旧平台的源码及证据保留在[历史索引](docs/testing/history.md)，不能继承为当前验收。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
 
 ```bash
 cargo build --locked --offline
-cargo build --locked --offline --no-default-features --features openctp
 cargo build --locked --offline --no-default-features --features ctp,high-precision
 cargo test --locked --offline --no-default-features
 cargo test --locked --offline --no-default-features --features md-store --lib
@@ -128,8 +126,7 @@ let builder = builder.add_data_client_with_routing(
 [ctp_livenode.rs](examples/ctp_livenode.rs) 加载合约和账户，完成启动对账，由 DataActor 请求 Catalog 的标准历史 Bar，接收第一根晚于历史截止时间的实时 Bar 后正常退出；历史与实时交接使用 Nautilus 的 `update_subscriptions`。可在本地隔离夹具上运行，不连接外部前置：
 
 ```bash
-CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family ctp --read-only-example
-CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family openctp --read-only-example
+CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --read-only-example
 ```
 
 正式柜台只读配置模板：[ctp-production.example.toml](config/test-environments/ctp-production.example.toml)。首次创建私有文件时禁止覆盖已有文件：
@@ -139,7 +136,7 @@ CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --
   > config/test-environments/ctp-production.local.toml)
 ```
 
-使用期货公司认可的 SDK、行情与 Trader 前置和真实身份配置。`environment` 交给 Nautilus；`production_mode` 由具有该工厂参数的原厂 SDK 消费，OpenCTP 6.7.2 工厂没有此参数，两者均不决定报撤单权限。`md_fronts` 是同一逻辑行情服务的有序地址；`trader_front` 当前只支持一个地址。示例接受 `主机:端口`（IPv6 为 `[IPv6]:端口`），补 `tcp://`。`app_id` 与 `auth_code` 成对填写；`investor_id`、`native_account_id` 缺省使用 `user_id`，`account_id` 缺省生成 `CTP-<user_id>`。私有配置权限为 `0600`，不得提交真实凭据。
+使用期货公司认可的 SDK、行情与 Trader 前置和真实身份配置。`environment` 交给 Nautilus；`production_mode` 按目标环境由原厂 SDK 工厂消费，两者均不决定报撤单权限。`md_fronts` 是同一逻辑行情服务的有序地址；`trader_front` 当前只支持一个地址。示例接受 `主机:端口`（IPv6 为 `[IPv6]:端口`），补 `tcp://`。`app_id` 与 `auth_code` 成对填写；`investor_id`、`native_account_id` 缺省使用 `user_id`，`account_id` 缺省生成 `CTP-<user_id>`。私有配置权限为 `0600`，不得提交真实凭据。
 
 使用覆盖合约和交易日的日历，准备 `$NAUTILUS_PATH/catalog/` 内有效的历史 CtpBar，按 Unix 秒填写一分钟外部 LAST Bar 的预热时间范围。**取得正式柜台只读连接授权后**才运行：
 
@@ -147,7 +144,7 @@ CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --
 cargo run --locked --offline --features md-store --example ctp_livenode
 ```
 
-其他已验证环境使用 `-- --config <私有路径>`；OpenCTP 构建为 `--no-default-features --features openctp,md-store`，在真实 SDK 兼容性及环境获得独立验收和授权前不连接。Native 连接状态不是行情新鲜度或交易就绪证明。详见 [测试环境](docs/development/test-environments.md) 和 [配置说明](config/test-environments/README.md)。
+其他官方 CTP 环境使用 `-- --config <私有路径>`；在实际 SDK、环境及账户获得独立验收和授权前不连接。Native 连接状态不是行情新鲜度或交易就绪证明。详见 [测试环境](docs/development/test-environments.md) 和 [配置说明](config/test-environments/README.md)。
 
 交易日历的格式与覆盖见 [Trading Calendar](docs/design/trading-calendar-format.md)。未知覆盖不默认为休市或全天交易；当前仓库年度文件覆盖 2026、2027 年；品种时段覆盖依各自有效区间确定，使用其他年度前生成并验证。
 
@@ -155,12 +152,11 @@ cargo run --locked --offline --features md-store --example ctp_livenode
 
 ```bash
 bash test.sh --offline
-bash test.sh --offline --no-default-features --features openctp
 bash test.sh --offline --no-default-features
 CARGO_NET_OFFLINE=true bash test.sh --full
 ```
 
-常规使用 Debug；仅关键性能节点显式 `--full --release`。全量离线回归自动定位锁定版本的两套 SDK 头文件，输出日志、状态和校验摘要；store workspace 成员的独立测试见 [测试规范](docs/testing/README.md)。`EXIT_0` 不是生产许可，`DEFERRED` / `BLOCKED` 不是通过。不得未经明确授权连接真实或模拟柜台、报撤单或确认结算。
+常规使用 Debug；仅关键性能节点显式 `--full --release`。全量离线回归自动定位锁定版本的官方 SDK 头文件，输出日志、状态和校验摘要；store workspace 成员的独立测试见 [测试规范](docs/testing/README.md)。`EXIT_0` 不是生产许可，`DEFERRED` / `BLOCKED` 不是通过。不得未经明确授权连接真实或模拟柜台、报撤单或确认结算。
 
 <a id="project-structure"></a>
 ## 文档与目录

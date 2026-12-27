@@ -58,9 +58,9 @@ impl Sink {
         }
     }
 }
-#[cfg(not(feature = "localctp"))]
+
 pub(super) struct MdCallbacks(pub(super) Sink);
-#[cfg(not(feature = "localctp"))]
+
 impl MdSpi for MdCallbacks {
     fn on_front_connected(&mut self) {
         self.0.emit("front_connected", None, None, None, None);
@@ -81,11 +81,17 @@ impl MdSpi for MdCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit("login", Some(id), Some(last), info, login.map(|r| {
-            let mut data = login_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
-            data
-        }));
+        self.0.emit(
+            "login",
+            Some(id),
+            Some(last),
+            info,
+            login.map(|r| {
+                let mut data = login_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
+                data
+            }),
+        );
     }
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
         self.0.emit("error", Some(id), Some(last), info, None);
@@ -106,11 +112,11 @@ impl MdSpi for MdCallbacks {
         );
     }
     fn on_rtn_depth_market_data(&mut self, tick: Option<&CThostFtdcDepthMarketDataField>) {
-        self.0.emit("quote_snapshot", None, None, None, tick.map(depth_data));
+        self.0
+            .emit("quote_snapshot", None, None, None, tick.map(depth_data));
     }
 }
 
-#[cfg(not(feature = "localctp"))]
 fn depth_data(t: &CThostFtdcDepthMarketDataField) -> Value {
     json!({
         "InstrumentID":text(&t.InstrumentID),"ExchangeID":text(&t.ExchangeID),
@@ -135,8 +141,8 @@ fn login_data(l: &CThostFtdcRspUserLoginField) -> Value {
 pub(super) fn login_completed(event: &Value, domain: &str, request_id: i32) -> bool {
     // SimNow 6.7.13 returned zero for MD login despite request ID 2.
     // The collector has only one MD login in flight on its fresh API instance.
-    let matches_request = event["request_id"] == request_id
-        || (cfg!(feature = "simnow") && domain == "MD" && event["request_id"] == 0);
+    let matches_request =
+        event["request_id"] == request_id || (domain == "MD" && event["request_id"] == 0);
     event["domain"] == domain
         && event["kind"] == "login"
         && matches_request
@@ -146,12 +152,16 @@ pub(super) fn login_completed(event: &Value, domain: &str, request_id: i32) -> b
 
 pub(super) struct TraderCallbacks(pub(super) Sink);
 impl TraderSpi for TraderCallbacks {
-    #[cfg(feature = "simnow")]
     fn on_rtn_private_seq_no(&mut self, seq_no: i32) {
         if native_diagnostics() {
             // This is a pre-processing notification, not a delivery/commit ACK.
-            self.0.emit("private_sequence", None, None, None,
-                Some(json!({"SequenceNo":seq_no,"boundary":"BEFORE_PRIVATE_PROCESSING"})));
+            self.0.emit(
+                "private_sequence",
+                None,
+                None,
+                None,
+                Some(json!({"SequenceNo":seq_no,"boundary":"BEFORE_PRIVATE_PROCESSING"})),
+            );
         }
     }
     fn on_front_connected(&mut self) {
@@ -173,13 +183,19 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit("login", Some(id), Some(last), info, login.map(|r| {
-            let mut data = login_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
-            data
-        }));
+        self.0.emit(
+            "login",
+            Some(id),
+            Some(last),
+            info,
+            login.map(|r| {
+                let mut data = login_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
+                data
+            }),
+        );
     }
-    #[cfg(any(feature = "simnow", feature = "localctp"))]
+
     fn on_rsp_authenticate(
         &mut self,
         response: Option<&CThostFtdcRspAuthenticateField>,
@@ -247,12 +263,18 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit("order", Some(id), Some(last), info, row.map(|r| {
-            let mut data = order_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
-            data["identity_subject"] = json!("InvestorID");
-            data
-        }));
+        self.0.emit(
+            "order",
+            Some(id),
+            Some(last),
+            info,
+            row.map(|r| {
+                let mut data = order_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+                data["identity_subject"] = json!("InvestorID");
+                data
+            }),
+        );
     }
     fn on_rsp_qry_investor_position_detail(
         &mut self,
@@ -277,28 +299,46 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit("trade", Some(id), Some(last), info, row.map(|r| {
-            let mut data = trade_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
-            data["identity_subject"] = json!("InvestorID");
-            data
-        }));
+        self.0.emit(
+            "trade",
+            Some(id),
+            Some(last),
+            info,
+            row.map(|r| {
+                let mut data = trade_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+                data["identity_subject"] = json!("InvestorID");
+                data
+            }),
+        );
     }
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
-        self.0.emit("order_update", None, None, None, row.map(|r| {
-            let mut data = order_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
-            data["identity_subject"] = json!("InvestorID");
-            data
-        }));
+        self.0.emit(
+            "order_update",
+            None,
+            None,
+            None,
+            row.map(|r| {
+                let mut data = order_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+                data["identity_subject"] = json!("InvestorID");
+                data
+            }),
+        );
     }
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
-        self.0.emit("trade_update", None, None, None, row.map(|r| {
-            let mut data = trade_data(r);
-            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
-            data["identity_subject"] = json!("InvestorID");
-            data
-        }));
+        self.0.emit(
+            "trade_update",
+            None,
+            None,
+            None,
+            row.map(|r| {
+                let mut data = trade_data(r);
+                data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+                data["identity_subject"] = json!("InvestorID");
+                data
+            }),
+        );
     }
     fn on_rsp_order_insert(
         &mut self,
@@ -315,7 +355,7 @@ impl TraderSpi for TraderCallbacks {
             order.map(|o| {
                 #[allow(unused_mut)]
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
-                #[cfg(feature = "simnow")]
+
                 capture_memo(&mut data, &o.OrderMemo);
                 capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
@@ -335,7 +375,7 @@ impl TraderSpi for TraderCallbacks {
             order.map(|o| {
                 #[allow(unused_mut)]
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
-                #[cfg(feature = "simnow")]
+
                 capture_memo(&mut data, &o.OrderMemo);
                 capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
@@ -370,10 +410,21 @@ impl TraderSpi for TraderCallbacks {
             action.map(|a| json!({"OrderRef":text(&a.OrderRef)})),
         );
     }
-    #[cfg(feature="simnow")]
-    fn on_rsp_qry_depth_market_data(&mut self, row: Option<&CThostFtdcDepthMarketDataField>,
-        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
-        self.0.emit("survey_depth", Some(id), Some(last), info, row.map(depth_data));
+
+    fn on_rsp_qry_depth_market_data(
+        &mut self,
+        row: Option<&CThostFtdcDepthMarketDataField>,
+        info: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        self.0.emit(
+            "survey_depth",
+            Some(id),
+            Some(last),
+            info,
+            row.map(depth_data),
+        );
     }
     fn on_rsp_qry_instrument(
         &mut self,
@@ -410,7 +461,7 @@ impl TraderSpi for TraderCallbacks {
             }),
         );
     }
-    #[cfg(feature = "simnow")]
+
     fn on_rsp_qry_settlement_info_confirm(
         &mut self,
         row: Option<&CThostFtdcSettlementInfoConfirmField>,
@@ -418,16 +469,23 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit("settlement_confirmation_status", Some(id), Some(last), info,
-            row.map(|r| json!({
-                "identity_evidence":self.0.identity(&r.BrokerID, &r.InvestorID),
-                "account_vs_login_user":identity_relation(&r.AccountID,
-                    self.0.expected_identity.as_deref().map(|e| e.1.as_str())),
-                "CurrencyID":text(&r.CurrencyID),
-                "ConfirmDate":text(&r.ConfirmDate),
-                "ConfirmTime":text(&r.ConfirmTime),
-                "SettlementID":r.SettlementID,
-            })));
+        self.0.emit(
+            "settlement_confirmation_status",
+            Some(id),
+            Some(last),
+            info,
+            row.map(|r| {
+                json!({
+                    "identity_evidence":self.0.identity(&r.BrokerID, &r.InvestorID),
+                    "account_vs_login_user":identity_relation(&r.AccountID,
+                        self.0.expected_identity.as_deref().map(|e| e.1.as_str())),
+                    "CurrencyID":text(&r.CurrencyID),
+                    "ConfirmDate":text(&r.ConfirmDate),
+                    "ConfirmTime":text(&r.ConfirmTime),
+                    "SettlementID":r.SettlementID,
+                })
+            }),
+        );
     }
     fn on_rsp_qry_settlement_info(
         &mut self,
@@ -511,7 +569,6 @@ impl TraderSpi for TraderCallbacks {
         );
     }
 
-    #[cfg(feature = "simnow")]
     fn on_rsp_qry_instrument_order_comm_rate(
         &mut self,
         row: Option<&CThostFtdcInstrumentOrderCommRateField>,
@@ -548,17 +605,25 @@ impl TraderSpi for TraderCallbacks {
         })));
     }
 }
-#[cfg(feature = "simnow")]
+
 fn capture_memo(data: &mut Value, memo: &[i8]) {
     if env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1") {
         // Exact bytes up to the first NUL, without lossy text decoding.
-        let bytes: Vec<u8> = memo.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect();
+        let bytes: Vec<u8> = memo
+            .iter()
+            .take_while(|b| **b != 0)
+            .map(|b| *b as u8)
+            .collect();
         data["OrderMemoBytes"] = json!(bytes);
     }
 }
 fn capture_order_reference(data: &mut Value, reference: &[i8]) {
     if env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1") {
-        let bytes: Vec<u8> = reference.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect();
+        let bytes: Vec<u8> = reference
+            .iter()
+            .take_while(|b| **b != 0)
+            .map(|b| *b as u8)
+            .collect();
         data["OrderRefBytes"] = json!(bytes);
     }
 }
@@ -580,10 +645,10 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
         "ContingentCondition":flag(r.ContingentCondition),"ForceCloseReason":flag(r.ForceCloseReason),
         "IsAutoSuspend":r.IsAutoSuspend,"UserForceClose":r.UserForceClose,
         "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()});
-    #[cfg(feature = "simnow")]
+
     capture_memo(&mut data, &r.OrderMemo);
     capture_order_request(&mut data, &r.OrderRef, r.RequestID);
-    #[cfg(feature = "simnow")]
+
     if native_diagnostics() {
         data["OrderSysIDBytes"] = json!(native_id_bytes(&r.OrderSysID));
         data["OrderLocalIDBytes"] = json!(native_id_bytes(&r.OrderLocalID));
@@ -603,7 +668,7 @@ fn trade_data(r: &CThostFtdcTradeField) -> Value {
         "Volume":r.Volume,"Price":r.Price.to_string(),"TradeDate":text(&r.TradeDate),"TradeTime":text(&r.TradeTime),
         "commission_source":"ABSENT_FROM_CTP_TRADE"});
     capture_order_reference(&mut data, &r.OrderRef);
-    #[cfg(feature = "simnow")]
+
     if native_diagnostics() {
         data["TradeIDBytes"] = json!(native_id_bytes(&r.TradeID));
         data["OrderSysIDBytes"] = json!(native_id_bytes(&r.OrderSysID));

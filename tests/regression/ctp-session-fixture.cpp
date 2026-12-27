@@ -778,6 +778,58 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
         ++position_queries_;
+        if (const auto* phase = std::getenv("CTP_FIXTURE_DATED_INVENTORY")) {
+            // Independent, synthetic day cuts supplied as original CTP rows.
+            // They exercise the Adapter's native projection, not a settlement simulator.
+            const bool before = std::strcmp(phase, "before") == 0;
+            const bool after = std::strcmp(phase, "after") == 0;
+            if (!before && !after) return -98;
+            const auto* day = before ? "20261201" : "20261202";
+            const auto dated = [&](const char* instrument, char side, bool today, int quantity, int frozen) {
+                CThostFtdcInvestorPositionField row{};
+                std::strcpy(row.BrokerID, "0000");
+                std::strcpy(row.InvestorID, "investor");
+                std::strcpy(row.InstrumentID, instrument);
+                std::strcpy(row.ExchangeID, "SHFE");
+                std::strcpy(row.TradingDay, day);
+                row.HedgeFlag = THOST_FTDC_HF_Speculation;
+                row.PosiDirection = side;
+                row.PositionDate = today ? THOST_FTDC_PSD_Today : THOST_FTDC_PSD_History;
+                row.Position = quantity;
+                row.TodayPosition = today ? quantity : 0;
+                if (side == THOST_FTDC_PD_Long) row.ShortFrozen = frozen;
+                else row.LongFrozen = frozen;
+                spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+            };
+            if (before) {
+                dated("rb2901", THOST_FTDC_PD_Long, true, 2, 0);
+                dated("hc2701", THOST_FTDC_PD_Short, true, 2, 0);
+            } else {
+                // Preserve all sixteen date × direction presence combinations
+                // from the retired LocalCTP close-bucket experiment. Use separate
+                // contract IDs so a single complete query carries all cases.
+                for (unsigned mask = 0; mask < 16; ++mask) {
+                    char symbol[16]{};
+                    std::snprintf(symbol, sizeof(symbol), "rb%02u%02u", 27 + mask / 12, 1 + mask % 12);
+                    for (unsigned bucket = 0; bucket < 4; ++bucket) {
+                        if (mask & (1u << bucket))
+                            dated(symbol, bucket % 2 == 0 ? THOST_FTDC_PD_Long : THOST_FTDC_PD_Short,
+                                bucket >= 2, bucket < 2 ? 2 : 1, 0);
+                    }
+                    if (mask == 0) dated(symbol, THOST_FTDC_PD_Long, true, 0, 0);
+                }
+                // Same two contracts across the day boundary, with new today
+                // quantities and independent current-day working commitments.
+                dated("rb2901", THOST_FTDC_PD_Long, false, 2, 1);
+                dated("rb2901", THOST_FTDC_PD_Long, true, 1, 0);
+                dated("hc2701", THOST_FTDC_PD_Short, false, 2, 0);
+                dated("hc2701", THOST_FTDC_PD_Short, true, 1, 1);
+            }
+            std::printf("Fixture Trader dated inventory %s\n", phase);
+            std::fflush(stdout);
+            spi_->OnRspQryInvestorPosition(nullptr, nullptr, id, true);
+            return 0;
+        }
         const auto runtime_recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL");
         const bool zero_recovery = runtime_recovery && std::strcmp(runtime_recovery, "periodic-zero") == 0;
         const bool gross_recovery = zero_recovery ||
@@ -918,6 +970,28 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
+        if (const auto* phase = std::getenv("CTP_FIXTURE_DATED_INVENTORY")) {
+            if (std::strcmp(phase, "after") == 0) {
+                auto rb = private_order_row(false, false, "101", "     42");
+                std::strcpy(rb.InstrumentID, "rb2901");
+                std::strcpy(rb.TradingDay, "20261202");
+                std::strcpy(rb.InsertDate, "20261202");
+                rb.Direction = THOST_FTDC_D_Sell;
+                rb.CombOffsetFlag[0] = THOST_FTDC_OF_CloseYesterday;
+                spi_->OnRspQryOrder(&rb, nullptr, id, false);
+                auto hc = private_order_row(false, false, "102", "     43");
+                std::strcpy(hc.InstrumentID, "hc2701");
+                std::strcpy(hc.TradingDay, "20261202");
+                std::strcpy(hc.InsertDate, "20261202");
+                hc.Direction = THOST_FTDC_D_Buy;
+                hc.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+                spi_->OnRspQryOrder(&hc, nullptr, id, false);
+            } else if (std::strcmp(phase, "before") != 0) {
+                return -98;
+            }
+            spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+            return 0;
+        }
         if (const char* recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::getenv("CTP_FIXTURE_QUERY_CANCEL_NOTICE")) {
                 auto order = private_order_row(false, false, "27", "   123");
@@ -2116,26 +2190,16 @@ void report_read_only_factory(const char* api, const char* detail) {
 }
 }
 
-#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool production_mode) {
     report_read_only_factory("Trader", production_mode ? " production_mode=true" : " production_mode=false");
-#else
-CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
-    report_read_only_factory("Trader", "");
-#endif
     return new FixtureTrader;
 }
 
-#if FIXTURE_HAS_PRODUCTION_MODE
 CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool production_mode) {
     report_read_only_factory("MD", production_mode ? " production_mode=true" : " production_mode=false");
-#else
-CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool) {
-    report_read_only_factory("MD", "");
-#endif
     return new FixtureMd;
 }
 
-// Match the selected header family; the adapter must still validate the SDK ABI prefix.
-const char* CThostFtdcMdApi::GetApiVersion() { return FIXTURE_VERSION; }
-const char* CThostFtdcTraderApi::GetApiVersion() { return FIXTURE_VERSION; }
+// The fixture exercises the official CTP header ABI, not the broker binary.
+const char* CThostFtdcMdApi::GetApiVersion() { return "v6.7.13_fixture"; }
+const char* CThostFtdcTraderApi::GetApiVersion() { return "v6.7.13_fixture"; }

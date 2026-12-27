@@ -36,7 +36,7 @@
 
 当时两套 SDK 各 1 案：五个并行请求，四个成功、一个越界失败；两个合约各收一对同源标准/扩展实时 Bar，量分别 2、4 手，OI 为 1002、2002。真实 LiveNode 使用本地 SDK 夹具，收盘时核对请求 ID、顺序和 Cache。该短场景耗时包含夹具等待，不是生产延迟。[原始记录和命令](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/data-acceptance.md#L789-L802)
 
-`bc473ee` 这次全量双 SDK 云端复跑该夹具因环境拒绝创建 Unix 数据报套接字（`EPERM`）在准备阶段退出 1，不能确认本次历史并发行为。其他 Data Regression 27/27 和 MD Recovery 11/11 通过。[当次全量回归](trader-checkpoint.md#上次全量离线回归bc473ee)。后续库专项通过没有重验该场景。
+`bc473ee` 这次全量双 SDK 云端复跑该夹具因环境拒绝创建 Unix 数据报套接字（`EPERM`）在准备阶段退出 1，不能确认本次历史并发行为。其他 Data Regression 27/27 和 MD Recovery 11/11 通过。[当次全量回归](trader-checkpoint.md#当前离线回归bc473ee)。后续库专项通过没有重验该场景。
 
 ## 外部证据：按窗口解释
 
@@ -134,7 +134,6 @@ export CARGO_NET_OFFLINE=true
 bash test.sh --full
 # 独立仓库读写与历史用例，不连接柜台：
 cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml
-cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features --features openctp
 cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features
 ```
 

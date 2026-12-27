@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{CtpExchange, future_id};
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 use {super::enums::{native_future_symbol, split_future_id}, nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny}};
 
 /// Instrument fields shared by the supported CTP SDK versions.
@@ -193,7 +193,7 @@ fn asset_class(exchange: CtpExchange, product_id: &str) -> Result<AssetClass> {
     }
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
     ensure!(
         instrument.id == id,
@@ -231,7 +231,7 @@ pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract
     Ok(())
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub(crate) fn cached_future(id: InstrumentId, instrument: &InstrumentAny) -> Result<FuturesContract> {
     let InstrumentAny::FuturesContract(future) = instrument else {
         anyhow::bail!("CTP cached instrument is not a futures contract: {id}");
@@ -241,7 +241,7 @@ pub(crate) fn cached_future(id: InstrumentId, instrument: &InstrumentAny) -> Res
 }
 
 /// FuturesContract equality is identity-based; compare the market facts instead.
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 pub(crate) fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -> bool {
     a.id == b.id
         && a.raw_symbol == b.raw_symbol

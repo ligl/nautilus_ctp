@@ -689,7 +689,7 @@ async fn discovery_filters_payloads_but_preserves_error_and_terminal() {
         callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
     }
     assert_eq!(events.queued(), 0);
-    put(&mut row.ExchangeID, "TTS", "ExchangeID").unwrap();
+    put(&mut row.ExchangeID, "UNKNOWN", "ExchangeID").unwrap();
     row.ProductClass = b'1' as i8;
     callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
     assert_eq!(events.queued(), 0);

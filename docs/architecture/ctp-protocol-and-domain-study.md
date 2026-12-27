@@ -325,7 +325,7 @@ MUST：查询范围与能力声明匹配。锁定 [ExecutionClient coverage hook
 
 b3ccbc4：仅扩大标准订单报告语义，不扩大原生发送能力。原生 NoTradeQueueing/PartTradedQueueing + CancelSubmitted/CancelRejected 且有 venue ID、数量及现有支持范围约束时，报告 Accepted/PartiallyFilled；不从提交状态推断某次取消结果。原生 command admission/恢复仍用原有严格 state；未知/NotQueueing/trigger 及其他终态仍待证。已观察形态 Canceled+InsertRejected、无 venue ID、无成交不属于 open-only 订单，完整历史报告仍不可表达，不能产生猜测的 VenueOrderId 或 Core 归属。统一时间投影的重复终态验证，复用有界 native witness 已证明的取消时间，仅同订单、同数量、同原生时钟且不晚于当前观测时使用；未证明的多义日期仍报错。未新增持久化状态。参见当前 checkpoint 的新测试和未运行限制。
 
-后续不重复静态研读：首要为本地双 SDK/no-SDK 回归，实证 gate 仍需单独授权环境和实际数据。6.7.13 研究基线不变；既有 OpenCTP 工程兼容范围不因此删除。
+当时阶段结论（现行 SDK 支持范围已由[单 SDK 迁移](../testing/ctp-single-sdk-migration.md)替代）：后续不重复静态研读：首要为本地双 SDK/no-SDK 回归，实证 gate 仍需单独授权环境和实际数据。6.7.13 研究基线不变；既有 OpenCTP 工程兼容范围不因此删除。
 
 ### J13. J11/J12 局部修正离线验收（2026-12-12）
 

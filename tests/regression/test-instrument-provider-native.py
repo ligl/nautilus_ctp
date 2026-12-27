@@ -11,13 +11,12 @@ import subprocess
 import tempfile
 
 
-def compile_fixture(headers, directory, family):
+def compile_fixture(headers, directory):
     source = Path(__file__).with_name("ctp-provider-fixture.cpp")
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
-    version = "v6.7.13" if family == "ctp" else "openctp-tts v6.7.2_fixture"
     private = re.search(r"virtual void SubscribePrivateTopic\(([^)]*)\)", header)
-    if not private or (("," in private[1]) != (family == "ctp")):
-        raise ValueError("Trader header does not match selected SDK family")
+    if not private or len(private[1].split(",")) != 2:
+        raise ValueError("Trader header does not match the official CTP ABI")
     handled = {"RegisterSpi", "Init", "Release", "ReqUserLogin", "ReqQryInstrument"}
     stubs = []
     for sig in re.findall(r"^\s*virtual ([^;{}]+)\s*=\s*0\s*;", header, re.MULTILINE):
@@ -32,8 +31,7 @@ def compile_fixture(headers, directory, family):
     (directory / "provider-unimplemented.inc").write_text("\n".join(stubs))
     library = directory / "fixture-provider.so"
     subprocess.run(["c++", "-std=c++20", "-shared", "-fPIC", "-I", str(headers),
-                    "-I", str(directory), f'-DFIXTURE_VERSION="{version}"',
-                    f"-DFIXTURE_HAS_PRODUCTION_MODE={int(family == 'ctp')}",
+                    "-I", str(directory),
                     str(source), "-o", str(library)], check=True)
     return library
 
@@ -41,7 +39,7 @@ def compile_fixture(headers, directory, family):
 async def run(args):
     with tempfile.TemporaryDirectory(prefix="ctp-provider-fixture-") as name:
         root = Path(name)
-        library = compile_fixture(args.headers, root, args.family)
+        library = compile_fixture(args.headers, root)
         flow = root / "flow"
         flow.mkdir()
         env = os.environ.copy()
@@ -75,7 +73,7 @@ async def run(args):
                 assert not list(flow.glob("nautilus-ctp-td-*")), "Leaked TD flow directories"
                 def digest(path):
                     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-                result = {"family": args.family, "discovery": args.discovery, "head": subprocess.check_output(
+                result = {"sdk": "ctp-6.7.13", "discovery": args.discovery, "head": subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], text=True).strip(), "events": events,
                     "binary_sha256": digest(args.binary), "fixture_sha256": digest(library),
                     "header_path": str((args.headers / "ThostFtdcTraderApi.h").resolve()),
@@ -123,7 +121,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--headers", type=Path, required=True)
-    parser.add_argument("--family", choices=["ctp", "openctp"], required=True)
     parser.add_argument("--discovery", action="store_true")
     parser.add_argument("--binary", default="./target/debug/examples/instrument_provider_fixture")
     asyncio.run(run(parser.parse_args()))

@@ -78,8 +78,11 @@ fn version(path: &str, symbol: &CStr) -> Result<String, String> {
 
 fn matches_version(value: &str, expected: &str) -> bool {
     value
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .any(|token| token == expected)
+        .strip_prefix('v')
+        .and_then(|version| version.strip_prefix(expected))
+        .is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with('_') || suffix.starts_with(' ')
+        })
 }
 
 fn run() -> Result<(), String> {
@@ -95,7 +98,7 @@ fn run() -> Result<(), String> {
             .split('.')
             .any(|p| p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()))
     {
-        return Err("expected version must have three numeric components, e.g. 6.7.11".into());
+        return Err("expected version must have three numeric components, e.g. 6.7.13".into());
     }
     for (kind, path, symbol) in [
         ("MD", &args[0], c"_ZN15CThostFtdcMdApi13GetApiVersionEv"),
@@ -129,9 +132,15 @@ mod tests {
     use super::matches_version;
 
     #[test]
-    fn accepts_provider_prefix_but_rejects_adjacent_versions() {
-        assert!(matches_version("openctp-tts v6.7.11", "6.7.11"));
-        assert!(!matches_version("openctp-tts v6.7.110", "6.7.11"));
-        assert!(!matches_version("openctp-tts v6.7.11", "6.7.1"));
+    fn requires_official_prefix_and_exact_version_boundary() {
+        assert!(matches_version("v6.7.13", "6.7.13"));
+        assert!(matches_version("v6.7.13_20260225 14:16:30.12079", "6.7.13"));
+        assert!(matches_version("v6.7.13 build", "6.7.13"));
+        assert!(!matches_version("v6.7.130", "6.7.13"));
+        assert!(!matches_version("v6.7.13.0", "6.7.13"));
+        assert!(!matches_version("v6.7.12", "6.7.13"));
+        assert!(!matches_version("v6.7.13beta", "6.7.13"));
+        assert!(!matches_version("6.7.13", "6.7.13"));
+        assert!(!matches_version("third-party v6.7.13", "6.7.13"));
     }
 }

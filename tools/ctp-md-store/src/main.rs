@@ -69,7 +69,7 @@ fn main() -> Result<()> {
     }
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 fn reconcile(args: ReconcileArgs) -> Result<()> {
     use ctp_md_store::reconcile::{Scope, read_reference, reconcile};
     use nautilus_ctp::calendar::TradingCalendar;
@@ -91,12 +91,12 @@ fn reconcile(args: ReconcileArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(feature = "ctp", feature = "openctp")))]
+#[cfg(not(feature = "ctp"))]
 fn reconcile(_args: ReconcileArgs) -> Result<()> {
-    anyhow::bail!("Build with the ctp or openctp feature for Tick reconciliation")
+    anyhow::bail!("Build with the ctp feature for Tick reconciliation")
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 fn aggregate(args: AggregateArgs) -> Result<()> {
     use ctp_md_store::aggregate::aggregate;
     use nautilus_ctp::calendar::TradingCalendar;
@@ -112,11 +112,11 @@ fn aggregate(args: AggregateArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(feature = "ctp", feature = "openctp")))]
+#[cfg(not(feature = "ctp"))]
 fn aggregate(_args: AggregateArgs) -> Result<()> {
-    anyhow::bail!("Build with the ctp or openctp feature for Adapter replay")
+    anyhow::bail!("Build with the ctp feature for Adapter replay")
 }
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 fn record(config: PathBuf) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -124,7 +124,7 @@ fn record(config: PathBuf) -> Result<()> {
         .block_on(ctp_md_store::record::run(&config))
 }
 
-#[cfg(not(any(feature = "ctp", feature = "openctp")))]
+#[cfg(not(feature = "ctp"))]
 fn record(_config: PathBuf) -> Result<()> {
-    anyhow::bail!("Build with the ctp or openctp feature for standalone recording")
+    anyhow::bail!("Build with the ctp feature for standalone recording")
 }

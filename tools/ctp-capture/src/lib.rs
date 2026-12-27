@@ -1,20 +1,9 @@
-//! CTP callback evidence collector with a separately gated TTS one-lot test.
+//! Official CTP callback evidence collector with separately gated account experiments.
 //! Owned callback records feed one receiver; SDK threads never touch Nautilus state.
-#[cfg(not(any(feature = "tts", feature = "simnow", feature = "localctp")))]
-compile_error!("Enable a single SDK feature");
-#[cfg(any(
-    all(feature = "tts", feature = "simnow"),
-    all(feature = "localctp", any(feature = "simnow", feature = "tts"))
-))]
-compile_error!("Build each SDK separately");
-
-#[cfg(feature = "localctp")]
-pub mod localctp;
-#[cfg(not(feature = "localctp"))]
 mod one_lot;
-#[cfg(feature = "simnow")]
+
 pub mod simnow;
-#[cfg(feature = "simnow")]
+
 mod fee_survey;
 
 use std::sync::atomic::AtomicU64;
@@ -33,49 +22,45 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
-#[cfg(not(feature = "localctp"))]
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(not(feature = "localctp"))]
+
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt, path::PathBuf};
 
 const REVISION: &str = "c116be6813aded017e155e36daf77d3dda84b33a";
 
-#[cfg(feature = "simnow")]
 fn native_diagnostics() -> bool {
     env::var("CTP_CAPTURE_NATIVE_DIAGNOSTICS").as_deref() == Ok("1")
 }
 
-#[cfg(feature = "simnow")]
 fn native_id_bytes(raw: &[i8]) -> Vec<u8> {
-    raw.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect()
+    raw.iter()
+        .take_while(|b| **b != 0)
+        .map(|b| *b as u8)
+        .collect()
 }
 
-#[cfg(feature = "simnow")]
 fn is_6713_version(version: &str) -> bool {
-    version.strip_prefix("v6.7.13").is_some_and(|suffix|
-        suffix.is_empty() || suffix.starts_with('_') || suffix.starts_with(' '))
+    version.strip_prefix("v6.7.13").is_some_and(|suffix| {
+        suffix.is_empty() || suffix.starts_with('_') || suffix.starts_with(' ')
+    })
 }
 
 mod callbacks;
 mod collector;
 mod profile;
 mod session;
-#[cfg(not(feature = "localctp"))]
+
 mod runner;
 
 use callbacks::*;
 use collector::*;
 use profile::*;
 use session::*;
-#[cfg(feature = "simnow")]
-use runner::{order_experiment, run_collector};
 
-#[cfg(feature = "tts")]
-pub use runner::run;
-#[cfg(feature = "tts")]
-pub use session::FrontSession;
+use runner::{order_experiment, run_collector};
 
 fn put(dst: &mut [i8], value: &str, field: &str) -> Result<()> {
     ensure!(
@@ -117,13 +102,15 @@ fn now_ns() -> u128 {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "simnow")]
     #[test]
     fn settlement_status_callback_preserves_scope_and_empty_terminal() -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(4);
         let failed = Arc::new(AtomicBool::new(false));
         let mut callbacks = TraderCallbacks(Sink {
-            domain: "Trader", connection: "primary", tx, failed: failed.clone(),
+            domain: "Trader",
+            connection: "primary",
+            tx,
+            failed: failed.clone(),
             execution_ingress: None,
             expected_identity: Some(Arc::new(("9999".into(), "test-user".into()))),
         });
@@ -140,7 +127,10 @@ mod tests {
         callbacks.on_rsp_qry_settlement_info_confirm(None, None, 27, true);
         let matched = rx.try_recv()?;
         assert_eq!(matched["data"]["identity_evidence"]["broker"], "MATCH");
-        assert_eq!(matched["data"]["identity_evidence"]["subject_vs_login_user"], "MATCH");
+        assert_eq!(
+            matched["data"]["identity_evidence"]["subject_vs_login_user"],
+            "MATCH"
+        );
         assert_eq!(matched["data"]["account_vs_login_user"], "MATCH");
         assert_eq!(matched["data"]["ConfirmDate"], "20261211");
         assert!(!matched.to_string().contains("test-user"));
@@ -159,28 +149,34 @@ mod tests {
     fn replay_rejection_is_not_current_query_or_login_error() {
         let e = json!({"domain":"Trader","connection":"primary","kind":"insert_error",
             "request_id":200,"error_id":42});
-        assert!(replay_command_rejection(true,&e));
-        assert!(!replay_command_rejection(false,&e));
-        for kind in ["login","error","position","authenticate","front_disconnected"] {
-            let mut other=e.clone();
-            other["kind"]=json!(kind);
-            assert!(!replay_command_rejection(true,&other));
+        assert!(replay_command_rejection(true, &e));
+        assert!(!replay_command_rejection(false, &e));
+        for kind in [
+            "login",
+            "error",
+            "position",
+            "authenticate",
+            "front_disconnected",
+        ] {
+            let mut other = e.clone();
+            other["kind"] = json!(kind);
+            assert!(!replay_command_rejection(true, &other));
         }
-        let mut md=e.clone();
-        md["domain"]=json!("MD");
-        assert!(!replay_command_rejection(true,&md));
-        let mut other=e.clone();
-        other["connection"]=json!("other");
-        assert!(!replay_command_rejection(true,&other));
-        let mut ok=e;
-        ok["error_id"]=json!(0);
-        assert!(!replay_command_rejection(true,&ok));
+        let mut md = e.clone();
+        md["domain"] = json!("MD");
+        assert!(!replay_command_rejection(true, &md));
+        let mut other = e.clone();
+        other["connection"] = json!("other");
+        assert!(!replay_command_rejection(true, &other));
+        let mut ok = e;
+        ok["error_id"] = json!(0);
+        assert!(!replay_command_rejection(true, &ok));
     }
     #[test]
     fn capture_revision_matches_manifest_pin() {
         assert!(include_str!("../Cargo.toml").contains(&format!("rev = \"{REVISION}\"")));
     }
-    #[cfg(feature = "simnow")]
+
     #[test]
     fn original_version_and_native_id_bytes_are_not_guessed() {
         assert!(is_6713_version("v6.7.13_20260225 14:16:30.12079"));
@@ -196,7 +192,7 @@ mod tests {
         });
         assert!(login_completed(&event, "MD", 2));
         event["request_id"] = json!(0);
-        assert_eq!(login_completed(&event, "MD", 2), cfg!(feature = "simnow"));
+        assert!(login_completed(&event, "MD", 2));
         event["domain"] = json!("Trader");
         assert!(!login_completed(&event, "Trader", 1));
         event["request_id"] = json!(1);
@@ -248,7 +244,6 @@ mod tests {
         assert_eq!(event["is_last"], true);
     }
 
-    #[cfg(feature = "tts")]
     #[test]
     fn execution_ingress_marks_a_query_dirty_before_the_consumer_drains_it() {
         let (tx, rx) = mpsc::sync_channel(4);

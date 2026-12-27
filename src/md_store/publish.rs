@@ -12,13 +12,13 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::data::BarType;
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 use crate::market_data::CtpBar;
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 use nautilus_persistence::backend::parquet::{
     catalog::ParquetDataCatalog, paths::parse_filename_timestamps,
 };
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Store, bar_files};
@@ -181,7 +181,7 @@ fn exchange_partitions(_current: &Path, _prepared: &Path) -> Result<()> {
     anyhow::bail!("Replacing an existing CTP Bar partition requires atomic directory exchange")
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 pub(crate) fn publish(
     store: &mut Store,
     kind: BarType,
@@ -216,7 +216,7 @@ pub(crate) fn publish(
     install(store, &base, &pending)
 }
 
-#[cfg(any(feature = "ctp", feature = "openctp"))]
+#[cfg(feature = "ctp")]
 fn prepare_partition(
     store: &mut Store,
     stage: &Path,

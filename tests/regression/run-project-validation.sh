@@ -10,16 +10,15 @@ if [[ "$CTP_TEST_RELEASE" != 0 && "$CTP_TEST_RELEASE" != 1 ]]; then
     exit 2
 fi
 umask 077
-if (( $# > 4 )); then
-    echo "Usage: $0 [CTP_HEADERS [OPENCTP_HEADERS [instrument-capture [CPU]]]]" >&2
+if (( $# > 3 )); then
+    echo "Usage: $0 [CTP_HEADERS [instrument-capture [CPU]]]" >&2
     exit 2
 fi
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 # Resolve explicit paths before changing directories, preserving caller-relative paths.
 ctp_override="${1:-${HEADERS_CTP:-}}"
-openctp_override="${2:-${HEADERS_OPENCTP:-}}"
-capture="${3:-}"
-cpu="${4:-}"
+capture="${2:-}"
+cpu="${3:-}"
 if [[ -n "$capture" ]]; then
     capture="$(realpath "$capture")" || exit 2
     [[ -f "$capture" ]] || exit 2
@@ -27,13 +26,13 @@ fi
 # Read the same immutable SDK dependency revision as the production adapter.
 pin="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["dependencies"]["ctp2rs"]["rev"])' "$root/Cargo.toml")" || exit 2
 resolve_headers() {
-    local family="$1" override="$2" relative="$3" checkout revision candidate
+    local override="$1" relative="$2" checkout revision candidate
     local cache="${CARGO_HOME:-$HOME/.cargo}/git/checkouts"
     local -a matches=()
     if [[ -n "$override" ]]; then
         candidate="$(realpath "$override")" || return 2
         if [[ ! -f "$candidate/ThostFtdcMdApi.h" || ! -f "$candidate/ThostFtdcTraderApi.h" ]]; then
-            echo "Missing $family SDK headers: $candidate" >&2
+            echo "Missing official CTP SDK headers: $candidate" >&2
             return 2
         fi
         printf '%s\n' "$candidate"
@@ -48,15 +47,14 @@ resolve_headers() {
         matches+=("$(realpath "$candidate")")
     done
     if (( ${#matches[@]} != 1 )); then
-        echo "Cannot uniquely locate $family SDK headers in $cache at ctp2rs $pin (found ${#matches[@]})." >&2
-        echo "Fetch the locked Cargo dependencies or pass the $family header directory explicitly." >&2
+        echo "Cannot uniquely locate official CTP SDK headers in $cache at ctp2rs $pin (found ${#matches[@]})." >&2
+        echo "Fetch the locked Cargo dependencies or pass the official CTP header directory explicitly." >&2
         return 2
     fi
     printf '%s\n' "${matches[0]}"
 }
-ctp="$(resolve_headers CTP "$ctp_override" 'ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64')" || exit 2
-openctp="$(resolve_headers OpenCTP "$openctp_override" 'ctp-dyn/api/ctp/v6.7.2/v6.7.2_20230913_api_traderapi_se_linux64')" || exit 2
-printf 'CTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$ctp" "$openctp"
+ctp="$(resolve_headers "$ctp_override" 'ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64')" || exit 2
+printf 'CTP_HEADERS=%s\n' "$ctp"
 cd "$root" || exit 1
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
 mkdir -p test_data/local/evidence/validation || exit 1
@@ -65,7 +63,7 @@ head="$(git rev-parse HEAD)" || exit 1
 export CTP_VALIDATION_PARENT="$out"
 export CARGO_TARGET_DIR="$root/target"
 export CARGO_TERM_COLOR=never
-printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\nINSTRUMENT_CAPTURE=%s\nCPU=%s\n' "$head" "$ctp" "$openctp" "$capture" "$cpu" > "$out/environment.txt"
+printf 'HEAD=%s\nCTP_HEADERS=%s\nINSTRUMENT_CAPTURE=%s\nCPU=%s\n' "$head" "$ctp" "$capture" "$cpu" > "$out/environment.txt"
 printf 'CTP_TEST_RELEASE=%s\n' "$CTP_TEST_RELEASE" >> "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 cargo -V >> "$out/environment.txt" 2>&1
@@ -92,20 +90,16 @@ defer() { printf '%s\t%s\t-\n' "$1" "$2" >> "$out/status.tsv"; }
 run layout python3 tests/regression/check-project-layout.py
 run no-sdk cargo test --locked --no-default-features
 run ab-verifier python3 tests/regression/test-data-projection-ab.py
-run execution-account bash tests/regression/run-execution-account-validation.sh "$ctp" "$openctp"
-run md-recovery bash tests/regression/run-md-recovery-validation.sh "$ctp" "$openctp"
-for family in ctp openctp; do
-    headers="$ctp"
-    [[ "$family" != openctp ]] || headers="$openctp"
-    run "$family-md-history-overlap" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --md-history-overlap
-    if run "$family-provider-build" cargo build --locked --example instrument_provider_fixture --no-default-features --features "$family"; then
-        run "$family-provider-lifecycle" python3 tests/regression/test-instrument-provider-native.py "$out/$family-provider-lifecycle.native.log" --headers "$headers" --family "$family"
-        run "$family-provider-discovery" python3 tests/regression/test-instrument-provider-native.py "$out/$family-provider-discovery.native.log" --headers "$headers" --family "$family" --discovery
-    else
-        defer "$family-provider-lifecycle" DEFERRED_BUILD_FAILED
-        defer "$family-provider-discovery" DEFERRED_BUILD_FAILED
-    fi
-done
+run execution-account bash tests/regression/run-execution-account-validation.sh "$ctp"
+run md-recovery bash tests/regression/run-md-recovery-validation.sh "$ctp"
+run "ctp-md-history-overlap" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --md-history-overlap
+if run "ctp-provider-build" cargo build --locked --example instrument_provider_fixture --no-default-features --features "ctp"; then
+    run "ctp-provider-lifecycle" python3 tests/regression/test-instrument-provider-native.py "$out/ctp-provider-lifecycle.native.log" --headers "$ctp"
+    run "ctp-provider-discovery" python3 tests/regression/test-instrument-provider-native.py "$out/ctp-provider-discovery.native.log" --headers "$ctp" --discovery
+else
+    defer "ctp-provider-lifecycle" DEFERRED_BUILD_FAILED
+    defer "ctp-provider-discovery" DEFERRED_BUILD_FAILED
+fi
 run data-closeout bash tests/regression/run-data-closeout.sh "$ctp" "$capture" "$cpu"
 defer native-evidence-intake DEFERRED_EXISTING_CAPTURE
 defer real-native-market DEFERRED_EXTERNAL_ENVIRONMENT

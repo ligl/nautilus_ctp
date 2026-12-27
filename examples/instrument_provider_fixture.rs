@@ -2,12 +2,12 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(not(any(feature = "openctp", feature = "ctp")))]
+#[cfg(not(feature = "ctp"))]
 fn main() {
-    panic!("Select a CTP SDK family");
+    panic!("Enable the official CTP SDK with --features ctp");
 }
 
-#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[cfg(feature = "ctp")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     nautilus_common::logging::headers::register_allocator_mimalloc();

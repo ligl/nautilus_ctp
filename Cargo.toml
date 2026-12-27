@@ -44,9 +44,8 @@ hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
 arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
 md-store = ["arrow", "dep:parquet", "dep:rustix", "dep:tempfile"]
-# Stable SDK-family names; the ABI version is selected by ctp2rs features below.
+# Official CTP SDK; omit the default feature for SDK-independent modules.
 default = ["ctp"]
-openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-live", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
 ctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-live", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
 
 [dependencies]

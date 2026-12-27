@@ -61,7 +61,7 @@ pub struct CtpTraderConfig {
     pub authentication: Option<CtpAuthentication>,
 }
 
-/// Native source clock contract, independent of SDK family and production mode.
+/// Native source clock contract, independent of the SDK production mode.
 /// Both modes use the same ordered snapshot projections and original timestamps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CtpMarketDataMode {

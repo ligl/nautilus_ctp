@@ -3,8 +3,8 @@
 | 入口 | 内容 |
 |---|---|
 | [开发原则](ctp-adapter-development.md) | Nautilus 消费者契约、工程约束与维护规则 |
-| [依赖与 SDK](ctp-binding-selection.md) | 当前锁定 revision、原厂与 TTS ABI、运行库证据 |
-| [测试环境](test-environments.md) | 原厂仿真、API 测试、TTS 和隔离夹具各自能验证什么 |
+| [依赖与 SDK](ctp-binding-selection.md) | 当前锁定 revision、原厂 CTP ABI、运行库证据 |
+| [测试环境](test-environments.md) | 原厂仿真、API 测试和官方 ABI 夹具各自能验证什么 |
 | [测试入口](../testing/README.md) | 离线回归、外部证据和未执行事项 |
 | [工具使用指南](../README.md) | 各独立工具的命令、配置与证据存放 |
 

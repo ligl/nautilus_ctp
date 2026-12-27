@@ -88,7 +88,6 @@ impl TraderSession {
         let (sender, events) = callback_queue(capacity);
         let private_revision = Arc::new(AtomicU64::new(0));
         let session_valid = sender.validity();
-        let quiet = sender.openctp_quiet();
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
             private_revision: Arc::clone(&private_revision),
@@ -113,19 +112,16 @@ impl TraderSession {
             !api.api_ptr.is_null(),
             "CTP Trader API constructor returned null"
         );
-        let mut api = NativeFront::new(api, callbacks, flow, quiet, TraderApi::release, lease);
+        let mut api = NativeFront::new(api, callbacks, flow, TraderApi::release, lease);
         api.initialize(|api, spi| {
             keep_sdk_loaded(path, api.dynlib.take());
             api.register_spi(std::ptr::from_mut(spi));
             api.register_front(address);
-            // Both pinned SDK headers document that omitting these calls
+            // The pinned official SDK headers document that omitting these calls
             // disables the corresponding unsolicited stream. Instrument
             // discovery uses request/response only, not execution streams.
             if purpose == TraderSessionPurpose::Execution {
                 let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
-                #[cfg(feature = "openctp")]
-                api.subscribe_private_topic(quick);
-                #[cfg(feature = "ctp")]
                 api.subscribe_private_topic(quick, 1);
                 api.subscribe_public_topic(quick);
             }

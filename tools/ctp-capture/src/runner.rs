@@ -2,100 +2,32 @@
 
 use super::*;
 
-#[cfg(feature = "tts")]
-pub fn run(args: Vec<String>) -> Result<()> {
-    ensure!(
-        args.len() == 2 && matches!(args[1].as_str(), "--connect-only" | "--read-only")
-            || args.len() == 2 && order_experiment(&args[1]),
-        "Usage: nautilus-ctp-tts-probe <profile.toml> <--connect-only|--read-only|--one-lot-test|--order-memo-test|--order-identity-test|--working-close-recovery|--working-close-query-retry|--working-close-fill-retry|--strategy-bridge-test|--strategy-bridge-restart|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--rollover-open|--rollover-resume|--multi-rollover-open|--multi-rollover-resume>"
-    );
-    let order_test = order_experiment(&args[1]);
-    let profile = load_profile_for(&args[0], order_test)?;
-    if order_test {
-        let connection = &profile.transport.connection;
-        ensure!(
-            !connection.production_mode
-                && connection.md_front == "tcp://trading.openctp.cn:30011"
-                && connection.trader_front == "tcp://trading.openctp.cn:30001",
-            "One-lot test requires the OpenCTP TTS 7x24 simulation fronts"
-        );
-    }
-    let read_only = args[1] == "--read-only";
-    let credentials = if read_only || order_test {
-        ensure!(
-            profile.execution.login_enabled,
-            "Login is disabled in this profile"
-        );
-        Some(Login {
-            broker: profile.transport.connection.broker_id_published.clone(),
-            user: secret(&profile.credentials.user_id_env)?,
-            password: secret(&profile.credentials.password_env)?,
-        })
-    } else {
-        None
-    };
-    let instrument = env::var("CTP_TTS_INSTRUMENT").ok();
-    let test_symbol = if args[1] == "--ownership-ordering-test" {
-        "rb2705"
-    } else if args[1] == "--partial-close-test" {
-        match instrument.as_deref() {
-            Some("rb2704") => "rb2704",
-            Some("rb2709") => "rb2709",
-            _ => "rb2701",
-        }
-    } else {
-        "rb2701"
-    };
-    ensure!(
-        !order_test || instrument.as_deref() == Some(test_symbol),
-        "Order test requires {test_symbol}"
-    );
-    let quote_count = match env::var("CTP_TTS_QUOTE_COUNT") {
-        Ok(count) if read_only => count
-            .parse::<std::num::NonZeroUsize>()
-            .context("CTP_TTS_QUOTE_COUNT must be a positive integer")?
-            .get(),
-        _ => 1,
-    };
-    ensure!(
-        quote_count == 1 || instrument.is_some(),
-        "CTP_TTS_QUOTE_COUNT requires CTP_TTS_INSTRUMENT"
-    );
-    run_collector(
-        profile.transport,
-        credentials,
-        instrument,
-        quote_count,
-        &args[1],
-    )
-}
-
-#[cfg(not(feature = "localctp"))]
 pub(super) fn order_experiment(mode: &str) -> bool {
-    (cfg!(feature = "simnow") && matches!(mode, "--commission-test" | "--m3-commission-test"
-        | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test"
-        | "--m3-sample" | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish")) || matches!(
+    matches!(
+        mode,
+        "--commission-test"
+            | "--m3-commission-test"
+            | "--m3-mixed-seed"
+            | "--m3-mixed-resume"
+            | "--m3-freeze-test"
+            | "--m3-sample"
+            | "--m3-path-seed"
+            | "--m3-path-resume"
+            | "--m3-path-finish"
+    ) || matches!(
         mode,
         "--strategy-bridge-test"
-            | "--strategy-bridge-restart"
-            | "--one-lot-test"
-            | "--working-close-recovery"
             | "--order-memo-test"
             | "--order-identity-test"
-            | "--working-close-query-retry"
-            | "--working-close-fill-retry"
             | "--partial-close-test"
             | "--ownership-ordering-test"
             | "--yesterday-offset-control"
-            | "--rollover-open"
-            | "--rollover-resume"
             | "--multi-rollover-open"
             | "--multi-rollover-resume"
             | "--multi-reserve-open"
     )
 }
 
-#[cfg(not(feature = "localctp"))]
 pub(super) fn run_collector(
     profile: TransportProfile,
     credentials: Option<Login>,
@@ -104,66 +36,94 @@ pub(super) fn run_collector(
     mode: &str,
 ) -> Result<()> {
     let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
-    ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
-    #[cfg(feature = "simnow")]
-    let survey = env::var("CTP_CAPTURE_FEE_SURVEY").ok()
-        .map(|input| fee_survey::Survey::parse(&input)).transpose()?;
-    #[cfg(feature = "simnow")]
-    ensure!(survey.is_none() || (query_only && credentials.is_some() && instrument.is_none()
-        && native_diagnostics() && env::var_os("CTP_CAPTURE_SETTLEMENT_DAY").is_none()
-        && env::var_os("CTP_CAPTURE_SETTLEMENT_STATUS").is_none()),
-        "Survey requires dedicated SimNow read-only query-only mode");
+    ensure!(
+        !query_only || mode == "--read-only",
+        "Query-only capture requires --read-only"
+    );
+
+    let survey = env::var("CTP_CAPTURE_FEE_SURVEY")
+        .ok()
+        .map(|input| fee_survey::Survey::parse(&input))
+        .transpose()?;
+
+    ensure!(
+        survey.is_none()
+            || (query_only
+                && credentials.is_some()
+                && instrument.is_none()
+                && native_diagnostics()
+                && env::var_os("CTP_CAPTURE_SETTLEMENT_DAY").is_none()
+                && env::var_os("CTP_CAPTURE_SETTLEMENT_STATUS").is_none()),
+        "Survey requires dedicated SimNow read-only query-only mode"
+    );
     // Diagnostic only: the SimNow probe's identity profile uses the same
     // user for login, investor and funds selectors. Do not generalize it
     // to production accounts with independent investor/account IDs.
     let settlement_status = env::var("CTP_CAPTURE_SETTLEMENT_STATUS").as_deref() == Ok("1");
-    ensure!(!settlement_status || (cfg!(feature = "simnow") && query_only
-        && mode == "--read-only" && credentials.is_some()),
-        "Settlement status evidence requires SimNow 6.7.13 read-only query-only capture");
+    ensure!(
+        !settlement_status || (query_only && mode == "--read-only" && credentials.is_some()),
+        "Settlement status evidence requires SimNow 6.7.13 read-only query-only capture"
+    );
     // Explicit opt-in to compare a contract query against a product query.
     // The product selector is supplied separately, never guessed from a
     // contract's digits. Raw instrument metadata also records ProductID.
     let fee_product = env::var("CTP_CAPTURE_FEE_PRODUCT").ok();
     if let Some(product) = fee_product.as_ref() {
-        ensure!(cfg!(feature = "simnow") && query_only && mode == "--read-only"
-            && credentials.is_some() && instrument.as_ref().is_some_and(|s| s != product)
-            && !product.is_empty() && product.bytes().all(|b| b.is_ascii_alphanumeric())
-            && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
-            && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| !s.is_empty()),
-            "Fee product comparison requires SimNow read-only query-only, a contract, distinct product, fee-rate and exchange selectors");
+        ensure!(
+            query_only
+                && mode == "--read-only"
+                && credentials.is_some()
+                && instrument.as_ref().is_some_and(|s| s != product)
+                && !product.is_empty()
+                && product.bytes().all(|b| b.is_ascii_alphanumeric())
+                && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
+                && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| !s.is_empty()),
+            "Fee product comparison requires SimNow read-only query-only, a contract, distinct product, fee-rate and exchange selectors"
+        );
     }
     let order_fee = env::var("CTP_CAPTURE_ORDER_FEE_RATE").as_deref() == Ok("1");
-    ensure!(!order_fee || (cfg!(feature = "simnow") && query_only && mode == "--read-only"
-        && credentials.is_some()
-        && instrument.as_ref().is_some_and(|s| !s.is_empty() && s.len() <= 30
-            && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
-        && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s|
-            matches!(s.as_str(), "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"))),
-        "Order fee evidence requires an exact contract and explicit exchange in read-only SimNow query");
+    ensure!(
+        !order_fee
+            || (query_only
+                && mode == "--read-only"
+                && credentials.is_some()
+                && instrument.as_ref().is_some_and(|s| !s.is_empty()
+                    && s.len() <= 30
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
+                && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| matches!(
+                    s.as_str(),
+                    "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"
+                ))),
+        "Order fee evidence requires an exact contract and explicit exchange in read-only SimNow query"
+    );
     let fee_empty = env::var("CTP_CAPTURE_FEE_EMPTY").as_deref() == Ok("1");
-    ensure!(!fee_empty || fee_product.is_some(),
-        "Empty fee selector requires the explicit read-only product comparison");
+    ensure!(
+        !fee_empty || fee_product.is_some(),
+        "Empty fee selector requires the explicit read-only product comparison"
+    );
     let quota_evidence = env::var("CTP_CAPTURE_QUOTA_EVIDENCE").as_deref() == Ok("1");
-    #[cfg(feature = "simnow")]
-    let quota_supported = query_only && native_diagnostics()
-        && credentials.is_some() && mode == "--read-only";
-    #[cfg(feature = "tts")]
-    let quota_supported = false;
-    ensure!(!quota_evidence || quota_supported,
-        "Quota evidence requires SimNow 6.7.13 read-only query-only capture with native diagnostics");
+
+    let quota_supported =
+        query_only && native_diagnostics() && credentials.is_some() && mode == "--read-only";
+    ensure!(
+        !quota_evidence || quota_supported,
+        "Quota evidence requires SimNow 6.7.13 read-only query-only capture with native diagnostics"
+    );
     if mode == "--order-identity-test" {
-        ensure!(env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
-            "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1");
+        ensure!(
+            env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
+            "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1"
+        );
     }
     if mode == "--order-memo-test" {
-        ensure!(cfg!(feature = "simnow"),
-            "OrderMemo is only available in the SimNow CTP 6.7.13 fixture");
-        ensure!(env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1"),
-            "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
+        ensure!(
+            env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1"),
+            "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1"
+        );
     }
     let run_dir = prepare_run(&profile)?;
-    #[cfg(feature = "simnow")]
+
     if survey.is_some() {
         println!("Survey directory: {}", run_dir.display());
     }
@@ -173,9 +133,9 @@ pub(super) fn run_collector(
         !(explicit_body.is_some() && run_body),
         "Choose either CTP_SETTLEMENT_BODY_PATH or CTP_CAPTURE_SETTLEMENT_BODY"
     );
-    let body_path = explicit_body.map(PathBuf::from).or_else(|| {
-        run_body.then(|| run_dir.join("settlement.body"))
-    });
+    let body_path = explicit_body
+        .map(PathBuf::from)
+        .or_else(|| run_body.then(|| run_dir.join("settlement.body")));
     if let Some(path) = body_path {
         ensure!(
             mode == "--read-only" && env::var_os("CTP_CAPTURE_SETTLEMENT_DAY").is_some(),
@@ -201,36 +161,19 @@ pub(super) fn run_collector(
             run_dir.to_string_lossy().as_bytes(),
         )?;
     }
-    let crash_dir = if cfg!(feature = "tts") && mode == "--strategy-bridge-test" {
-        env::var_os("CTP_BRIDGE_CRASH_DIR").map(PathBuf::from)
-    } else {
-        None
-    };
-    if let Some(dir) = &crash_dir {
-        fs::write(dir.join("native-dir"), run_dir.to_string_lossy().as_bytes())?;
-    }
-    if mode == "--strategy-bridge-restart" {
-        let dir = env::var_os("CTP_BRIDGE_RESTART_DIR").context("Missing restart directory")?;
-        fs::write(
-            Path::new(&dir).join("fresh-native-dir"),
-            run_dir.to_string_lossy().as_bytes(),
-        )?;
-    }
     let (tx, rx) = mpsc::sync_channel(4096);
     let failed = Arc::new(AtomicBool::new(false));
     let execution_ingress = Arc::new(AtomicU64::new(0));
-    let expected_identity = credentials.as_ref().map(|c| Arc::new((c.broker.clone(), c.user.clone())));
-    let recovery_sink = (crash_dir.is_some()
-        || matches!(
-            mode,
-            "--working-close-recovery"
-                | "--order-memo-test"
-                | "--order-identity-test"
-                | "--working-close-query-retry"
-                | "--working-close-fill-retry"
-                | "--partial-close-test"
-                | "--ownership-ordering-test"
-        ))
+    let expected_identity = credentials
+        .as_ref()
+        .map(|c| Arc::new((c.broker.clone(), c.user.clone())));
+    let recovery_sink = matches!(
+        mode,
+        "--order-memo-test"
+            | "--order-identity-test"
+            | "--partial-close-test"
+            | "--ownership-ordering-test"
+    )
     .then(|| Sink {
         domain: "Trader",
         connection: "replacement",
@@ -251,9 +194,11 @@ pub(super) fn run_collector(
     // Record runtime-reported versions rather than copying profile labels.
     let md_api_version = md.api.get_api_version();
     let trader_api_version = trader.api.get_api_version();
-    #[cfg(feature = "simnow")]
-    ensure!(is_6713_version(&md_api_version) && is_6713_version(&trader_api_version),
-        "SimNow probe requires original 6.7.13 version strings");
+
+    ensure!(
+        is_6713_version(&md_api_version) && is_6713_version(&trader_api_version),
+        "SimNow probe requires original 6.7.13 version strings"
+    );
     let mut trader = Some(trader);
     let recovered = if let Some(sink) = recovery_sink {
         let flow = run_dir.join("trader-flow-recovery");
@@ -278,11 +223,12 @@ pub(super) fn run_collector(
         ),
         events: 0,
         execution_ingress,
-        bridge: matches!(mode, "--strategy-bridge-test" | "--strategy-bridge-restart")
+        bridge: mode == "--strategy-bridge-test"
             || (mode == "--ownership-ordering-test"
                 && env::var("CTP_OWNERSHIP_BRIDGE").as_deref() == Ok("1")),
         observed_rejection: None,
-        read_only_restart: cfg!(feature="simnow") && query_only && mode == "--read-only"
+        read_only_restart: query_only
+            && mode == "--read-only"
             && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1"),
     };
     let mut quotes_collected = 0;
@@ -293,17 +239,16 @@ pub(super) fn run_collector(
         let td = trader.as_ref().context("Missing original Trader API")?;
         md.api.register_front(&profile.connection.md_front);
         td.api.register_front(&profile.connection.trader_front);
-        let restart_private = mode == "--read-only" && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1");
+        let restart_private =
+            mode == "--read-only" && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1");
         collector.record(&json!({"kind":"test_private_flow_configuration",
             "received_ns":now_ns().to_string(),
             "data":{"connection":"primary","private_mode":if restart_private {"RESTART"}else{"QUICK"},
                 "public_mode":"QUICK","flow_directory":"FRESH_PER_RUN",
-                "private_sequence_argument":if cfg!(feature="simnow"){Some(1)}else{None::<i32>}}}))?;
+                "private_sequence_argument":1}}))?;
         if restart_private {
             let replay = THOST_TE_RESUME_TYPE::THOST_TERT_RESTART;
-            #[cfg(feature = "tts")]
-            td.api.subscribe_private_topic(replay);
-            #[cfg(feature = "simnow")]
+
             td.api.subscribe_private_topic(replay, 1);
             td.api
                 .subscribe_public_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK);
@@ -321,7 +266,6 @@ pub(super) fn run_collector(
         })?;
         println!("Both {} fronts connected", profile.environment_id);
         if let Some(credentials) = credentials {
-            #[cfg(feature = "simnow")]
             authenticate(&td.api, &mut collector, &credentials, 3)?;
             let mut login = CThostFtdcReqUserLoginField::default();
             put(&mut login.BrokerID, &credentials.broker, "BrokerID")?;
@@ -339,17 +283,7 @@ pub(super) fn run_collector(
                 }
                 completed
             })?;
-            #[cfg(feature = "tts")]
-            if let Some(expected_day) = env::var_os("CTP_TTS_ROLLOVER_EXPECT_DAY") {
-                let expected_day = expected_day.to_str().context("Invalid expected TTS Trader day")?;
-                ensure!(
-                    matches!(mode, "--multi-rollover-open" | "--multi-rollover-resume")
-                        && expected_day.len() == 8 && expected_day.bytes().all(|b| b.is_ascii_digit())
-                        && trader_login["TradingDay"].as_str() == Some(expected_day),
-                    "TTS rollover Trader day differs from authorized read-only preflight"
-                );
-            }
-            #[cfg(feature = "simnow")]
+
             if mode == "--read-only" && native_diagnostics() {
                 let mut front = CThostFtdcFrontInfoField::default();
                 td.api.get_front_info(&mut front);
@@ -367,14 +301,21 @@ pub(super) fn run_collector(
             );
             login.Password.fill(0);
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
-            let commission_experiment = matches!(mode, "--commission-test" | "--m3-commission-test"
-                | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test"
-                | "--m3-sample" | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish");
+            let commission_experiment = matches!(
+                mode,
+                "--commission-test"
+                    | "--m3-commission-test"
+                    | "--m3-mixed-seed"
+                    | "--m3-mixed-resume"
+                    | "--m3-freeze-test"
+                    | "--m3-sample"
+                    | "--m3-path-seed"
+                    | "--m3-path-resume"
+                    | "--m3-path-finish"
+            );
             let commission_confirm = commission_experiment
                 && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
-            if cfg!(feature = "simnow") && order_experiment(mode)
-                && (!commission_experiment || commission_confirm)
-            {
+            if order_experiment(mode) && (!commission_experiment || commission_confirm) {
                 // This mode has already verified the fixed SimNow test endpoints.
                 // Commission research requires a separate explicit operator opt-in.
                 if commission_confirm {
@@ -384,7 +325,9 @@ pub(super) fn run_collector(
                         "data":{"environment":"simnow","mode":mode,
                             "authorization":"EXPLICIT_OPERATOR_OPT_IN"}
                     }))?;
-                    println!("SimNow commission trial: explicitly authorized settlement confirmation");
+                    println!(
+                        "SimNow commission trial: explicitly authorized settlement confirmation"
+                    );
                 }
                 let mut confirm = CThostFtdcSettlementInfoConfirmField::default();
                 put(&mut confirm.BrokerID, &credentials.broker, "BrokerID")?;
@@ -417,11 +360,10 @@ pub(super) fn run_collector(
                     one_lot::Experiment {
                         replacement: recovered,
                         mode,
-                        crash_dir: crash_dir.as_deref(),
                     },
                 );
             }
-            #[cfg(feature = "simnow")]
+
             if let Some(plan) = survey {
                 return plan.collect(td, &credentials, &mut collector);
             }
@@ -451,11 +393,18 @@ pub(super) fn run_collector(
             for round in 0..rounds {
                 let base = 11 + round * 100;
                 if quota_evidence {
-                    collector.record(&json!({"kind":"quota_query_round_begin","domain":"Trader",
+                    collector.record(
+                        &json!({"kind":"quota_query_round_begin","domain":"Trader",
                         "connection":"primary","received_ns":now_ns().to_string(),
-                        "data":{"round":round,"execution_ingress":collector.execution_epoch()}}))?;
+                        "data":{"round":round,"execution_ingress":collector.execution_epoch()}}),
+                    )?;
                 }
-                query!(CThostFtdcQryInvestorPositionField, req_qry_investor_position, "position", base);
+                query!(
+                    CThostFtdcQryInvestorPositionField,
+                    req_qry_investor_position,
+                    "position",
+                    base
+                );
                 query!(CThostFtdcQryOrderField, req_qry_order, "order", base + 1);
                 query!(CThostFtdcQryTradeField, req_qry_trade, "trade", base + 2);
                 if quota_evidence {
@@ -472,7 +421,7 @@ pub(super) fn run_collector(
                     15
                 );
             }
-            #[cfg(feature = "simnow")]
+
             if settlement_status {
                 std::thread::sleep(Duration::from_millis(1100));
                 let mut req = CThostFtdcQrySettlementInfoConfirmField::default();
@@ -485,8 +434,11 @@ pub(super) fn run_collector(
                     "connection":"primary","request_id":27,"received_ns":now_ns().to_string(),
                     "data":{"scope":"SIMNOW_LOGIN_USER_AS_INVESTOR_AND_ACCOUNT","CurrencyID":"CNY"},
                 }))?;
-                collector.query("settlement_confirmation_status", 27,
-                    td.api.req_qry_settlement_info_confirm(&mut req, 27))?;
+                collector.query(
+                    "settlement_confirmation_status",
+                    27,
+                    td.api.req_qry_settlement_info_confirm(&mut req, 27),
+                )?;
             }
             if let Ok(day) = env::var("CTP_CAPTURE_SETTLEMENT_DAY") {
                 let latest = day == "LATEST";
@@ -494,13 +446,16 @@ pub(super) fn run_collector(
                     latest || day.len() == 8 && day.bytes().all(|byte| byte.is_ascii_digit()),
                     "CTP_CAPTURE_SETTLEMENT_DAY must be YYYYMMDD or LATEST"
                 );
-                let account_cny = env::var("CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY").as_deref() == Ok("1");
-                #[cfg(not(feature = "simnow"))]
-                ensure!(!account_cny, "Explicit settlement account is SimNow-only");
-                #[cfg(feature = "simnow")]
-                ensure!(!account_cny || (query_only && !latest && native_diagnostics()),
-                    "Explicit settlement account requires a dated SimNow query-only request");
-                let currency = if account_cny || env::var("CTP_CAPTURE_SETTLEMENT_CNY").as_deref() == Ok("1") {
+                let account_cny =
+                    env::var("CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY").as_deref() == Ok("1");
+
+                ensure!(
+                    !account_cny || (query_only && !latest && native_diagnostics()),
+                    "Explicit settlement account requires a dated SimNow query-only request"
+                );
+                let currency = if account_cny
+                    || env::var("CTP_CAPTURE_SETTLEMENT_CNY").as_deref() == Ok("1")
+                {
                     "CNY"
                 } else {
                     ""
@@ -584,7 +539,12 @@ pub(super) fn run_collector(
                     // No new command/settlement operation is introduced.
                     let mut selectors = vec![
                         (product.as_str(), exchange.as_str(), 116, "PRODUCT"),
-                        (instrument.as_str(), exchange.as_str(), 216, "CONTRACT_REPEAT"),
+                        (
+                            instrument.as_str(),
+                            exchange.as_str(),
+                            216,
+                            "CONTRACT_REPEAT",
+                        ),
                     ];
                     if fee_empty {
                         selectors.push(("", "", 316, "EMPTY"));
@@ -599,13 +559,15 @@ pub(super) fn run_collector(
                         collector.record(&json!({"kind":"commission_rate_filter",
                             "request_id":request_id,"received_ns":now_ns().to_string(),
                             "data":{"InstrumentID":selector,"ExchangeID":exchange,"scope":scope}}))?;
-                        let code = td.api.req_qry_instrument_commission_rate(&mut req, request_id);
+                        let code = td
+                            .api
+                            .req_qry_instrument_commission_rate(&mut req, request_id);
                         collector.record(&json!({"kind":"commission_rate_submission",
                             "request_id":request_id,"received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
                         collector.query("commission_rate", request_id, code)?;
                     }
                 }
-                #[cfg(feature = "simnow")]
+
                 if order_fee {
                     // The native request has no ExchangeID or HedgeFlag selector.
                     // Preserve all returned rows, including distinct hedge scopes.
@@ -614,11 +576,15 @@ pub(super) fn run_collector(
                     put(&mut req.BrokerID, &credentials.broker, "BrokerID")?;
                     put(&mut req.InvestorID, &credentials.user, "InvestorID")?;
                     put(&mut req.InstrumentID, &instrument, "InstrumentID")?;
-                    collector.record(&json!({"kind":"order_commission_rate_filter","request_id":26,
-                        "received_ns":now_ns().to_string(),"data":{"InstrumentID":instrument}}))?;
+                    collector.record(
+                        &json!({"kind":"order_commission_rate_filter","request_id":26,
+                        "received_ns":now_ns().to_string(),"data":{"InstrumentID":instrument}}),
+                    )?;
                     let code = td.api.req_qry_instrument_order_comm_rate(&mut req, 26);
-                    collector.record(&json!({"kind":"order_commission_rate_submission","request_id":26,
-                        "received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
+                    collector.record(
+                        &json!({"kind":"order_commission_rate_submission","request_id":26,
+                        "received_ns":now_ns().to_string(),"data":{"return_code":code}}),
+                    )?;
                     collector.query("order_commission_rate", 26, code)?;
                 }
                 if query_only {
@@ -699,8 +665,6 @@ pub(super) fn run_collector(
             "settlement_confirmed":settlement_confirmed,"orders_submitted":orders_submitted,"credentials_recorded":false
         }))?,
     )?;
-    if crash_dir.is_none() {
-        println!("Evidence directory: {}", run_dir.display());
-    }
+    println!("Evidence directory: {}", run_dir.display());
     result
 }

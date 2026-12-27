@@ -110,7 +110,7 @@ impl MdRecoveryAction {
                 return Self::TryNextFront;
             }
             Some(MdBootstrapFailure::LoginResponse) => {
-                // CTP 6.7.11/6.7.13 error.xml: explicit invalid login,
+                // CTP 6.7.13 error.xml: explicit invalid login,
                 // inactive/missing identity, authentication/permission or
                 // password requirements. Never retry these across fronts.
                 if let Some(ProtocolError::Response { error_id, .. }) =
@@ -125,11 +125,6 @@ impl MdRecoveryAction {
         }
         match error.downcast_ref::<NativeSessionFailure>() {
             Some(NativeSessionFailure::Disconnected(0x1001 | 0x1002 | 0x2001 | 0x2002)) => Self::TryNextFront,
-            // OpenCTP TTS 6.7.11 reports reason 0 on a controlled TCP cut.
-            // The callback still establishes a lost connection, even though
-            // this SDK does not provide a specific reason in that case.
-            #[cfg(feature = "openctp")]
-            Some(NativeSessionFailure::Disconnected(0)) => Self::TryNextFront,
             _ => Self::RetryCurrent,
         }
     }
@@ -140,7 +135,7 @@ fn check_login_response(response: Response) -> Result<()> {
 }
 
 fn is_login_reply(response: Response) -> bool {
-    response.request_id == LOGIN_ID || (cfg!(feature = "ctp") && response.request_id == 0)
+    response.request_id == LOGIN_ID || response.request_id == 0
 }
 
 
@@ -363,7 +358,6 @@ impl MdSession {
                 .tempdir()?;
             let path = sdk_path(&front.library)?;
             let (sender, events) = callback_queue(1024);
-            let quiet = sender.openctp_quiet();
             let validity = sender.validity();
             let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
                 events: sender,
@@ -382,7 +376,7 @@ impl MdSession {
                 !api.api_ptr.is_null(),
                 "CTP Md API constructor returned null"
             );
-            let mut api = NativeFront::new(api, callbacks, flow, quiet, MdApi::release, lease);
+            let mut api = NativeFront::new(api, callbacks, flow, MdApi::release, lease);
             api.initialize(|api, spi| {
                 keep_sdk_loaded(path, api.dynlib.take());
                 api.register_spi(std::ptr::from_mut(spi));

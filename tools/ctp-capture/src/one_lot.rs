@@ -1,4 +1,4 @@
-//! Bounded TTS smoke for the original callbacks of an open, a resting close, and its cancel.
+//! Bounded SimNow smoke for the original callbacks of an open, a resting close, and its cancel.
 use super::*;
 
 #[path = "multi_rollover.rs"]
@@ -7,10 +7,10 @@ mod multi_rollover;
 mod ownership_ordering;
 #[path = "rollover.rs"]
 mod rollover;
-#[cfg(feature = "simnow")]
+
 #[path = "m3_commission.rs"]
 mod m3_commission;
-#[cfg(feature = "simnow")]
+
 pub(super) fn sample_target(sdk: &Sdk) -> Result<&'static str> {
     m3_commission::m3_sample::target_symbol(sdk)
 }
@@ -32,9 +32,7 @@ struct Test<'a> {
     next_ref: u64,
     bridge_commands: Option<Receiver<String>>,
     bridge_failed: bool,
-    crash_dir: Option<PathBuf>,
-    recovered_client: Option<String>,
-    #[cfg(feature = "simnow")]
+
     memo_test: bool,
     identity_test: bool,
     identity_request_ids: [i32; 2],
@@ -51,13 +49,29 @@ struct Snapshot {
 // Compare inventory, not mark-dependent PnL or margin observation fields.
 // Preserve multiplicity and ignore query row ordering.
 fn inventory_evidence(rows: &[Value]) -> Vec<String> {
-    const FIELDS: &[&str] = &["InstrumentID", "ExchangeID", "TradingDay", "PosiDirection",
-        "HedgeFlag", "PositionDate", "Position", "YdPosition", "TodayPosition",
-        "LongFrozen", "ShortFrozen", "PositionCost", "OpenCost", "InvestUnitID"];
-    let mut result: Vec<_> = rows.iter().map(|row| {
-        let values: Vec<_> = FIELDS.iter().map(|field| &row[*field]).collect();
-        serde_json::to_string(&values).expect("JSON values are serializable")
-    }).collect();
+    const FIELDS: &[&str] = &[
+        "InstrumentID",
+        "ExchangeID",
+        "TradingDay",
+        "PosiDirection",
+        "HedgeFlag",
+        "PositionDate",
+        "Position",
+        "YdPosition",
+        "TodayPosition",
+        "LongFrozen",
+        "ShortFrozen",
+        "PositionCost",
+        "OpenCost",
+        "InvestUnitID",
+    ];
+    let mut result: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let values: Vec<_> = FIELDS.iter().map(|field| &row[*field]).collect();
+            serde_json::to_string(&values).expect("JSON values are serializable")
+        })
+        .collect();
     result.sort_unstable();
     result
 }
@@ -69,11 +83,19 @@ fn inventory_evidence_excludes_mark_dependent_fields() {
         "PositionCost":"31000","OpenCost":"30000","PositionProfit":"100"});
     let mut changed = original.clone();
     changed["PositionProfit"] = json!("200");
-    assert_eq!(inventory_evidence(std::slice::from_ref(&original)), inventory_evidence(std::slice::from_ref(&changed)));
+    assert_eq!(
+        inventory_evidence(std::slice::from_ref(&original)),
+        inventory_evidence(std::slice::from_ref(&changed))
+    );
     changed["ShortFrozen"] = json!(0);
-    assert_ne!(inventory_evidence(std::slice::from_ref(&original)), inventory_evidence(std::slice::from_ref(&changed)));
-    assert_eq!(inventory_evidence(&[original.clone(),changed.clone()]),
-        inventory_evidence(&[changed,original]));
+    assert_ne!(
+        inventory_evidence(std::slice::from_ref(&original)),
+        inventory_evidence(std::slice::from_ref(&changed))
+    );
+    assert_eq!(
+        inventory_evidence(&[original.clone(), changed.clone()]),
+        inventory_evidence(&[changed, original])
+    );
 }
 
 #[path = "../../checkpoint.rs"]
@@ -97,8 +119,11 @@ impl Test<'_> {
         let mut rows = Vec::new();
         let connection = self.connection;
         self.collector.wait(kind, |event| {
-            if event["domain"] == "Trader" && event["connection"] == connection
-                && event["request_id"] == id && event["kind"] == kind {
+            if event["domain"] == "Trader"
+                && event["connection"] == connection
+                && event["request_id"] == id
+                && event["kind"] == kind
+            {
                 if !event["data"].is_null() {
                     rows.push(event["data"].clone());
                 }
@@ -168,9 +193,12 @@ impl Test<'_> {
             req_qry_trading_account
         );
         let end_epoch = self.collector.execution_epoch();
-        let same_session = self.connection == start_connection && self.session["TradingDay"] == start_day
-            && self.session["FrontID"] == start_front && self.session["SessionID"] == start_session;
-        self.collector.record(&json!({"kind":"test_query_cut_end","request_id":base,
+        let same_session = self.connection == start_connection
+            && self.session["TradingDay"] == start_day
+            && self.session["FrontID"] == start_front
+            && self.session["SessionID"] == start_session;
+        self.collector
+            .record(&json!({"kind":"test_query_cut_end","request_id":base,
             "received_ns":now_ns().to_string(),"data":{"connection":self.connection,
                 "trading_day":self.session["TradingDay"],"front_id":self.session["FrontID"],
                 "session_id":self.session["SessionID"],"execution_epoch":end_epoch,
@@ -187,59 +215,6 @@ impl Test<'_> {
             trades,
             accounts,
         })
-    }
-
-    fn retry_after_cancel(
-        &mut self,
-        original: &Value,
-        reference: &str,
-        canceled: &mut bool,
-    ) -> Result<()> {
-        let revision = self.collector.execution_epoch();
-        let (positions, orders, _) = self.snapshot_with(130, |test| {
-            let terminal = test.cancel(71, reference, Some(original))?;
-            *canceled = terminal["OrderStatus"] == "5";
-            ensure!(
-                *canceled && terminal["OrderSysID"] == original["OrderSysID"],
-                "Original close not canceled during query"
-            );
-            Ok(())
-        })?;
-        let original_order = |row: &Value| {
-            row["OrderSysID"] == original["OrderSysID"]
-                && row["SessionID"] == original["SessionID"]
-                && row["FrontID"] == original["FrontID"]
-        };
-        ensure!(
-            self.collector.execution_epoch() > revision
-                && today_long(&positions)? == 1
-                && positions.iter().any(|row| row["ShortFrozen"] == 1)
-                && orders.iter().all(terminal)
-                && orders
-                    .iter()
-                    .any(|row| original_order(row) && row["OrderStatus"] == "5"),
-            "Expected an execution update and conflicting frozen quantity across native query streams"
-        );
-        self.collector.record(&json!({"kind":"test_recovery_batch_rejected","request_id":130,
-            "received_ns":now_ns().to_string(),"data":{"reason":"EXECUTION_ACTIVITY_AND_FROZEN_ORDER_MISMATCH"}}))?;
-        let revision = self.collector.execution_epoch();
-        let (positions, orders, trades) = self.snapshot(140)?;
-        ensure!(
-            today_long(&positions)? == 1
-                && positions
-                    .iter()
-                    .all(|row| row["ShortFrozen"] == 0 && row["LongFrozen"] == 0)
-                && orders.iter().all(terminal)
-                && orders
-                    .iter()
-                    .any(|row| original_order(row) && row["OrderStatus"] == "5")
-                && trades.iter().all(|row| !same_ref(row, reference))
-                && self.collector.can_publish_execution(revision),
-            "Fresh native query batch did not reconcile the canceled close and restored availability"
-        );
-        self.collector.record(&json!({"kind":"test_recovery_batch_accepted","request_id":140,
-            "received_ns":now_ns().to_string(),"data":{"available_today":1,"active_close_remaining":0}}))?;
-        Ok(())
     }
 
     fn flatten(&mut self) -> Result<String> {
@@ -265,42 +240,9 @@ impl Test<'_> {
         Ok(reference)
     }
 
-    fn retry_after_fill(&mut self) -> Result<String> {
-        let revision = self.collector.execution_epoch();
-        let mut close = None;
-        let (positions, orders, trades) = self.snapshot_with(130, |test| {
-            close = Some(test.flatten()?);
-            Ok(())
-        })?;
-        let close = close.context("Missing closing order")?;
-        ensure!(
-            today_long(&positions)? == 1
-                && positions.iter().all(|r| r["ShortFrozen"] == 0)
-                && orders.iter().all(terminal)
-                && real_fill(&trades, &close, "3")
-                && self.collector.execution_epoch() > revision,
-            "Expected conflicting native inventory and closing trade during query"
-        );
-        self.collector.record(&json!({"kind":"test_recovery_batch_rejected","request_id":130,
-            "received_ns":now_ns().to_string(),"data":{"reason":"EXECUTION_ACTIVITY_AND_POSITION_TRADE_MISMATCH"}}))?;
-        let revision = self.collector.execution_epoch();
-        let (positions, orders, trades) = self.snapshot(140)?;
-        ensure!(
-            today_long(&positions)? == 0
-                && orders.iter().all(terminal)
-                && real_fill(&trades, &close, "3")
-                && self.collector.can_publish_execution(revision),
-            "Fresh native query batch did not reconcile the closing fill"
-        );
-        self.collector.record(&json!({"kind":"test_recovery_batch_accepted","request_id":140,
-            "received_ns":now_ns().to_string(),"data":{"available_today":0,"active_close_remaining":0,
-                "execution_epoch":revision}}))?;
-        Ok(close)
-    }
-
     // This diagnostic uses the existing bounded simulator command path.
     // Never infer per-fill settled fees from account-level Commission deltas.
-    #[cfg(feature = "simnow")]
+
     fn commission_rate(&mut self, id: i32) -> Result<()> {
         let mut request = CThostFtdcQryInstrumentCommissionRateField::default();
         put(&mut request.BrokerID, &self.login.broker, "BrokerID")?;
@@ -308,22 +250,31 @@ impl Test<'_> {
         put(&mut request.InstrumentID, self.symbol, "InstrumentID")?;
         put(&mut request.ExchangeID, EXCHANGE, "ExchangeID")?;
         std::thread::sleep(Duration::from_millis(1100));
-        self.collector.record(&json!({"kind":"commission_rate_filter","request_id":id,
+        self.collector
+            .record(&json!({"kind":"commission_rate_filter","request_id":id,
             "received_ns":now_ns().to_string(),
             "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE}}))?;
-        let code = self.trader.api.req_qry_instrument_commission_rate(&mut request, id);
+        let code = self
+            .trader
+            .api
+            .req_qry_instrument_commission_rate(&mut request, id);
         let rows = self.query_rows("commission_rate", id, code)?;
-        ensure!(matches!(rows.as_slice(), [r] if r["InstrumentID"] == self.symbol
+        ensure!(
+            matches!(rows.as_slice(), [r] if r["InstrumentID"] == self.symbol
             && matches!(r["ExchangeID"].as_str(), Some("" | "SHFE"))
             && matches!(r["BizType"].as_str(), Some("" | "1"))
             && r["InvestorRange"] == "3" && r["InvestUnitID"] == ""),
-            "Commission test requires one exact candidate rate row");
+            "Commission test requires one exact candidate rate row"
+        );
         Ok(())
     }
 
-    #[cfg(feature = "simnow")]
-    fn commission_leg(&mut self, id: i32, quantity: i32, opening: bool)
-        -> Result<(String, Snapshot)> {
+    fn commission_leg(
+        &mut self,
+        id: i32,
+        quantity: i32,
+        opening: bool,
+    ) -> Result<(String, Snapshot)> {
         let quote = self.quote()?;
         let (direction, offset, limit) = if opening {
             let ask = price(&quote, "AskPrice1")?;
@@ -344,21 +295,35 @@ impl Test<'_> {
         let mut snapshot = self.complete_snapshot(snapshot_base, |_| Ok(()))?;
         let active: Vec<_> = snapshot.orders.iter().filter(|r| !terminal(r)).collect();
         if !active.is_empty() {
-            ensure!(matches!(active.as_slice(), [r] if same_ref(r, &reference)
+            ensure!(
+                matches!(active.as_slice(), [r] if same_ref(r, &reference)
                 && r["ExchangeID"] == EXCHANGE && r["FrontID"] == self.session["FrontID"]
                 && r["SessionID"] == self.session["SessionID"]),
-                "Refusing to cancel an unrelated or ambiguous active order");
+                "Refusing to cancel an unrelated or ambiguous active order"
+            );
             let row = (*active[0]).clone();
             self.cancel(id + 1, &reference, Some(&row))?;
             snapshot_base = id + 7;
             snapshot = self.complete_snapshot(snapshot_base, |_| Ok(()))?;
         }
-        ensure!(snapshot.orders.iter().all(terminal), "Active order remains after bounded leg");
-        ensure!(snapshot.orders.iter().filter(|r| same_ref(r, &reference)
-            && r["ExchangeID"] == EXCHANGE && r["FrontID"] == self.session["FrontID"]
-            && r["SessionID"] == self.session["SessionID"]).count() == 1,
-            "Order identity not established by final query");
-        self.collector.record(&json!({"kind":"commission_leg_observation","request_id":id,
+        ensure!(
+            snapshot.orders.iter().all(terminal),
+            "Active order remains after bounded leg"
+        );
+        ensure!(
+            snapshot
+                .orders
+                .iter()
+                .filter(|r| same_ref(r, &reference)
+                    && r["ExchangeID"] == EXCHANGE
+                    && r["FrontID"] == self.session["FrontID"]
+                    && r["SessionID"] == self.session["SessionID"])
+                .count()
+                == 1,
+            "Order identity not established by final query"
+        );
+        self.collector
+            .record(&json!({"kind":"commission_leg_observation","request_id":id,
             "received_ns":now_ns().to_string(),"data":{"opening":opening,
                 "requested_quantity":quantity,"OrderRef":reference,
                 "callback_terminal_observed":callback.is_ok(),
@@ -367,30 +332,46 @@ impl Test<'_> {
         Ok((reference, snapshot))
     }
 
-    #[cfg(feature = "simnow")]
     fn commission_trial(&mut self, before: &[Value], trades: &[Value]) -> Result<()> {
         let day = self.session["TradingDay"].clone();
         let (baseline, today) = commission_inventory(before, &day)?;
-        ensure!(today == 0, "Commission test requires zero initial rb2701 speculative long today inventory");
+        ensure!(
+            today == 0,
+            "Commission test requires zero initial rb2701 speculative long today inventory"
+        );
         let mut previous_trades = trades.to_vec();
         self.commission_rate(46)?;
         for (index, quantity) in [1_i32, 2].into_iter().enumerate() {
             let id = 200 + i32::try_from(index)? * 40;
             let (open, opened) = self.commission_leg(id, quantity, true)?;
             let (preserved, actual) = commission_inventory(&opened.positions, &day)?;
-            ensure!(preserved == baseline && actual <= u64::try_from(quantity)?,
-                "Commission test baseline inventory changed; stop and inspect account");
-            let filled = commission_new_fills(&previous_trades, &opened, &open, &self.session, "0", "0")?;
-            ensure!(actual > 0 && filled == actual, "No proved opening fill; stop without further order");
+            ensure!(
+                preserved == baseline && actual <= u64::try_from(quantity)?,
+                "Commission test baseline inventory changed; stop and inspect account"
+            );
+            let filled =
+                commission_new_fills(&previous_trades, &opened, &open, &self.session, "0", "0")?;
+            ensure!(
+                actual > 0 && filled == actual,
+                "No proved opening fill; stop without further order"
+            );
             let (close, finished) = self.commission_leg(id + 20, i32::try_from(actual)?, false)?;
             let (preserved, remaining) = commission_inventory(&finished.positions, &day)?;
-            ensure!(preserved == baseline && remaining == 0,
-                "Commission test did not restore baseline; manual simulated cleanup required");
-            let closed = commission_new_fills(&opened.trades, &finished, &close, &self.session, "1", "3")?;
+            ensure!(
+                preserved == baseline && remaining == 0,
+                "Commission test did not restore baseline; manual simulated cleanup required"
+            );
+            let closed =
+                commission_new_fills(&opened.trades, &finished, &close, &self.session, "1", "3")?;
             ensure!(closed == actual, "Closing fills do not reconcile");
             previous_trades = finished.trades;
-            println!("Commission trial: requested {quantity}, opened {actual}, closed {closed}, baseline restored");
-            ensure!(actual == u64::try_from(quantity)?, "Partial open sample; baseline restored but trial incomplete");
+            println!(
+                "Commission trial: requested {quantity}, opened {actual}, closed {closed}, baseline restored"
+            );
+            ensure!(
+                actual == u64::try_from(quantity)?,
+                "Partial open sample; baseline restored but trial incomplete"
+            );
         }
         self.commission_rate(48)?;
         Ok(())
@@ -445,14 +426,6 @@ impl Test<'_> {
                 message["request_id"] == id && message["order"] == expected,
                 "Nautilus command did not match the bounded native phase"
             );
-            if id == 71
-                && let Some(client) = &self.recovered_client
-            {
-                ensure!(
-                    message["client_order_id"] == client.as_str(),
-                    "Wrong recovered client order"
-                );
-            }
             Ok(message["client_order_id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -495,8 +468,19 @@ impl Test<'_> {
         let ctp_intent = json!({"operation":"insert","side":char::from(direction as u8),
             "offset":char::from(offset as u8),"price":price,"quantity":quantity});
         let client_order = self.command(id, ctp_intent)?;
-        let increment = if self.identity_test { match id { 50 => 17, 70 => 31, _ => 1 } } else { 1 };
-        self.next_ref = self.next_ref.checked_add(increment).context("OrderRef overflow")?;
+        let increment = if self.identity_test {
+            match id {
+                50 => 17,
+                70 => 31,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.next_ref = self
+            .next_ref
+            .checked_add(increment)
+            .context("OrderRef overflow")?;
         let reference = self.next_ref.to_string();
         let mut order = CThostFtdcInputOrderField::default();
         put(&mut order.BrokerID, &self.login.broker, "BrokerID")?;
@@ -506,11 +490,17 @@ impl Test<'_> {
         put(&mut order.ExchangeID, self.exchange, "ExchangeID")?;
         put(&mut order.OrderRef, &reference, "OrderRef")?;
         // Use distinct synthetic values, one at the C string capacity boundary.
-        #[cfg(feature = "simnow")]
+
         let memo = if self.memo_test {
-            match id { 50 => "OM-Open", 70 => "OM-Close1234", _ => "" }
-        } else { "" };
-        #[cfg(feature = "simnow")]
+            match id {
+                50 => "OM-Open",
+                70 => "OM-Close1234",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+
         if self.memo_test {
             put(&mut order.OrderMemo, memo, "OrderMemo")?;
         }
@@ -538,7 +528,7 @@ impl Test<'_> {
                 "VolumeTotalOriginal":quantity,"LimitPrice":price,"nautilus_client_order_id":client_order,
                 "TradingDay":self.session["TradingDay"],"FrontID":self.session["FrontID"],
                 "SessionID":self.session["SessionID"]}});
-        #[cfg(feature = "simnow")]
+
         if self.memo_test {
             sending["data"]["OrderMemoBytes"] = json!(memo.as_bytes());
         }
@@ -546,11 +536,6 @@ impl Test<'_> {
             sending["data"]["OrderRefBytes"] = json!(reference.as_bytes());
             sending["data"]["InputRequestID"] = json!(order.RequestID);
             sending["data"]["ApiRequestID"] = json!(id);
-        }
-        if id == 70
-            && let Some(dir) = &self.crash_dir
-        {
-            publish_checkpoint(dir, "intent.json", &sending)?;
         }
         self.collector.record(&sending)?;
         let code = self.trader.api.req_order_insert(&mut order, id);
@@ -626,10 +611,11 @@ impl Test<'_> {
     fn replace_trader(&mut self, next: TraderConnection) -> Result<()> {
         next.init();
         self.collector.wait("replacement Trader connect", |event| {
-            event["domain"] == "Trader" && event["connection"] == "replacement"
+            event["domain"] == "Trader"
+                && event["connection"] == "replacement"
                 && event["kind"] == "front_connected"
         })?;
-        #[cfg(feature = "simnow")]
+
         authenticate(&next.api, self.collector, self.login, 119)?;
         let mut req = CThostFtdcReqUserLoginField::default();
         put(&mut req.BrokerID, &self.login.broker, "BrokerID")?;
@@ -640,7 +626,8 @@ impl Test<'_> {
         ensure!(accepted == 0, "Replacement Trader login request failed");
         let mut session = Value::Null;
         self.collector.wait("replacement Trader login", |event| {
-            let done = event["connection"] == "replacement" && login_completed(event, "Trader", 120);
+            let done =
+                event["connection"] == "replacement" && login_completed(event, "Trader", 120);
             if done {
                 session = event["data"].clone();
             }
@@ -673,148 +660,6 @@ impl Test<'_> {
         Ok(())
     }
 
-    fn resume(&mut self, dir: &Path) -> Result<()> {
-        let intent: Value = serde_json::from_slice(&fs::read(dir.join("intent.json"))?)?;
-        let intent = &intent["data"];
-        let revision = self.collector.execution_epoch();
-        let snapshot = self.complete_snapshot(130, |_| Ok(()))?;
-        if env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() == Ok("1")
-            && snapshot.orders.iter().all(terminal)
-            && today_long(&snapshot.positions)? == 0
-        {
-            ensure!(
-                self.collector.can_publish_execution(revision),
-                "Execution changed during the terminal restart snapshot"
-            );
-            return self.publish_resume(dir, intent, &snapshot, Some(now_ns().to_string()));
-        }
-        let active: Vec<_> = snapshot
-            .orders
-            .iter()
-            .filter(|row| !terminal(row))
-            .collect();
-        let [original] = active.as_slice() else {
-            bail!("Cold restart requires exactly one active order");
-        };
-        let reference = intent["OrderRef"]
-            .as_str()
-            .context("No original order reference")?;
-        let system = original["OrderSysID"].as_str().unwrap_or_default().trim();
-        ensure!(
-            [
-                "TradingDay",
-                "FrontID",
-                "SessionID",
-                "OrderRef",
-                "ExchangeID",
-                "InstrumentID",
-                "Direction",
-                "CombOffsetFlag",
-                "VolumeTotalOriginal"
-            ]
-            .iter()
-            .all(|field| intent[field] == original[field])
-                && original["TradingDay"] == self.session["TradingDay"]
-                && original["SessionID"] != self.session["SessionID"]
-                && original["InstrumentID"] == SYMBOL
-                && original["ExchangeID"] == EXCHANGE
-                && original["Direction"] == "1"
-                && original["CombOffsetFlag"] == "3"
-                && original["OrderStatus"] == "3"
-                && original["VolumeTotal"] == 1
-                && original["VolumeTraded"] == 0
-                && !system.is_empty()
-                && original["LimitPrice"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    == intent["LimitPrice"].as_f64()
-                && today_long(&snapshot.positions)? == 1
-                && snapshot
-                    .positions
-                    .iter()
-                    .map(|row| row["ShortFrozen"].as_i64())
-                    .sum::<Option<i64>>()
-                    == Some(1)
-                && snapshot.positions.iter().all(|row| row["LongFrozen"] == 0)
-                && snapshot
-                    .trades
-                    .iter()
-                    .all(|row| row["OrderSysID"].as_str().map(str::trim) != Some(system))
-                && self.collector.can_publish_execution(revision),
-            "Cold broker snapshot did not prove the same order and frozen today lot"
-        );
-        let client = intent["nautilus_client_order_id"]
-            .as_str()
-            .context("No original client id")?;
-        self.recovered_client = Some(client.to_owned());
-        for order in &snapshot.orders {
-            if let Some(reference) = order["OrderRef"]
-                .as_str()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-            {
-                self.next_ref = self.next_ref.max(reference);
-            }
-        }
-        ensure!(
-            self.md.subscribe_market_data(&[SYMBOL]) == 0,
-            "Quote subscription request failed"
-        );
-        let expected_working = env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() != Ok("1");
-        if expected_working {
-            self.publish_resume(dir, original, &snapshot, None)?;
-        } else {
-            self.bridge_commands = None;
-            self.collector.bridge = false;
-        }
-        let canceled = self.cancel(71, reference, Some(original))?;
-        ensure!(
-            canceled["OrderStatus"] == "5" && canceled["OrderSysID"] == original["OrderSysID"],
-            "Cold restart did not cancel the same order"
-        );
-        let (after_cancel, orders, _) = self.snapshot(90)?;
-        ensure!(
-            today_long(&after_cancel)? == 1
-                && orders.iter().all(terminal)
-                && after_cancel
-                    .iter()
-                    .all(|row| row["ShortFrozen"] == 0 && row["LongFrozen"] == 0),
-            "Canceled order did not release the original freeze"
-        );
-        let flatten = self.flatten()?;
-        let (finished, orders, trades) = self.snapshot(110)?;
-        ensure!(
-            today_long(&finished)? == 0
-                && orders.iter().all(terminal)
-                && real_fill(&trades, &flatten, "3"),
-            "Cold restart did not verify flat cleanup"
-        );
-        ensure!(
-            expected_working && !self.bridge_failed,
-            "Cold restart needed native safety fallback"
-        );
-        Ok(())
-    }
-
-    fn publish_resume(
-        &self,
-        dir: &Path,
-        original: &Value,
-        snapshot: &Snapshot,
-        capture_completed_ns: Option<String>,
-    ) -> Result<()> {
-        publish_checkpoint(
-            dir,
-            "fresh-query.json",
-            &json!({
-                "old_session":original["SessionID"],"new_login":self.session,
-                "position":snapshot.positions,"orders":snapshot.orders,
-                "position_detail":snapshot.details,"trades":snapshot.trades,
-                "account_count":snapshot.accounts.len(),
-                "fill_capture_completed_ns":capture_completed_ns,
-            }),
-        )
-    }
-
     fn partial_close(&mut self, replacement: TraderConnection) -> Result<()> {
         let symbol = self.symbol;
         let scoped_today = |rows: &[Value]| today_long_for(rows, symbol, symbol != SYMBOL);
@@ -837,9 +682,7 @@ impl Test<'_> {
         let passive = matches!(symbol, "rb2704" | "rb2709")
             && env::var("CTP_PARTIAL_PASSIVE").as_deref() == Ok("1");
         ensure!(
-            !cfg!(feature = "simnow")
-                || target == if symbol == "rb2709" { 2 } else { 4 }
-                    && (require_thin_bid || passive),
+            target == if symbol == "rb2709" { 2 } else { 4 } && (require_thin_bid || passive),
             "SimNow test requires its bounded lot count and a thin bid or passive limit"
         );
         let quote = self.quote()?;
@@ -883,11 +726,7 @@ impl Test<'_> {
             let bid = price(&quote, "BidPrice1")?;
             let close_price = if passive {
                 let ask = price(&quote, "AskPrice1")?;
-                if cfg!(feature = "simnow") || symbol == "rb2709" {
-                    (bid + 1.0).min(ask)
-                } else {
-                    ask
-                }
+                (bid + 1.0).min(ask)
             } else {
                 bid
             };
@@ -1218,112 +1057,195 @@ fn today_long_for(positions: &[Value], symbol: &str, scoped: bool) -> Result<u64
 
 // Position quantities only: costs, margins and marks may change while old
 // positions remain intact. SHFE's separate today/history buckets are required.
-#[cfg(feature = "simnow")]
+
 fn commission_inventory(rows: &[Value], day: &Value) -> Result<(Vec<String>, u64)> {
     let mut preserved = Vec::new();
     let mut keys = HashSet::new();
     let mut today = 0_u64;
     for row in rows {
-        let qty = row["Position"].as_u64().context("Missing position quantity")?;
-        ensure!(row["LongFrozen"].as_u64() == Some(0) && row["ShortFrozen"].as_u64() == Some(0),
-            "Commission test requires no frozen positions");
+        let qty = row["Position"]
+            .as_u64()
+            .context("Missing position quantity")?;
+        ensure!(
+            row["LongFrozen"].as_u64() == Some(0) && row["ShortFrozen"].as_u64() == Some(0),
+            "Commission test requires no frozen positions"
+        );
         if qty == 0 {
-            ensure!(row["TodayPosition"].as_u64() == Some(0), "Inconsistent zero position");
+            ensure!(
+                row["TodayPosition"].as_u64() == Some(0),
+                "Inconsistent zero position"
+            );
             continue; // YdPosition can retain the opening-day quantity on an empty row.
         }
-        let symbol = row["InstrumentID"].as_str().filter(|s| !s.is_empty()).context("Missing position instrument")?;
-        ensure!(row["TradingDay"] == *day && row["ExchangeID"] == EXCHANGE
-            && matches!(row["PosiDirection"].as_str(), Some("2" | "3"))
-            && row["HedgeFlag"].as_str().is_some_and(|s| !s.is_empty())
-            && row["InvestUnitID"].is_string(),
-            "Unsupported commission baseline position scope");
-        let date = row["PositionDate"].as_str().context("Missing position date")?;
-        ensure!(match date {
-            "1" => row["TodayPosition"].as_u64() == Some(qty),
-            "2" => row["TodayPosition"].as_u64() == Some(0),
-            _ => false,
-        } && row["YdPosition"].as_u64().is_some(), "Invalid SHFE position bucket");
-        let key = serde_json::to_string(&json!([symbol, row["PosiDirection"], row["HedgeFlag"],
-            date, row["InvestUnitID"]]))?;
-        ensure!(keys.insert(key.clone()), "Duplicate commission position bucket");
-        if symbol == SYMBOL && date == "1" && row["PosiDirection"] == "2"
-            && row["HedgeFlag"] == "1" && row["InvestUnitID"] == ""
+        let symbol = row["InstrumentID"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing position instrument")?;
+        ensure!(
+            row["TradingDay"] == *day
+                && row["ExchangeID"] == EXCHANGE
+                && matches!(row["PosiDirection"].as_str(), Some("2" | "3"))
+                && row["HedgeFlag"].as_str().is_some_and(|s| !s.is_empty())
+                && row["InvestUnitID"].is_string(),
+            "Unsupported commission baseline position scope"
+        );
+        let date = row["PositionDate"]
+            .as_str()
+            .context("Missing position date")?;
+        ensure!(
+            match date {
+                "1" => row["TodayPosition"].as_u64() == Some(qty),
+                "2" => row["TodayPosition"].as_u64() == Some(0),
+                _ => false,
+            } && row["YdPosition"].as_u64().is_some(),
+            "Invalid SHFE position bucket"
+        );
+        let key = serde_json::to_string(&json!([
+            symbol,
+            row["PosiDirection"],
+            row["HedgeFlag"],
+            date,
+            row["InvestUnitID"]
+        ]))?;
+        ensure!(
+            keys.insert(key.clone()),
+            "Duplicate commission position bucket"
+        );
+        if symbol == SYMBOL
+            && date == "1"
+            && row["PosiDirection"] == "2"
+            && row["HedgeFlag"] == "1"
+            && row["InvestUnitID"] == ""
         {
             today = qty;
         } else {
-            preserved.push(serde_json::to_string(&json!([key, qty, row["TodayPosition"], row["YdPosition"]]))?);
+            preserved.push(serde_json::to_string(&json!([
+                key,
+                qty,
+                row["TodayPosition"],
+                row["YdPosition"]
+            ]))?);
         }
     }
     preserved.sort_unstable();
     Ok((preserved, today))
 }
 
-#[cfg(feature = "simnow")]
 fn commission_trade_map(rows: &[Value]) -> Result<std::collections::BTreeMap<[String; 4], &Value>> {
     let mut result = std::collections::BTreeMap::new();
     for row in rows {
         let mut key: [String; 4] = Default::default();
-        for (part, name) in key.iter_mut().zip(["TradingDay", "ExchangeID", "InstrumentID", "TradeID"]) {
-            *part = row[name].as_str().map(str::trim).filter(|s| !s.is_empty())
-                .context("Missing commission trade identity")?.to_owned();
+        for (part, name) in
+            key.iter_mut()
+                .zip(["TradingDay", "ExchangeID", "InstrumentID", "TradeID"])
+        {
+            *part = row[name]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing commission trade identity")?
+                .to_owned();
         }
-        ensure!(result.insert(key, row).is_none(), "Duplicate commission trade identity");
+        ensure!(
+            result.insert(key, row).is_none(),
+            "Duplicate commission trade identity"
+        );
     }
     Ok(result)
 }
 
-#[cfg(feature = "simnow")]
-fn commission_new_fills(previous: &[Value], snapshot: &Snapshot, reference: &str,
-    session: &Value, direction: &str, offset: &str) -> Result<u64>
-{
+fn commission_new_fills(
+    previous: &[Value],
+    snapshot: &Snapshot,
+    reference: &str,
+    session: &Value,
+    direction: &str,
+    offset: &str,
+) -> Result<u64> {
     let old = commission_trade_map(previous)?;
     let current = commission_trade_map(&snapshot.trades)?;
-    ensure!(old.iter().all(|(k, v)| current.get(k) == Some(v)), "Previous trade facts changed");
-    let orders = snapshot.orders.iter().filter(|r| same_ref(r, reference) && r["ExchangeID"] == EXCHANGE
-        && r["FrontID"] == session["FrontID"] && r["SessionID"] == session["SessionID"]).collect::<Vec<_>>();
+    ensure!(
+        old.iter().all(|(k, v)| current.get(k) == Some(v)),
+        "Previous trade facts changed"
+    );
+    let orders = snapshot
+        .orders
+        .iter()
+        .filter(|r| {
+            same_ref(r, reference)
+                && r["ExchangeID"] == EXCHANGE
+                && r["FrontID"] == session["FrontID"]
+                && r["SessionID"] == session["SessionID"]
+        })
+        .collect::<Vec<_>>();
     ensure!(orders.len() == 1, "Commission order identity ambiguous");
-    let sys = orders[0]["OrderSysID"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    let sys = orders[0]["OrderSysID"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .context("Missing commission order system ID")?;
     let mut quantity = 0_u64;
     for (key, trade) in current {
-        if old.contains_key(&key) { continue; }
-        ensure!(trade["TradingDay"] == session["TradingDay"] && trade["ExchangeID"] == EXCHANGE
-            && same_ref(trade, reference) && trade["OrderSysID"].as_str().map(str::trim) == Some(sys)
-            && trade["HedgeFlag"] == "1" && trade["Direction"] == direction && trade["OffsetFlag"] == offset,
-            "Unrelated or unproven commission fill; stop and inspect account");
-        let q = trade["Volume"].as_u64().filter(|q| *q > 0).context("Missing fill quantity")?;
+        if old.contains_key(&key) {
+            continue;
+        }
+        ensure!(
+            trade["TradingDay"] == session["TradingDay"]
+                && trade["ExchangeID"] == EXCHANGE
+                && same_ref(trade, reference)
+                && trade["OrderSysID"].as_str().map(str::trim) == Some(sys)
+                && trade["HedgeFlag"] == "1"
+                && trade["Direction"] == direction
+                && trade["OffsetFlag"] == offset,
+            "Unrelated or unproven commission fill; stop and inspect account"
+        );
+        let q = trade["Volume"]
+            .as_u64()
+            .filter(|q| *q > 0)
+            .context("Missing fill quantity")?;
         quantity = quantity.checked_add(q).context("Trade quantity overflow")?;
     }
     Ok(quantity)
 }
 
-#[cfg(all(test, feature = "simnow"))]
+#[cfg(test)]
 #[test]
 fn commission_inventory_preserves_observed_history() {
     let day = json!("20261211");
-    let position = |symbol, direction, date, qty, today, yd| json!({
-        "InstrumentID":symbol,"ExchangeID":"SHFE","TradingDay":day,
-        "PosiDirection":direction,"HedgeFlag":"1","PositionDate":date,
-        "Position":qty,"TodayPosition":today,"YdPosition":yd,
-        "LongFrozen":0,"ShortFrozen":0,"InvestUnitID":""
-    });
-    let before = vec![position("bu2701","2","2",1,0,1),
-        position("rb2701","2","2",2,0,2), position("hc2701","3","2",1,0,1)];
+    let position = |symbol, direction, date, qty, today, yd| {
+        json!({
+            "InstrumentID":symbol,"ExchangeID":"SHFE","TradingDay":day,
+            "PosiDirection":direction,"HedgeFlag":"1","PositionDate":date,
+            "Position":qty,"TodayPosition":today,"YdPosition":yd,
+            "LongFrozen":0,"ShortFrozen":0,"InvestUnitID":""
+        })
+    };
+    let before = vec![
+        position("bu2701", "2", "2", 1, 0, 1),
+        position("rb2701", "2", "2", 2, 0, 2),
+        position("hc2701", "3", "2", 1, 0, 1),
+    ];
     let (baseline, today) = commission_inventory(&before, &day).unwrap();
     assert_eq!(today, 0);
     let mut opened = before.clone();
-    opened.push(position("rb2701","2","1",2,2,0));
-    assert_eq!(commission_inventory(&opened,&day).unwrap(), (baseline.clone(),2));
+    opened.push(position("rb2701", "2", "1", 2, 2, 0));
+    assert_eq!(
+        commission_inventory(&opened, &day).unwrap(),
+        (baseline.clone(), 2)
+    );
     opened[3]["Position"] = json!(0);
     opened[3]["TodayPosition"] = json!(0);
-    assert_eq!(commission_inventory(&opened,&day).unwrap(), (baseline.clone(),0));
+    assert_eq!(
+        commission_inventory(&opened, &day).unwrap(),
+        (baseline.clone(), 0)
+    );
     opened[1]["Position"] = json!(1);
-    assert_ne!(commission_inventory(&opened,&day).unwrap().0, baseline);
+    assert_ne!(commission_inventory(&opened, &day).unwrap().0, baseline);
     opened[0]["LongFrozen"] = json!(1);
-    assert!(commission_inventory(&opened,&day).is_err());
+    assert!(commission_inventory(&opened, &day).is_err());
     let mut duplicate = before.clone();
     duplicate.push(before[0].clone());
-    assert!(commission_inventory(&duplicate,&day).is_err());
+    assert!(commission_inventory(&duplicate, &day).is_err());
 }
 
 fn price(quote: &Value, name: &str) -> Result<f64> {
@@ -1346,12 +1268,18 @@ fn real_fill(trades: &[Value], reference: &str, offset: &str) -> bool {
 // Diagnostic fields may differ across callbacks; collect them rather than
 // interrupting the bounded cleanup because the experiment found a difference.
 fn same_order_observation(left: &Value, right: &Value, identity_test: bool) -> bool {
-    if !identity_test { return left == right; }
+    if !identity_test {
+        return left == right;
+    }
     let mut left = left.clone();
     let mut right = right.clone();
     for key in ["OrderRefBytes", "OriginalRequestID"] {
-        if let Some(row) = left.as_object_mut() { row.remove(key); }
-        if let Some(row) = right.as_object_mut() { row.remove(key); }
+        if let Some(row) = left.as_object_mut() {
+            row.remove(key);
+        }
+        if let Some(row) = right.as_object_mut() {
+            row.remove(key);
+        }
     }
     left == right
 }
@@ -1359,7 +1287,6 @@ fn same_order_observation(left: &Value, right: &Value, identity_test: bool) -> b
 /// Selects the order experiment and its optional recovery resources.
 pub(super) struct Experiment<'a> {
     pub mode: &'a str,
-    pub crash_dir: Option<&'a Path>,
     pub replacement: Option<TraderConnection>,
 }
 
@@ -1372,7 +1299,10 @@ pub(super) fn run(
     submitted: &mut usize,
     experiment: Experiment<'_>,
 ) -> Result<()> {
-    let Experiment { mode, crash_dir, mut replacement } = experiment;
+    let Experiment {
+        mode,
+        mut replacement,
+    } = experiment;
     let next_ref = session["MaxOrderRef"]
         .as_str()
         .context("Missing MaxOrderRef")?
@@ -1384,20 +1314,18 @@ pub(super) fn run(
     };
     let ownership_bridge = mode == "--ownership-ordering-test"
         && env::var("CTP_OWNERSHIP_BRIDGE").as_deref() == Ok("1");
-    let bridge_commands = (matches!(mode, "--strategy-bridge-test" | "--strategy-bridge-restart")
-        || ownership_bridge)
-        .then(|| {
-            use std::io::BufRead;
-            let (tx, rx) = mpsc::sync_channel(2);
-            std::thread::spawn(move || {
-                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
+    let bridge_commands = (mode == "--strategy-bridge-test" || ownership_bridge).then(|| {
+        use std::io::BufRead;
+        let (tx, rx) = mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
                 }
-            });
-            rx
+            }
         });
+        rx
+    });
     let identity_request_ids = match env::var("CTP_IDENTITY_REQUEST_CASE") {
         Err(env::VarError::NotPresent) => [100_050, 100_070],
         Ok(case) if mode == "--order-identity-test" => match case.as_str() {
@@ -1422,38 +1350,33 @@ pub(super) fn run(
         next_ref,
         bridge_commands,
         bridge_failed: false,
-        crash_dir: crash_dir.map(Path::to_path_buf),
-        recovered_client: None,
-        #[cfg(feature = "simnow")]
+
         memo_test: mode == "--order-memo-test",
         identity_test: mode == "--order-identity-test",
         identity_request_ids,
     };
-    #[cfg(feature = "simnow")]
+
     if mode == "--m3-sample" {
         return m3_commission::m3_sample::run(&mut test);
     }
-    #[cfg(feature = "simnow")]
+
     if mode == "--m3-commission-test" {
         return m3_commission::run(&mut test);
     }
-    #[cfg(feature = "simnow")]
+
     if mode == "--m3-freeze-test" {
         return m3_commission::run_freeze(&mut test);
     }
-    #[cfg(feature = "simnow")]
+
     if matches!(mode, "--m3-mixed-seed" | "--m3-mixed-resume") {
         return m3_commission::run_mixed(&mut test, mode == "--m3-mixed-seed");
     }
-    #[cfg(feature = "simnow")]
-    if matches!(mode, "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish") {
+
+    if matches!(
+        mode,
+        "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish"
+    ) {
         return m3_commission::run_path(&mut test, mode);
-    }
-    if mode == "--strategy-bridge-restart" {
-        let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")
-            .map(PathBuf::from)
-            .context("Missing bounded restart directory")?;
-        return test.resume(&dir);
     }
     if matches!(mode, "--multi-rollover-open" | "--multi-rollover-resume") {
         return multi_rollover::run(
@@ -1465,9 +1388,6 @@ pub(super) fn run(
     if mode == "--multi-reserve-open" {
         return multi_rollover::open_reserves(&mut test, &rollover::directory()?);
     }
-    if mode == "--rollover-resume" {
-        return rollover::resume(&mut test, &rollover::directory()?);
-    }
     if mode == "--ownership-ordering-test" {
         return ownership_ordering::run(
             &mut test,
@@ -1476,31 +1396,22 @@ pub(super) fn run(
         );
     }
     if mode == "--partial-close-test" {
-        test.symbol = if cfg!(feature = "simnow") {
-            if env::var("CTP_SIMNOW_INSTRUMENT").as_deref() == Ok("rb2709") {
-                "rb2709"
-            } else {
-                "rb2704"
-            }
+        test.symbol = if env::var("CTP_SIMNOW_INSTRUMENT").as_deref() == Ok("rb2709") {
+            "rb2709"
         } else {
-            match env::var("CTP_TTS_INSTRUMENT").as_deref() {
-                Ok("rb2704") => "rb2704",
-                Ok("rb2709") => "rb2709",
-                _ => SYMBOL,
-            }
+            "rb2704"
         };
     }
     let scoped = test.symbol != SYMBOL;
     let (before, orders, _trades) = test.snapshot(40)?;
     if mode == "--commission-test" {
-        #[cfg(feature = "simnow")]
         {
             let (_, today) = commission_inventory(&before, &test.session["TradingDay"])?;
-            ensure!(today == 0 && orders.iter().all(terminal),
-                "Commission test requires zero target long today inventory and no active orders");
+            ensure!(
+                today == 0 && orders.iter().all(terminal),
+                "Commission test requires zero target long today inventory and no active orders"
+            );
         }
-        #[cfg(not(feature = "simnow"))]
-        bail!("Commission test is SimNow-only");
     } else {
         ensure!(
             today_long_for(&before, test.symbol, scoped)? == 0
@@ -1536,12 +1447,9 @@ pub(super) fn run(
         test.md.subscribe_market_data(&[test.symbol]) == 0,
         "Quote subscription request failed"
     );
-    #[cfg(feature = "simnow")]
+
     if mode == "--commission-test" {
         return test.commission_trial(&before, &_trades);
-    }
-    if mode == "--rollover-open" {
-        return rollover::open(&mut test, &rollover::directory()?);
     }
     if mode == "--yesterday-offset-control" {
         return test.yesterday_offset_control();
@@ -1572,55 +1480,17 @@ pub(super) fn run(
 
     let freeze_result = (|| -> Result<()> {
         let quote = test.quote()?;
-        let close_before_ack =
-            crash_dir.is_some() && env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() == Ok("1");
-        let limit = if close_before_ack {
-            let bid = price(&quote, "BidPrice1")?;
-            let limit =
-                price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |floor| (bid - 2.0).max(floor));
-            ensure!(limit <= bid, "Lower limit above best bid");
-            limit
-        } else {
-            let ask = price(&quote, "AskPrice1")?;
-            let limit = price(&quote, "UpperLimitPrice")
-                .map_or(ask + 30.0, |floor| (ask + 30.0).min(floor));
-            ensure!(limit > ask, "No valid resting sell price above best ask");
-            limit
-        };
-        let revision_before_send = test.collector.execution_epoch();
+        let ask = price(&quote, "AskPrice1")?;
+        let limit = price(&quote, "UpperLimitPrice")
+            .map_or(ask + 30.0, |ceiling| (ask + 30.0).min(ceiling));
+        ensure!(limit > ask, "No valid resting sell price above best ask");
         let close = test.submit(70, b'1' as i8, b'3' as i8, limit)?;
-        // After the outbound intent is fsynced, withhold broker ACK from the old Core.
-        if crash_dir.is_some() {
-            test.collector.bridge = false;
-        }
-        if close_before_ack && let Some(dir) = crash_dir {
-            let delta = test.collector.execution_epoch() - revision_before_send;
-            publish_checkpoint(
-                dir,
-                "broker-has-order.json",
-                &json!({
-                    "order_ref":close,"sdk_insert_return_code":0,"execution_callbacks_at_local_return":delta,
-                    "received_ns":now_ns().to_string(),
-                }),
-            )?;
-            test.bridge_commands = None;
-            await_checkpoint(dir, "controller-killed", Duration::from_secs(10));
-        }
         let observed = test.wait_order(&close, false);
-        let mut canceled_in_query = false;
         let check = (|| -> Result<()> {
             ensure!(
                 observed.as_ref().is_ok_and(|r| r["OrderStatus"] == "3"),
                 "No resting close acknowledged"
             );
-            if let Some(dir) = crash_dir {
-                test.bridge_commands = None;
-                publish_checkpoint(dir, "broker-has-order.json", &json!({"order_ref":close}))?;
-                ensure!(
-                    await_checkpoint(dir, "controller-killed", Duration::from_secs(10)),
-                    "Controller crash handshake timed out; cleaning up natively"
-                );
-            }
             let (position, orders, _) = test.snapshot(80)?;
             ensure!(
                 today_long(&position)? == 1
@@ -1629,14 +1499,9 @@ pub(super) fn run(
                         .any(|r| same_ref(r, &close) && r["OrderStatus"] == "3"),
                 "No observed active close with matching inventory"
             );
-            if mode != "--working-close-fill-retry"
-                && let Some(replacement) = replacement.take()
-            {
+            if let Some(replacement) = replacement.take() {
                 let original = observed.as_ref().expect("working order verified");
                 test.replace_trader(replacement)?;
-                if mode == "--working-close-query-retry" {
-                    return test.retry_after_cancel(original, &close, &mut canceled_in_query);
-                }
                 let (recovered_positions, recovered_orders, recovered_trades) =
                     test.snapshot(130)?;
                 let active: Vec<_> = recovered_orders
@@ -1647,28 +1512,15 @@ pub(super) fn run(
                     matches!(active.as_slice(), [row] if same_order_observation(row, original, test.identity_test)
                         && row["CombOffsetFlag"] == "3" && row["VolumeTotal"] == 1)
                         && today_long(&recovered_positions)? == 1
-                        && inventory_evidence(&recovered_positions) == inventory_evidence(&position)
+                        && inventory_evidence(&recovered_positions)
+                            == inventory_evidence(&position)
                         && recovered_trades.iter().all(|row| !same_ref(row, &close)),
                     "Replacement query could not reconcile original resting CloseToday"
                 );
-                if let Some(dir) = crash_dir {
-                    publish_checkpoint(
-                        dir,
-                        "fresh-query.json",
-                        &json!({
-                            "old_session":original["SessionID"],"new_login":test.session,
-                            "position":recovered_positions,"orders":recovered_orders,
-                        }),
-                    )?;
-                    ensure!(
-                        await_checkpoint(dir, "recovery-finished", Duration::from_secs(15)),
-                        "Recovery node did not finish before native cleanup deadline"
-                    );
-                }
             }
             Ok(())
         })();
-        if !canceled_in_query && !observed.as_ref().is_ok_and(terminal) {
+        if !observed.as_ref().is_ok_and(terminal) {
             let canceled = test.cancel(71, &close, observed.as_ref().ok())?;
             ensure!(
                 canceled["OrderStatus"] == "5",
@@ -1684,12 +1536,7 @@ pub(super) fn run(
         "An order remains active; refusing another submission"
     );
     if today_long(&after_cancel)? == 1 {
-        let flatten = if mode == "--working-close-fill-retry" && freeze_result.is_ok() {
-            test.replace_trader(replacement.context("Missing replacement Trader for fill test")?)?;
-            test.retry_after_fill()?
-        } else {
-            test.flatten()?
-        };
+        let flatten = test.flatten()?;
         let (finished, orders, trades) = test.snapshot(110)?;
         ensure!(
             today_long(&finished)? == 0
@@ -1703,8 +1550,6 @@ pub(super) fn run(
         !test.bridge_failed,
         "Strategy-command chain failed and native bounded cleanup ran"
     );
-    if crash_dir.is_none() {
-        println!("TTS one-lot open, resting CloseToday, cancel and flat cleanup verified");
-    }
+    println!("SimNow one-lot open, resting CloseToday, cancel and flat cleanup verified");
     Ok(())
 }
