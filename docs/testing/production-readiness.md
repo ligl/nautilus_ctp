@@ -36,5 +36,5 @@ CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: fa
 
 - [根驱动](../../tests/regression/run-project-validation.sh)明确将生产执行和缺少原生仓位身份的启动双向恢复列为两项 `BLOCKED`。现有采集、真实行情、历史研究、标准对账遗留范围、原始身份/费用缺口、非空发送、迟到回报安全回收、真实日切和长会话性能是九个独立的延期标记。代码路径或隔离用例成功不能将其改判。
 - [执行子驱动](../../tests/regression/run-execution-account-validation.sh)按每个 ABI 报九个已退役旧入口，共 18 次 `DEFERRED_STANDARD_RECONCILIATION`。标准流程对其中部分行为已有证据；不能将旧场景计为通过，也无需恢复旧业务账本。[逐项映射及边界](https://github.com/ligl/nautilus_ctp/blob/bc473eeaeefeaa74f0244020a194b413362616c0/docs/testing/production-readiness.md#L32-L46)。
-- 最近库专项与历史全量回归分开记录；最新双 SDK 历史并发已由 qcore 专项补验通过，真实市场经济事实和生产发送门禁仍待验。
+- 2026-12-27 当前提交 `33799d6` 的完整离线项目回归外层 14 项均通过，保留 9 项 DEFERRED 与 2 项 BLOCKED；双 ABI 历史并发、正常构建、标准成交和恢复均有本次证据。真实市场经济事实和生产发送门禁仍待验。
 - 先通过当前提交的离线回归，再按照[环境与授权约定](../development/test-environments.md)进行目标柜台验证、宿主联调和单独放行。真实或模拟前置连接、结算确认、实际报撤均不属于离线回归。

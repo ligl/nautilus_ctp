@@ -2,6 +2,22 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-27：完整离线项目回归
+
+验证提交 `33799d6c0fedc0fa3e9b188d7a204ed8cefe728c`，qcore、锁定 Nautilus a9acb694、默认精度 Debug。`CARGO_NET_OFFLINE=true RUSTFLAGS='-D warnings' CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 bash test.sh --full` 退出 0；工作区在整个运行期间保持干净，HEAD 一致。
+
+| 范围 | 实际结果 |
+| --- | --- |
+| 外层项目驱动 | 14/14 命令退出 0，0 失败，另有 9 项 DEFERRED、2 项 BLOCKED |
+| 无 SDK Rust 测试 | 75 通过、1 忽略 |
+| CTP / OpenCTP Rust 测试 | 各 583 通过、21 忽略（库、集成及文档统计） |
+| Execution/Account 子驱动 | 31 项命令通过，18 项旧协议 DEFERRED；两 ABI 全命令夹具各 72 个测试实例通过，另含启动范围、取消成交恢复、周期双向/零仓、Trader 断线及两进程持久化 |
+| MD Recovery 子驱动 | 11/11；双 ABI 登录超时、投影及 Live Recovery 通过 |
+| 历史并发和 Provider | 两 ABI 各自的历史并发、Provider 构建、生命周期、发现 8/8 |
+| Data Closeout | 3 项命令通过、5 项 DEFERRED；内部 Data Regression 27 项通过、10 项 DEFERRED；额外本地原生交付时延夹具通过 |
+
+证据目录 `test_data/local/evidence/validation/project.LDImbd`，根 `SHA256SUMS` 的 122 项全部校验通过。此次完整回归覆盖此前正常构建 Clone 缺失修复、私有成交缺费停发与标准重放、范围解耦和启动仓位差异，补齐当前提交的完整离线默认精度验证。此前被中止的 `project.0l6FVj` 保留为失败证据。Release、高精度及真实/模拟前置未验，本轮无实际交易或结算确认；生产发送、无仓位身份的双向启动、逐笔原始费用与跨会话身份等上线限制仍见[清单](production-readiness.md)。
+
 ## 2026-12-27：原生覆盖快照正常构建补验
 
 `ffc863a` 启动 `bash test.sh --full`，布局、无 SDK（75 通过、1 忽略）及 A/B verifier 通过；Execution/Account 的 CTP 非测试库构建退出 101，`ExecutionCoverage` 新增 Clone 依赖测试专用的 `PositionSnapshot: Clone`（E0277）。中止该轮（130），其余未完成路径不计为通过。原始证据 `test_data/local/evidence/validation/project.0l6FVj`。
