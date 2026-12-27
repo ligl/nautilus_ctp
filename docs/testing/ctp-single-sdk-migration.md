@@ -56,3 +56,31 @@
 - 影响根 Cargo.toml/Cargo.lock/README、Data Cargo.toml/README/src/lib.rs、Node Cargo.toml/README/src/{lib.rs,main.rs,backtest/experiment/input.rs}/tests/{ctp_warmup.rs,ctp_live_fixture.py}、Prism Cargo.toml/README/src/{live.rs,live/session.rs,native/live_page.rs,native/setup.rs,native/tests.rs,tick.rs}/tests/{ctp_tick_replay.rs,tick_backtest.rs}、docs/validation/README.md 的现行命令。历史记录不改写。
 - Node 的 ctp_live_fixture.py 已有不一致的旧 Adapter pin 341d00a，且依赖旧故障注入脚本名和 resolve_headers(family)；升级须从真实锁定 revision 取得固定脚本并迁移导入、函数签名，保留成功、部分覆盖和超时用例。官方 CtpFrontConfig.production_mode 是下游公共接口，保留。
 - Struxis Debugger 通过本地 Capitus 间接锁定旧 Adapter，无直接第三方 SDK feature；需在 Capitus 升级后核对锁和实际依赖图的版本一致性。未动下游，也未宣称新 Adapter 已获 Capitus 集成验收。
+
+## 2026-12-27 实际验收与复现
+
+实际结果与明确未验项见 [单 SDK 收敛验证](trader-checkpoint.md#ctp-single-sdk-validation)。基于 `614b3c19` 的收敛实施为本地验证提交 `0e2145b`，实施检查后仅加入格式化新增测试、能力说明和严格静态诊断所需的机械清理；核心执行、原生 ABI、行情语义及依赖 pin 不变。完整 offline 驱动唯一非零项为云端 UnixDatagram 权限限制；不可把它、历史 TTS 的跨日结果或延期项计作原厂通过。
+
+运行的主要验收入口（在根目录，锁定依赖已经 fetch；全部为离线本地验证）：
+
+```bash
+bash test.sh --full
+cargo test --locked --offline --release --no-default-features --features ctp
+cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-features --features nautilus-ctp/md-store
+cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-features --features nautilus-ctp/ctp,nautilus-ctp/md-store,ctp-md-store/ctp
+cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-features --features nautilus-ctp/ctp,nautilus-ctp/md-store,nautilus-ctp/high-precision,ctp-md-store/ctp,ctp-md-store/high-precision
+cargo test --locked --offline -p ctp-md-store --no-default-features --features high-precision
+cargo run --locked --offline -p nautilus-ctp-market-replay --features high-precision -- ctp-bar-paired
+cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml
+cargo clippy --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --offline --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
+python3 tests/regression/run-m5-baseline.py --repeats 3 --cpu CPU
+python3 tests/regression/run-hotpath-alloc.py --repeats 3 --cpu CPU
+```
+
+以上性能驱动的 CPU 参数替换为实际可用的同一个核；旧基线用旧驱动的 `--family ctp`，同机、同 allocator、同 workload、同 pin。补充交替 AB/BA 五轮直接运行已编译的 Release 测试程序，避免 Cargo 编译干扰；原证据定义 32 个时延测量组、46 个分配 key。Release 三项 soak 分别直接执行已编译的同一 CTP libtest 的 `data::tests::{soak_data_projection_state,soak_ctp_bar_projection_state,soak_data_subscription_lifecycle}`（`--exact --ignored --nocapture --test-threads=1`），不与性能计时重叠。
+
+工程复杂度：原厂 ABI 工厂分支由两组变为一组；删除仅兼容 SDK 所需的回调静默启发式等待与分支，保留 release 资源所有权和原厂生产模式。独立 Capture 的 Rust 文件由 23 个减少到 17 个，9,577 行减少到 7,287 行（约 -23.9%，含相关格式整理）；3 套 SDK feature、3 个可执行入口收敛为固定官方 SDK 的一个入口。默认驱动删除重复 ABI 执行，不删独立有效的场景；新增日期库存及迁入 collector race 用例。完整修改/删除清单可从基线和交付提交的 Git diff 获得。
+
+补验所需真实环境仍只有实际需要的官方前置、实际交易日、账户及原始经济事实；当前未访问任何外部柜台、未使用真实账户报撤单或确认结算。

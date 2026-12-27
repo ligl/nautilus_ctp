@@ -6,7 +6,6 @@ publish = false
 
 [features]
 high-precision = ["nautilus-model/high-precision"]
-session-backtest = ["dep:nautilus-backtest", "dep:nautilus-execution"]
 
 [dependencies]
 anyhow = "1"
@@ -18,11 +17,9 @@ bytes = "1.12.1"
 ustr = "1.1.0"
 jiff = { version = "0.2.42", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
-nautilus-backtest = { workspace = true, optional = true }
 nautilus-common = { workspace = true }
 nautilus-core = { workspace = true }
 nautilus-data = { workspace = true }
-nautilus-execution = { workspace = true, optional = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-trading = { workspace = true }

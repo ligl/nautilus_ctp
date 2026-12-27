@@ -75,10 +75,14 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 - Rust 1.100.1（Edition 2024，与锁定 Nautilus 版本一致）。
 - Native 构建需要 C/C++ 编译工具；ctp2rs 0.2.0 使用纯 Rust 绑定生成。真实连接需要与锁定原厂 ABI 匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
 
-| Cargo feature | SDK | ABI |
+| 根 Adapter 构建方式 | 可用能力 | 不包含的能力 |
 | --- | --- | --- |
-| `ctp`（默认） | 原厂 CTP | 6.7.13 |
-| `--no-default-features` | 无原生 SDK | — |
+| `--no-default-features` | 交易日历及窗口规划、合约身份解析、纯平仓额度分配、CtpTick/CtpBar 领域记录、JSON 与标准 Bar 转换、宿主预热/历史源接口 | 原生 CTP 会话、实时订阅、Provider/Trader、Adapter Replay、Catalog Store |
+| `--no-default-features --features md-store` | 上述能力；读取已持久化的标准 Bar、CtpBar、已记录的 CtpTick 快照及元数据；以低层 Recording 接口写入宿主提供的事实、本地存储恢复 | 原生 SDK 回调解码、连接柜台、Native Replay、原生行情录制、报撤单、record/reconcile/aggregate CLI 执行 |
+| 默认 `ctp` | 公共能力；官方 CTP ABI、原生行情订阅及聚合、Provider、只读 Trader、Adapter Replay，支持宿主提供历史源 | 内建 StoreHistory、Catalog 持久化及独立录制/对账/聚合工具 |
+| `--features md-store`（默认 ctp + md-store） | 公共、原生及存储能力；内建 Catalog 历史源、受控随录、独立 record/reconcile/aggregate | 不自动获得真实柜台连接、确认结算、报撤单权限 |
+
+无 SDK 模式并非另一套 SDK 实现。它允许宿主消费已有数据研究和回测，例如将 CtpBar 转换为 Nautilus 回测输入；这不同于 Adapter 自身对原生快照的逐 Tick Replay。启用 md-store 后，`Store::bars` / `Store::ctp_bars` 按 ts_event 选窗口、按 available_at（ts_init）限制可见性；`Store::snapshots` 按记录的接收时间（ts_init）读取快照，保留接收序号，不保证原始行情覆盖完整。独立 `arrow` feature 还可只使用 CtpBar Arrow/Catalog codec 和查询，不启用 Store/Recording 或 SDK。
 
 `high-precision` 与 SDK feature 独立，默认关闭。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
 

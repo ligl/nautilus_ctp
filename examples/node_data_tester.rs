@@ -345,11 +345,11 @@ mod native {
                 raw.last_price,
                 raw.exchange_timestamp.map(|ts| ts.as_u64())
             );
-            if env::var("CTP_TEST_SOAK_RECEIPTS").as_deref() == Ok("1") {
-                if let Some(event) = raw.exchange_timestamp {
-                    println!("CTP probe receipt raw {} event_ns={} init_ns={}",
-                             raw.instrument_id, event.as_u64(), raw.ts_init.as_u64());
-                }
+            if env::var("CTP_TEST_SOAK_RECEIPTS").as_deref() == Ok("1")
+                && let Some(event) = raw.exchange_timestamp
+            {
+                println!("CTP probe receipt raw {} event_ns={} init_ns={}",
+                         raw.instrument_id, event.as_u64(), raw.ts_init.as_u64());
             }
             *self.raw_received.borrow_mut() = true;
             self.stop_after_expected_data();

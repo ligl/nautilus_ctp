@@ -97,8 +97,7 @@ fn aggregate(trades: &[TradeTick], tick_step: usize, volume_step: usize, value_s
         volume.handle_trade(t);
         value.handle_trade(t);
     }
-    let result=(ticks.borrow().clone(),volumes.borrow().clone(),values.borrow().clone());
-    result
+    (ticks.borrow().clone(), volumes.borrow().clone(), values.borrow().clone())
 }
 fn shape(bars:&[Bar], expected:[i64;5])->bool {
     bars.len()==1 && [

@@ -204,7 +204,7 @@ pub fn run(paired: bool, from_driver: bool) -> Result<()> {
             .flat_map(CtpBar::into_backtest_data)
             .collect()
     } else {
-        [current.clone(), future]
+        [current, future]
             .into_iter()
             .map(|bar| {
                 let [_, extension] = bar.into_backtest_data();

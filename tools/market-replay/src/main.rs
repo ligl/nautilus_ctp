@@ -78,7 +78,7 @@ impl DataActor for Recorder {
                 "CtpBar must follow its standard projection for {}",
                 bar.bar_type,
             );
-            extensions.borrow_mut().push(bar.clone());
+            extensions.borrow_mut().push(*bar);
         }
         Ok(())
     }

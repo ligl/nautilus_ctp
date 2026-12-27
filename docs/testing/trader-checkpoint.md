@@ -6,6 +6,44 @@
 
 当前工程仅支持官方 CTP。见[迁移场景覆盖与证据边界](ctp-single-sdk-migration.md)。以下按各次实际执行的旧提交保留双 SDK、TTS、LocalCTP 及其他历史结果；这些不是当前单 SDK 版本的通过数。
 
+<a id="ctp-single-sdk-validation"></a>
+
+## 2026-12-27：官方 CTP 单 SDK 收敛验证
+
+源基线 `614b3c19ae28e87b32ab8fd5610d5f038002d9ab`（含新增未决提交恢复），收敛实施本地提交 `0e2145b5dce60c3780d2012e02f3649c88dca333`。Rust 1.100.1，Linux x86_64 云端，锁定 Nautilus a9acb694 / ctp2rs c116be68；同一原厂 6.7.13 头文件。Release 为优化构建，Debug 验收关闭 debug 信息与增量依赖图以控制云端磁盘；编译警告作为错误。历史 TTS、LocalCTP 和 OpenCTP 证据仅属于原执行提交，不继承为原厂通过。
+
+| 独立验证 | 实际结果 |
+| --- | --- |
+| 原厂 CTP 常规精度 Debug / Release，各自根包测试 | 各 583 通过、0 失败、22 忽略；忽略的原生 fixture/性能路径由独立驱动选择，未运行项不计通过。 |
+| 无 SDK | 75 通过、0 失败、1 忽略。 |
+| 无 SDK + md-store，根包及存储工具 | 84 通过、0 失败、2 忽略；独立高精度存储工具 2 通过、0 失败、1 忽略。 |
+| CTP + md-store，根包及存储工具 | 默认精度与 high-precision 各 605 通过、0 失败、25 忽略。 |
+| 独立 ctp-capture 工作区 | 24 通过、0 失败、0 忽略；含原先仅 TTS 启用的 ingress/query race 单测；严格 Clippy 通过。 |
+| 原厂 SDK 版本/ABI | 两动态库 SHA-256 与 SimNow 模板一致，实际 GetApiVersion 均为 `v6.7.13_20260225 14:16:30.12079`；官方工厂 MD 四参/Trader 二参导出；真实 library hash 检查 + Create + RegisterSpi + 本地隔离 TCP Init/Release 通过。无柜台协议回复、登录、订单或结算。 |
+| 完整 offline driver `bash test.sh --full` | 外层 10 项执行：9 EXIT_0、1 EXIT_1；另 9 DEFERRED、2 BLOCKED。唯一失败为历史并发夹具的云端 UnixDatagram socket EPERM；单独最小 socket 创建也 EPERM，隔离补验仍拒绝。未跳过、未改夹具断言，不计通过。 |
+| Execution/Account | 17 项命令 EXIT_0，包括 72 个全命令 native 实例、两份日期库存原厂 ABI 查询快照（16 种今昨仓/方向组合与双合约冻结释放）、启动/迟到成交、周期对账、Trader 查询，以及 6 个 Redis 两进程恢复组（含两个未决提交场景和 raw ID 复用）；9 个已退役历史协议场景仍 DEFERRED。 |
+| MD Recovery / Provider | MD 子驱动 6/6 EXIT_0，登录超时、投影、Live Recovery、两轮实际本地交付时序夹具均通过；Provider build/lifecycle/discovery 3/3 EXIT_0。Python MD verifier 20/20。历史并发的本机 socket 限制见上述。 |
+| Data Closeout | 3/3 EXIT_0（另 5 DEFERRED）；内部 Data Regression 24/24 EXIT_0、10 DEFERRED，保留标准消费者、Market Replay、同一 Catalog Bar/CtpBar、JSON、原生 projection 和高精度配对 CtpBar 回放（实际模拟成交 1）。 |
+| Release 日历与 Soak | 日历性能测试 1/1；两项标准/扩展行情 soak 各 864,240 帧、跨 20 个交易日，max_pending_per_series=2；订阅生命周期 240 轮、960 帧、14 次模拟会话中断，max_pending_per_series=1，三项均通过。 |
+| 热路径分配 | 官方 CTP 46 个 workload key，各 3 轮；基线/候选所有 median_per_op 与 max_per_op_average 十个字段完全相同，6 个零分配约束保留。不是 SDK 或所有线程的内存测量。 |
+| M5 Release 同机对照 | 首轮同 CPU pin、3 轮完整契约测量通过但编译负载期间尾部波动明显。再次在无并发构建的同机 CPU0 交替执行两个已编译 Release 二进制（AB/BA，5 轮；28 个 execution + 4 个 Data profile），跨 32 组的 p50/p95/p99 相对变化的中位数分别 -0.81%/-1.50%/-0.78%；p50 最大上升 2.3%、p95 最大 5.0%，个别 p99（report_fill/4096）+21.2% 但两侧五轮观测范围重叠（2461–32456 ns / 2132–3350 ns）。4 个 Data 吞吐量变化 -4.6% 至 +5.1%。未观察到系统性退化；不能承诺目标实盘尾延迟。 |
+| 静态检查及整理 | 根包原厂全目标严格 check；workspace all-targets/all-features Clippy `-D warnings` 经修复 4 个旧 probe/示例机械 lint、移除未被任何源码或命令使用的私有 semantic-probe session-backtest feature 及两项本地锁定依赖后退出 0、无诊断；最终实际核心消费者、配对/全部投影 Replay、instrument_capture 3/3、日期库存 2/2 复测通过。没有版本升级或 warning 抑制。全仓 rustfmt 的既有格式漂移仍存在（源基线 2224 个差异块，候选 2222，无文件新增格式漂移）；新增测试范围及修改的采集工具 Rustfmt 检查完成，避免混入全仓无关格式重排。 |
+| 下游 | Capitus 仍固定旧 Adapter 12cb1bcc，本次未修改 Capitus 或 Debugger。升版前单独处理 feature 转发、fixture 入口及锁文件。 |
+
+原厂库校验 SHA-256：MD `204ad48dd082b2282422c5826b3d006d7e865833ae91556d6cf7c6aea8c56a18`；Trader `8f919d0f75f407b0d7960358acee5f55864744be589f16cb545a91ab8cb80403`。所有离线验证只用本地夹具、记录和历史输入；正式柜台生产发送仍阻塞，SimNow 实际日切、结算、费用及工作单跨日身份均待独立授权与证据。
+
+### 独立补验命令
+
+在 qcore 的仓库根目录与已安装锁定官方头文件环境下，只有历史/实时并发的原函数路径因云端限制待验；保留严格测试原样：
+
+```bash
+unset CTP_API_INCLUDE_DIR
+CARGO_NET_OFFLINE=true RUSTFLAGS="-Dwarnings" CARGO_BUILD_JOBS=2 \
+  python3 tests/regression/run-native-command-fixture.py --md-history-overlap
+```
+
+如需整体复跑，执行 `bash test.sh --full`；独立精度/存储、Release、SDK smoke 与性能对照按 [迁移验收及证据](ctp-single-sdk-migration.md) 的对应入口验证。当前 **不能宣称完整工程门禁全部 PASS**：上面的 UnixDatagram 环境补验、既有全仓格式漂移以及线上/生产门槛明确保留。
+
 <a id="2026-12-27完整离线项目回归"></a>
 
 ## 2026-12-27：完整离线项目回归（迁移前）
