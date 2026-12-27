@@ -171,7 +171,7 @@ pub(crate) struct TradeSnapshot {
     pub trading_day: String,
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(crate) struct PositionSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,

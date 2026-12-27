@@ -2,6 +2,12 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-27：原生覆盖快照正常构建补验
+
+`ffc863a` 启动 `bash test.sh --full`，布局、无 SDK（75 通过、1 忽略）及 A/B verifier 通过；Execution/Account 的 CTP 非测试库构建退出 101，`ExecutionCoverage` 新增 Clone 依赖测试专用的 `PositionSnapshot: Clone`（E0277）。中止该轮（130），其余未完成路径不计为通过。原始证据 `test_data/local/evidence/validation/project.0l6FVj`。
+
+`PositionSnapshot` 的 Clone derive 改为正常构建可用，源码 diff SHA-256 `edc33725224e33a618098d7bb841c8d677ea8a2f816f2ff0457a69d07cc5c7c0`。`cargo build --locked --offline --no-default-features --features <family> --lib` 分别在 CTP、OpenCTP 退出 0（qcore、Debug，`RUSTFLAGS=-D warnings`）。日志见 `test_data/local/evidence/validation/native-coverage-build.lSBqRf`，SHA256SUMS 全部通过。保留原生快照字段、报告范围和会话验证逻辑，完整回归待重新运行。
+
 ## 2026-12-27：私有成交费用失败及标准恢复
 
 基线 `9f55338`；验证源码及测试 diff SHA-256 `680ec847d798dcf8fa2bfccb98e61dd11a371ef38c1dc566947f4760512a3b59`。qcore、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。
