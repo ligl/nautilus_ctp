@@ -1,7 +1,6 @@
 //! Apply CTP bar aggregation policy to compiled planned trading phases.
 
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "ctp")]
 use jiff::civil::Date;
 
 use crate::calendar::{TradingPhase, TradingSession};
@@ -12,7 +11,6 @@ pub(crate) const MINUTE: u64 = 60 * SECOND;
 pub(crate) struct BarSession {
     pub start: u64,
     pub end: u64,
-    #[cfg(feature = "ctp")]
     pub trading_day: Date,
 }
 
@@ -24,11 +22,9 @@ pub(crate) struct BarDayPlan {
 struct BarSegment {
     session: BarSession,
     offset: u64,
-    #[cfg(feature = "ctp")]
     opening_auction: bool,
 }
 
-#[cfg(feature = "ctp")]
 #[derive(Clone, Copy)]
 pub(crate) struct BarWindow {
     pub start: u64,
@@ -80,17 +76,15 @@ impl BarDayPlan {
             let session = BarSession {
                 start: phase.start.as_u64(),
                 end: phase.end.as_u64(),
-                #[cfg(feature = "ctp")]
                 trading_day: phase.trading_day,
             };
             ensure!(session.start < session.end, "empty continuous phase");
-            #[cfg(feature = "ctp")]
             let opening_auction = _index.checked_sub(1)
                 .and_then(|previous| sessions.get(previous))
                 .is_some_and(|previous| previous.phase == TradingPhase::AuctionMatching
                     && previous.end == phase.start
                     && previous.trading_day == phase.trading_day);
-            segments.push(BarSegment { session, offset: duration, #[cfg(feature = "ctp")] opening_auction });
+            segments.push(BarSegment { session, offset: duration, opening_auction });
             duration = duration.checked_add(session.end - session.start)
                 .context("CTP trading day duration overflows")?;
         }
@@ -98,7 +92,6 @@ impl BarDayPlan {
         Ok(Self { segments, duration })
     }
 
-    #[cfg(feature = "ctp")]
     pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(BarSession, bool)> {
         let (start, auction) = match phase.phase {
             TradingPhase::Continuous => (phase.start, false),
@@ -112,26 +105,22 @@ impl BarDayPlan {
             .map(|session| (session, auction))
     }
 
-    #[cfg(feature = "ctp")]
     pub fn adjacent(&self, previous: BarSession, current: BarSession) -> bool {
         self.segments
             .windows(2)
             .any(|pair| pair[0].session == previous && pair[1].session == current)
     }
 
-    #[cfg(feature = "ctp")]
     pub fn has_opening_auction(&self, session: BarSession) -> bool {
         self.segments.iter().any(|segment| segment.session == session && segment.opening_auction)
     }
 
-    #[cfg(feature = "ctp")]
     pub fn is_first(&self, session: BarSession) -> bool {
         self.segments
             .first()
             .is_some_and(|first| first.session == session)
     }
 
-    #[cfg(feature = "ctp")]
     pub fn window(&self, session: BarSession, timestamp: u64, width: u64) -> Option<BarWindow> {
         if width == 0 || !(session.start..=session.end).contains(&timestamp) {
             return None;

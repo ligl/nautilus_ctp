@@ -183,7 +183,7 @@ fn invalid_range_late_cutoff_and_mismatched_data_identity_are_rejected() {
     assert_eq!(gate.bar_types(), [k]);
 }
 
-#[cfg(all(feature = "md-store", feature = "ctp"))]
+#[cfg(feature = "md-store")]
 #[path = "core.rs"]
 mod core_delivery;
 

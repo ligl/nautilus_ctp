@@ -10,6 +10,7 @@ import shutil
 import statistics
 import subprocess
 import tempfile
+import tomllib
 
 from allocator_evidence import test_allocator_evidence
 
@@ -162,6 +163,25 @@ def run_logged(command, cwd, env, path):
                        stderr=subprocess.STDOUT, check=True)
 
 
+def ordinary_ctp_features(worktree):
+    """Read the default official SDK build contract of this measured revision."""
+    manifest = tomllib.loads((worktree / "Cargo.toml").read_text())
+    features = manifest.get("features", {})
+    dependency = manifest.get("dependencies", {}).get("ctp2rs", {})
+    # Historical baselines used a single default official CTP feature.
+    if features.get("default") == ["ctp"] and "ctp" in features:
+        if "ctp2rs/ctp_v6_7_13" in features["ctp"]:
+            return ["ctp", "default"]
+    # The current adapter always builds the official binding; no optional
+    # SDK switch, allocator instrumentation, precision or Store features.
+    if ("ctp" not in features and features.get("default", []) == []
+            and dependency.get("optional", False) is False
+            and dependency.get("default-features") is False
+            and set(dependency.get("features", [])) == {"v1alpha1", "ctp_v6_7_13"}):
+        return ["default"] if "default" in features else []
+    raise ValueError("Manifest does not declare an ordinary official CTP build")
+
+
 def select_fresh_binary(log, worktree, target):
     candidates = []
     for line in log.splitlines():
@@ -176,7 +196,7 @@ def select_fresh_binary(log, worktree, target):
     row = candidates[0]
     if row.get("fresh") is not False:
         raise ValueError("Adapter test artifact was reused rather than compiled")
-    if sorted(row.get("features", [])) != ["ctp", "default"]:
+    if sorted(row.get("features", [])) != ordinary_ctp_features(worktree):
         raise ValueError("Artifact does not use the ordinary default CTP features")
     if Path(row["manifest_path"]).resolve() != (worktree / "Cargo.toml").resolve():
         raise ValueError("Artifact manifest does not match requested worktree")
@@ -302,8 +322,10 @@ def main():
                 (paths["candidate"] / "Cargo.toml").read_text()),
             "benchmark": benchmark_contract(
                 benchmark_body(paths["baseline"]), benchmark_body(paths["candidate"])),
-            "features": ["ctp", "default"],
+            "features": ordinary_ctp_features(paths["candidate"]),
         }
+        if ordinary_ctp_features(paths["baseline"]) != ordinary_ctp_features(paths["candidate"]):
+            raise ValueError("Default feature contract mismatch; not an isolated A/B")
         (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
         for label, path in paths.items():
             target = scratch_root / label

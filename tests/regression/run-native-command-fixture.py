@@ -55,7 +55,7 @@ def resolve_headers(override=None):
 def run_read_only_example(env, directory, library):
     """Run the public example against the same isolated MD and Trader SDK."""
     build = subprocess.run(
-        ["cargo", "build", "--locked", "--offline", "--no-default-features", "--features", "ctp,md-store",
+        ["cargo", "build", "--locked", "--offline", "--features", "md-store",
          "--example", "ctp_livenode", "--message-format=json-render-diagnostics"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
     )
@@ -66,8 +66,7 @@ def run_read_only_example(env, directory, library):
     )
 
     test_build = subprocess.run(
-        ["cargo", "test", "--locked", "--offline", "--no-default-features", "--features",
-         "ctp,md-store", "--example", "ctp_livenode", "--no-run", "--message-format=json"],
+        ["cargo", "test", "--locked", "--offline", "--features", "md-store", "--example", "ctp_livenode", "--no-run", "--message-format=json"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True,
     )
     seed_executable = next(
@@ -305,8 +304,7 @@ def run_persistence(args, env, directory, recovery_scenario):
             # Keep it in the captured child output; test.sh filters the console.
             child_env = dict(env, NAUTILUS_LOG="stdout=Info;is_colored=false") if public else env
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                 "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
@@ -442,8 +440,7 @@ def main():
                                  CTP_FIXTURE_LOGIN_DAY=day,
                                  CTP_FIXTURE_SEND_SCENARIO="dated-inventory")
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                     "--features", "ctp", "--lib",
+                    ["cargo", "test", "--locked", "--offline", "--lib",
                      "execution::tests::native_protocol::native_dated_inventory_projection",
                      "--", "--ignored", "--exact", "--nocapture"],
                     cwd=ROOT, env=child_env, stdout=subprocess.PIPE,
@@ -469,8 +466,7 @@ def main():
             if args.periodic_zero_position:
                 child_env["CTP_FIXTURE_PERIODIC_OPENED"] = str(Path(directory) / "positions-opened")
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                 "--features", "ctp", "--lib",
+                ["cargo", "test", "--locked", "--offline", "--lib",
                  "execution::tests::standard_execution::native_periodic_canceled_fill_recovery",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=child_env,
@@ -498,8 +494,7 @@ def main():
                 if case != "missing-fee":
                     child_env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                     "--features", "ctp", "--lib",
+                    ["cargo", "test", "--locked", "--offline", "--lib",
                      "execution::tests::native_canceled_fill_query_recovery",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
@@ -516,8 +511,7 @@ def main():
             return
         if args.md_history_overlap:
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                 "--features", "ctp,md-store", "--lib",
+                ["cargo", "test", "--locked", "--offline", "--features", "md-store", "--lib",
                  "data::tests::ctp_bar_core::live_history_overlap::native_two_contracts_during_history_requests",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=dict(env, CTP_FIXTURE_MD_HISTORY_DIR=directory),
@@ -538,8 +532,7 @@ def main():
                 if case != "missing-fee":
                     child_env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--offline", "--no-default-features",
-                     "--features", "ctp", "--lib",
+                    ["cargo", "test", "--locked", "--offline", "--lib",
                      "execution::tests::standard_execution::native_live_node_orders",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -568,8 +561,7 @@ def main():
                 if not isolated:
                     child_env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                    ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, check=False,
@@ -597,8 +589,7 @@ def main():
             for scenario in ("r4-prior-active-observe", "r4-prior-active-conflict"):
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario)
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                    ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, check=False,
@@ -641,8 +632,7 @@ def main():
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                  CTP_FIXTURE_PENDING_ORDER_FILE=str(marker))
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                    ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, check=False,
@@ -676,8 +666,7 @@ def main():
                 if recovery:
                     child_env["CTP_FIXTURE_REPORT_CONTINUITY"] = "live-node"
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                    ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, check=False,
@@ -722,8 +711,7 @@ def main():
                                  CTP_FIXTURE_RUNTIME_ORDER_FILE=str(marker),
                                  CTP_FIXTURE_REPORT_CONTINUITY=scenario)
                 result = subprocess.run(
-                    ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                     "--lib", "execution::tests::native_report_timeout_continuity",
+                    ["cargo", "test", "--locked", "--lib", "execution::tests::native_report_timeout_continuity",
                      "--", "--exact", "--ignored", "--nocapture"],
                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
                 )
@@ -755,8 +743,7 @@ def main():
                              CTP_FIXTURE_FEE_MODE="settlement-rates",
                              CTP_FIXTURE_LOGIN_DAY=time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600)))
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                 "--lib", "execution::tests::native_report_receipt_private_fill",
+                ["cargo", "test", "--locked", "--lib", "execution::tests::native_report_receipt_private_fill",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
@@ -792,8 +779,7 @@ def main():
                 lifecycle_env["CTP_FIXTURE_LIFECYCLE_NEXT_DAY"] = "1"
                 lifecycle_env["CTP_FIXTURE_IDLE_ACCOUNT_FILE"] = str(Path(directory) / "idle-account-next")
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                 "--lib", "execution::tests::native_trader_lifecycle_generation",
+                ["cargo", "test", "--locked", "--lib", "execution::tests::native_trader_lifecycle_generation",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=lifecycle_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
             )
@@ -826,8 +812,7 @@ def main():
                          "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                 "--lib", "execution::tests::native_protocol::native_fixture_protocol",
+                ["cargo", "test", "--locked", "--lib", "execution::tests::native_protocol::native_fixture_protocol",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
@@ -888,8 +873,7 @@ def main():
             # Keep it in the captured child output; test.sh filters the console.
             child_env = dict(env, NAUTILUS_LOG="stdout=Info;is_colored=false") if scenario in ("public-rates", "public-mass") else env
             result = subprocess.run(
-                ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp",
-                 "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                ["cargo", "test", "--locked", "--lib", "execution::tests::standard_execution::native_live_node_orders",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,

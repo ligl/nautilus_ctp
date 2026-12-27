@@ -29,7 +29,7 @@ def main():
     if args.exchange:
         env["CTP_DISCOVERY_EXCHANGE"] = args.exchange
     # Only test-only instrument discovery opens a native session.
-    cmd = ["cargo", "test", "--locked", "--no-default-features", "--features", "ctp", "--lib"]
+    cmd = ["cargo", "test", "--locked", "--lib"]
     test = "instrument_provider_discovery_native_probe" if args.provider else "instrument_discovery_native_probe"
     cmd += [f"ctp_api::trader::tests::{test}",
             "--", "--ignored", "--exact", "--nocapture"]

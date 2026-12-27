@@ -23,7 +23,7 @@
 
 源码提交 [`9aacd66b`](https://github.com/ligl/nautilus_ctp/commit/9aacd66bdba394198ebbb099cf4c7b99e7fdecbf) 将生产日历的 Bar 计划提取为不依赖 SDK 的公共历史入口。回归覆盖同一业务日的分钟和日线计划、夜盘与交易间隔；CTP/OpenCTP 各 531 项库测试通过、21 项原定忽略。下游 Capitus 用实际临时 Parquet 的 1m / 1d CtpBar 验证窗口、数据可见性、OI 及 SQLite v2 输出；这不是完整交易日的真实市场采集证明。
 
-无 SDK 读取与计划窗口的契约、客户端 `StoreHistory` 的区别及容量边界见[存储设计](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口)，下游验证对应提交见[总检查点](trader-checkpoint.md#最近离线专项回归2026-12-24)。
+离线读取与计划窗口的当前契约、客户端 `StoreHistory` 的区别及容量边界见[存储设计](../design/ctp-md-store.md#离线历史读取与计划窗口)，下游验证对应提交见[总检查点](trader-checkpoint.md#最近离线专项回归2026-12-24)。
 
 ## CtpBar 离线实施与验收
 
@@ -134,7 +134,7 @@ export CARGO_NET_OFFLINE=true
 bash test.sh --full
 # 独立仓库读写与历史用例，不连接柜台：
 cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml
-cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features
+cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --features high-precision
 ```
 
 独立 crate 的普通测试不会直接运行标为 `ignored` 的真实 LiveNode + 本地 SDK 夹具用例；该项需要单独搭建并执行，不计入普通 Cargo 结果。

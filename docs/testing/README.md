@@ -7,11 +7,11 @@ export CARGO_NET_OFFLINE=true
 bash test.sh --full
 ```
 
-只测一类改动时，`bash test.sh --lib` 测默认原厂 CTP；`bash test.sh --no-default-features` 测不依赖 SDK 的模块。需要无 SDK Catalog 时使用 `cargo test --locked --offline --no-default-features --features md-store --lib`；不启用 `md-store` 的无 SDK 普通测试不覆盖 Parquet 录制/历史读写。这些均不是全量回归。生产与仿真前置不在默认测试范围，真实连接、结算确认和报撤需单独授权。
+只测一类改动时，`bash test.sh --lib` 测默认原厂 CTP；需单独检查 Calendar 或其他公共模块时使用 Cargo test 的测试目标/名称过滤。需要 Catalog 时使用 `cargo test --locked --offline --features md-store --lib`，高精度使用 `--features md-store,high-precision`；未启用 `md-store` 的普通测试不覆盖 Parquet 录制/历史读写。SDK 绑定始终编译，离线测试无需加载真实 SDK 动态库。这些均不是全量回归。生产与仿真前置不在默认测试范围，真实连接、结算确认和报撤需单独授权。
 
 | 要验证什么 | 入口和边界 |
 | --- | --- |
-| 全仓 Debug | [根入口](../../test.sh)构建官方 CTP ABI 及无 SDK 模式。[总驱动](../../tests/regression/run-project-validation.sh)自动定位锁定的 CTP 6.7.13 头文件；如指定 `HEADERS_CTP`，必须提供相应官方 ABI。无需真实 SDK 动态库或柜台账户。 |
+| 全仓 Debug | [根入口](../../test.sh)构建官方 CTP ABI，保留公共模块测试与存储/回放子驱动。[总驱动](../../tests/regression/run-project-validation.sh)自动定位锁定的 CTP 6.7.13 头文件；如指定 `HEADERS_CTP`，必须提供相应官方 ABI。无需真实 SDK 动态库或柜台账户。 |
 | 标准执行、账户、恢复 | [执行与账户](../../tests/regression/run-execution-account-validation.sh)使用本地 SDK 夹具、实际 LiveNode 和标准对账；独立进程持久化另需本地 Redis，缺失时按延期记录。新增迁移场景可定向运行 `python3 tests/regression/run-native-command-fixture.py --dated-inventory`。 |
 | 行情、Provider、历史与回放 | [MD 恢复](../../tests/regression/run-md-recovery-validation.sh)、[Data 验收](data-acceptance.md)和[数据回归](../../tests/regression/run-data-validation.sh)。通用 [故障注入工具](../../tests/regression/ctp-front-faults.py) 的离线 fixture 与在线 SimNow 模式分别选择；在线动作必须显式授权及选择对应环境。[Core 消费者](../../tests/core-consumers/Cargo.toml)和[回放程序](../../tools/market-replay/Cargo.toml)是同一 workspace 的成员，共享根 Cargo.lock；清单路径仍可单独选包。 |
 | 录制与盘后补数 | [ctp-md-store](../../tools/ctp-md-store/README.md)（[workspace 成员 Cargo 包](../../tools/ctp-md-store/Cargo.toml)）的仓库操作、历史查询和恢复用例单独执行。根回归中启用 store 的场景不等于该独立 crate 的全套测试。 |

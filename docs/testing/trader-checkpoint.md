@@ -4,7 +4,26 @@
 
 ## 单 SDK 迁移验收边界
 
-当前工程仅支持官方 CTP。见[迁移场景覆盖与证据边界](ctp-single-sdk-migration.md)。以下按各次实际执行的旧提交保留双 SDK、TTS、LocalCTP 及其他历史结果；这些不是当前单 SDK 版本的通过数。
+当前工程仅支持官方 CTP，绑定始终编译；离线数据访问不加载 SDK 动态库。见[迁移场景覆盖与证据边界](ctp-single-sdk-migration.md)及[当前测试入口](README.md)。以下按各次实际执行的提交保留无 SDK、双 SDK、TTS、LocalCTP 及其他历史结果和原始命令；这些不能外推为当前源码的通过数。旧命令需在各自归属提交复现。
+
+## 2026-12-27：官方 SDK 绑定固定编译
+
+基线 [c59d69b](https://github.com/ligl/nautilus_ctp/commit/c59d69b52de05c0cd1cb99318813b9aa49e15e28)。取消无 SDK 编译模式及 `ctp` feature，保留官方 CTP 6.7.13、`md-store`、`arrow`、高低精度及原有业务语义。Linux x86_64，Rust 1.100.1，Debug 关闭调试符号和增量，`RUSTFLAGS=-Dwarnings`，不连接真实或仿真柜台。
+
+| 实际命令（锁定离线） | 结果 |
+| --- | --- |
+| `cargo test --locked --offline -p nautilus-ctp` | 583 通过、0 失败、22 原定忽略 |
+| `cargo test --locked --offline --workspace --features md-store` | 610 通过、0 失败、25 原定忽略 |
+| `cargo test --locked --offline --workspace --features md-store,high-precision` | 610 通过、0 失败、25 原定忽略 |
+| `cargo test --locked --offline --features arrow --lib arrow_and_catalog_preserve_canonical_partitions` | 1 通过、0 失败 |
+| `cargo test --locked --offline -p ctp-md-store` | 10 通过、0 失败、2 原定忽略 |
+| `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` | EXIT_0 |
+| `python3 tests/regression/run-native-command-fixture.py --dated-inventory` | 日切前后两份隔离 SDK 夹具均通过 |
+| `python3 tests/regression/run-native-command-fixture.py --read-only-example` | 全部通过：前置切换、历史不足拒绝、账户默认值、工厂 production_mode、配置与地址校验，且无原生报撤单及结算确认 |
+
+逐用例名比对上一阶段日志：75 个无 SDK、84 个无 SDK + Store、605 个 CTP + Store 的通过用例及高精度对应 605 个通过用例全部仍在本轮对应成功测试中，没有独立业务用例损失。旧无 SDK 模式的编译边界不再验证。锁文件未变；Cargo metadata 确认唯一 ctp2rs 版本及 `v1alpha1/ctp_v6_7_13/dynlib/union`，三种 Rust 测试二进制的 Linux 动态链接列表均不含 CTP 厂商库。Python 69 个确定性单元测试、脚本语法、布局检查及 diff 检查通过。21 个修改的 Rust 文件 rustfmt diff hunk 数前后均为 122，未新增格式漂移；既有全仓格式问题未做无关改写。
+
+本轮未重跑完整 Release/性能、全部 Native Fixture、Redis 或真实原厂 SDK ABI smoke；以旧验收记录为历史证据。云端最小 AF_UNIX SOCK_DGRAM 仍返回 EPERM，历史并发夹具需 qcore 补验。Windows/macOS 的完整构建、在线 SimNow 与正式柜台验收仍未验证。
 
 <a id="ctp-single-sdk-validation"></a>
 
@@ -42,7 +61,7 @@ CARGO_NET_OFFLINE=true RUSTFLAGS="-Dwarnings" CARGO_BUILD_JOBS=2 \
   python3 tests/regression/run-native-command-fixture.py --md-history-overlap
 ```
 
-如需整体复跑，执行 `bash test.sh --full`；独立精度/存储、Release、SDK smoke 与性能对照按 [迁移验收及证据](ctp-single-sdk-migration.md) 的对应入口验证。当前 **不能宣称完整工程门禁全部 PASS**：上面的 UnixDatagram 环境补验、既有全仓格式漂移以及线上/生产门槛明确保留。
+如需整体复跑，执行 `bash test.sh --full`；独立精度/存储、Release、SDK smoke 与性能对照见 [当前测试入口](README.md)；[迁移验收及证据](ctp-single-sdk-migration.md) 保留该次实际执行命令。当前 **不能宣称完整工程门禁全部 PASS**：上面的 UnixDatagram 环境补验、既有全仓格式漂移以及线上/生产门槛明确保留。
 
 <a id="2026-12-27完整离线项目回归"></a>
 

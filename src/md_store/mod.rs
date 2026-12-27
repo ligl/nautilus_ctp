@@ -6,18 +6,12 @@ mod publish;
 mod snapshot;
 mod writer;
 
-#[cfg(feature = "ctp")]
 pub mod aggregate;
-#[cfg(feature = "ctp")]
 mod history;
-#[cfg(feature = "ctp")]
 pub mod reconcile;
-#[cfg(feature = "ctp")]
 pub mod record;
-#[cfg(feature = "ctp")]
 mod tick_file;
 
-#[cfg(feature = "ctp")]
 pub use history::StoreHistory;
 pub use snapshot::RecordedTick;
 pub use writer::Recording;
@@ -40,14 +34,12 @@ use nautilus_persistence::backend::parquet::{
 
 use crate::market_data::CtpBar;
 
-#[cfg(feature = "ctp")]
 fn default_root() -> PathBuf {
     std::env::var_os("NAUTILUS_PATH")
         .filter(|path| !path.is_empty())
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
-#[cfg(feature = "ctp")]
 pub(crate) fn default_history(
     calendar: std::sync::Arc<crate::calendar::TradingCalendar>,
 ) -> StoreHistory {
@@ -94,7 +86,6 @@ impl Store {
         })
     }
 
-    #[cfg(feature = "ctp")]
     fn future(
         &mut self,
         instrument: InstrumentId,

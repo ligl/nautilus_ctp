@@ -6,10 +6,11 @@
 
 ```bash
 cargo build --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml
-cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --no-default-features
+cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml
+cargo test --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml --features high-precision
 ```
 
-默认 `ctp`，仅支持官方 CTP SDK。`high-precision` 由宿主/工具明确选择。无 SDK 构建仍通过间接依赖启用 Adapter 的 `md-store`，提供共用存储读写接口，不支持 CLI 的 `record`、`reconcile`、`aggregate`；后两者虽需 SDK feature 编译，但正常运行处理本地证据和回放，不连接柜台。记录命令需要明确的原生连接授权。详见 [SDK 与精度](../../docs/development/ctp-binding-selection.md)。
+官方 CTP 绑定始终编译。`high-precision` 由宿主/工具明确选择。该工具通过依赖启用 Adapter 的 `md-store`，提供共用存储读写接口与 CLI 的 `record`、`reconcile`、`aggregate`；后两者处理本地证据和回放，不加载 SDK 动态库或连接柜台。记录命令需要明确的原生连接授权。详见 [SDK 与精度](../../docs/development/ctp-binding-selection.md)。
 
 <a id="52-独立运行"></a>
 
@@ -42,7 +43,7 @@ cargo run --locked --offline --manifest-path tools/ctp-md-store/Cargo.toml -- \
   record --config test_data/local/ctp-md-store.local.toml
 ```
 
-默认构建原厂 CTP，[SDK 证据边界](../../docs/development/ctp-binding-selection.md)区分静态检查、夹具与柜台实测。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
+始终编译原厂 CTP 绑定，[SDK 证据边界](../../docs/development/ctp-binding-selection.md)区分静态检查、夹具与柜台实测。运行中可用 Ctrl-C 请求正常停止并等待后台写盘完成。
 
 `catalog/data/` 由 Nautilus 管理，一套文件存储合约定义、`CtpBar` 和按合约分区的原始快照。`ctp-md-store/staging/live/` 是原始快照提交前的暂存区。`ctp-md-store/runs/<录制编号>/events.jsonl` 记录录制范围、启动/停止、观察到的 socket 状态和恢复。开始、断线和重连记录只证明实际观察到的状态，完整覆盖仍要结合交易时段及行情证据判定。同一路径由单个写入进程持有录制锁。
 
@@ -109,6 +110,8 @@ let factory = CtpDataClientFactory::enable_recording();
 
 行情使用 Nautilus 的 `$NAUTILUS_PATH/catalog/`。CTP 的运行日志和暂存放在旁边的 `$NAUTILUS_PATH/ctp-md-store/`。未设置 `NAUTILUS_PATH` 时，两者都位于当前目录。`ClientId` 记录在运行日志中，变更客户端 ID 后行情仍使用同一个 Catalog。后台队列固定为 8192 条。MD worker 启动时打开录制，结束时排空并关闭，正常停止会封口。前置切换沿用同一次录制。打开目录或写盘失败会记录错误，行情客户端继续服务。运行中的写盘失败和队列缺口可从 `ctp-md-store/runs/<录制编号>/events.jsonl` 核对。
 
-## 无 SDK 读取历史
+<a id="无-sdk-读取历史"></a>
 
-在依赖 `nautilus-ctp` 时关闭默认 feature，仅开启 `md-store`（必要时另开 `high-precision`）。使用 `Store::open(root)`，传入包含 `catalog/` 的数据根目录，不是 Catalog 子目录。`Store::bars` / `Store::ctp_bars` 查询显式时间范围；`history_source::bar_window_ends` 计算计划窗口结束标签。实际覆盖、元数据可见性和所需输入范围由消费方检验。见 [历史读取契约](../../docs/design/ctp-md-store.md#无-sdk-历史读取与计划窗口)。
+## 离线读取历史
+
+在依赖 `nautilus-ctp` 时启用 `md-store`（必要时另开 `high-precision`），只读取历史无需加载 SDK 动态库或连接柜台。使用 `Store::open(root)`，传入包含 `catalog/` 的数据根目录，不是 Catalog 子目录。`Store::bars` / `Store::ctp_bars` 查询显式时间范围；`history_source::bar_window_ends` 计算计划窗口结束标签。实际覆盖、元数据可见性和所需输入范围由消费方检验。见 [历史读取契约](../../docs/design/ctp-md-store.md#离线历史读取与计划窗口)。

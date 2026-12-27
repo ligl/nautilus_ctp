@@ -19,7 +19,6 @@ use crate::bar_plan::{
     bar_schedule::{BarDayPlan, MINUTE},
     periods::CalendarWindow,
 };
-#[cfg(feature = "ctp")]
 use crate::calendar::TradingSession;
 
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +109,6 @@ pub fn bar_window_ends(
 }
 
 /// Projects a source coordinate onto its intraday window label.
-#[cfg(feature = "ctp")]
 pub fn intraday_bar_end_at(
     kind: BarType,
     phases: &[TradingSession],

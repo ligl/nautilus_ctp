@@ -13,7 +13,7 @@
 | SimNow 仿真环境 | `simnow-simulation` | SimNow 第一套 |
 | SimNow 7×24 测试环境 | `simnow-7x24` | SimNow 第二套、7×24 API 测试 |
 
-SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标识表达连接对象及业务能力，不是 SDK feature、生产模式或授权。7×24 保留供方命名，不代表连续开放。历史报告、原始记录、证据状态码及显式授权 token 维持原值，不追溯重写。新文档、CLI 参数占位符、操作指引使用规范名称。
+SimNow 的两个环境共享原厂 SDK 基线 `simnow.example.toml`；环境标识表达连接对象及业务能力，不是 SDK ABI、生产模式或授权。7×24 保留供方命名，不代表连续开放。历史报告、原始记录、证据状态码及显式授权 token 维持原值，不追溯重写。新文档、CLI 参数占位符、操作指引使用规范名称。
 
 后续排程先读本节、再核对实际私有 profile，不能仅依据前置连接超时推测柜台开放时间。时间统一为 Asia/Shanghai (UTC+8)。
 

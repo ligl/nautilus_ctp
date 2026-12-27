@@ -81,6 +81,10 @@ class TestAB(unittest.TestCase):
             worktree = root / "source"
             target = root / "target"
             binary = target / "release/test"
+            worktree.mkdir()
+            manifest = worktree / "Cargo.toml"
+            manifest.write_text('[features]\ndefault = ["ctp"]\n'
+                                'ctp = ["ctp2rs/ctp_v6_7_13"]\n')
             artifact = {
                 "reason": "compiler-artifact", "fresh": False,
                 "features": ["ctp", "default"],
@@ -103,6 +107,22 @@ class TestAB(unittest.TestCase):
                     ab.select_fresh_binary(json.dumps(bad), worktree, target)
             with self.assertRaises(ValueError):
                 ab.select_fresh_binary(json.dumps(artifact) + "\n" + json.dumps(artifact), worktree, target)
+
+            native_manifest = ('[features]\ndefault = []\nhotpath-alloc = []\n[dependencies]\n'
+                               'ctp2rs = { default-features = false, features = ["v1alpha1", "ctp_v6_7_13"] }\n')
+            manifest.write_text(native_manifest)
+            ordinary = dict(artifact, features=["default"])
+            self.assertEqual(ab.select_fresh_binary(json.dumps(ordinary), worktree, target), binary)
+            for bad_features in (["ctp", "default"], [], ["default", "hotpath-alloc"],
+                                 ["default", "high-precision"], ["default", "md-store"]):
+                with self.assertRaises(ValueError):
+                    ab.select_fresh_binary(json.dumps(dict(ordinary, features=bad_features)), worktree, target)
+            manifest.write_text(native_manifest.replace('default-features = false', 'default-features = false, optional = true'))
+            with self.assertRaises(ValueError):
+                ab.select_fresh_binary(json.dumps(ordinary), worktree, target)
+            manifest.write_text(native_manifest.replace('ctp_v6_7_13', 'ctp_v6_7_2'))
+            with self.assertRaises(ValueError):
+                ab.select_fresh_binary(json.dumps(ordinary), worktree, target)
 
     def test_identical_binaries_rejected(self):
         with self.assertRaises(ValueError):

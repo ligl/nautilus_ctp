@@ -43,18 +43,17 @@ high-precision = ["nautilus-model/high-precision"]
 hotpath-alloc = []
 native-indicator-probe = ["dep:nautilus-indicators", "nautilus-common/indicators"]
 arrow = ["dep:arrow", "dep:nautilus-serialization", "dep:nautilus-persistence"]
-md-store = ["arrow", "dep:parquet", "dep:rustix", "dep:tempfile"]
-# Official CTP SDK; omit the default feature for SDK-independent modules.
-default = ["ctp"]
-ctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-live", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
+md-store = ["arrow", "dep:parquet", "dep:rustix"]
+# Official CTP SDK is always compiled; loading the native library is explicit at runtime.
+default = []
 
 [dependencies]
 nautilus-common = { workspace = true }
 nautilus-core = { workspace = true }
-nautilus-live = { workspace = true, optional = true }
+nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-indicators = { workspace = true, optional = true }
-nautilus-network = { workspace = true, optional = true }
+nautilus-network = { workspace = true }
 
 arrow = { version = "60.2.0", default-features = false, optional = true }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow"], optional = true }
@@ -62,17 +61,17 @@ nautilus-serialization = { workspace = true, features = ["arrow"], optional = tr
 nautilus-persistence = { workspace = true, optional = true }
 
 anyhow = "1"
-async-trait = { version = "0.1", optional = true }
+async-trait = { version = "0.1" }
 clap = { version = "4.6", features = ["derive"] }
-ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "c116be6813aded017e155e36daf77d3dda84b33a", default-features = false, features = ["v1alpha1"], optional = true }
+ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "c116be6813aded017e155e36daf77d3dda84b33a", default-features = false, features = ["v1alpha1", "ctp_v6_7_13"] }
 jiff = { version = "0.2.42", default-features = false, features = ["std", "serde"] }
-libloading = { version = "0.9", optional = true }
-log = { version = "0.4", optional = true }
+libloading = { version = "0.9" }
+log = { version = "0.4" }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-tempfile = { version = "3", optional = true }
-tokio = { version = "1", features = ["macros", "sync"], optional = true }
+tempfile = { version = "3" }
+tokio = { version = "1", features = ["macros", "sync"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]

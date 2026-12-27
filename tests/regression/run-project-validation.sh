@@ -88,12 +88,11 @@ run() {
 }
 defer() { printf '%s\t%s\t-\n' "$1" "$2" >> "$out/status.tsv"; }
 run layout python3 tests/regression/check-project-layout.py
-run no-sdk cargo test --locked --no-default-features
 run ab-verifier python3 tests/regression/test-data-projection-ab.py
 run execution-account bash tests/regression/run-execution-account-validation.sh "$ctp"
 run md-recovery bash tests/regression/run-md-recovery-validation.sh "$ctp"
 run "ctp-md-history-overlap" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --md-history-overlap
-if run "ctp-provider-build" cargo build --locked --example instrument_provider_fixture --no-default-features --features "ctp"; then
+if run "ctp-provider-build" cargo build --locked --example instrument_provider_fixture; then
     run "ctp-provider-lifecycle" python3 tests/regression/test-instrument-provider-native.py "$out/ctp-provider-lifecycle.native.log" --headers "$ctp"
     run "ctp-provider-discovery" python3 tests/regression/test-instrument-provider-native.py "$out/ctp-provider-discovery.native.log" --headers "$ctp" --discovery
 else
@@ -101,6 +100,10 @@ else
     defer "ctp-provider-discovery" DEFERRED_BUILD_FAILED
 fi
 run data-closeout bash tests/regression/run-data-closeout.sh "$ctp" "$capture" "$cpu"
+# SDK-free variants used to exercise these storage contracts separately.
+# All storage scenarios now run with the official binding compiled in.
+run md-store-unit cargo test --locked --features md-store --lib 'md_store::'
+run md-store-tool cargo test --locked -p ctp-md-store
 defer native-evidence-intake DEFERRED_EXISTING_CAPTURE
 defer real-native-market DEFERRED_EXTERNAL_ENVIRONMENT
 defer historical-research DEFERRED_NOT_CURRENT_ACCEPTANCE

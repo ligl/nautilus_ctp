@@ -3,23 +3,15 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(not(feature = "ctp"))]
-fn main() {
-    eprintln!("Enable the official CTP SDK with --features ctp (enabled by default)");
-}
-
-#[cfg(feature = "ctp")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     nautilus_common::logging::headers::register_allocator_mimalloc();
     native::run().await
 }
 
-#[cfg(feature = "ctp")]
 #[path = "support/instrument_capture.rs"]
 mod instrument_capture;
 
-#[cfg(feature = "ctp")]
 mod native {
     use std::{
         cell::RefCell, collections::HashSet, env, num::NonZeroUsize, path::Path, rc::Rc, sync::Arc,

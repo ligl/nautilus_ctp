@@ -70,7 +70,7 @@ run data-unit cargo test --locked --lib 'data::'
 run provider-unit-ctp cargo test --locked --lib 'provider::'
 run trader-query-unit-ctp cargo test --locked --lib 'ctp_api::trader::tests::'
 run instrument-capture-ctp cargo test --locked --example node_data_tester 'instrument_capture::tests::'
-run calendar-unit cargo test --locked --no-default-features --test calendar
+run calendar-unit cargo test --locked --test calendar
 run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin market-consumers -- "$out/market-consumers.json"
 run production-replay-synthetic cargo run --locked --manifest-path "$replay"
 run production-replay-all-projections cargo run --locked --manifest-path "$replay" -- all-projections
@@ -84,7 +84,7 @@ for probe in tests/regression/test-compare-joinquant-wh6.py tests/regression/tes
 done
 if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
     run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1
-    run calendar-benchmark cargo test --locked --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
+    run calendar-benchmark cargo test --locked --release --test calendar_performance -- --ignored --nocapture --test-threads=1
     run data-projection-soak cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
     run ctp-bar-projection-soak cargo test --locked --offline --release --lib 'data::tests::soak_ctp_bar_projection_state' -- --ignored --nocapture --test-threads=1
     run data-subscription-soak cargo test --locked --release --lib 'data::tests::soak_data_subscription_lifecycle' -- --ignored --nocapture --test-threads=1
@@ -116,7 +116,7 @@ fi
 for scenario in ctp-bar-custom-only ctp-bar-paired ctp-bar-driver; do
     run "$scenario" cargo run --locked --offline --manifest-path "$replay" -- "$scenario"
 done
-run ctpbar-catalog-roundtrip cargo test --locked --offline --no-default-features --features arrow --lib arrow_and_catalog_preserve_canonical_partitions
+run ctpbar-catalog-roundtrip cargo test --locked --offline --features arrow --lib arrow_and_catalog_preserve_canonical_partitions
 defer all-projection-parquet-catalog-roundtrip DEFERRED_STORAGE_BACKEND
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"

@@ -1,6 +1,6 @@
 # Adapter 运行契约
 
-工程使用 NautilusTrader 0.71.0（`a9acb694`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。官方 CTP 6.7.13 是唯一支持的原生 SDK ABI（`ctp` feature）；无 SDK 模块和 md-store 可独立使用。版本、运行库来源和柜台验证不可相互替代。
+工程使用 NautilusTrader 0.71.0（`a9acb694`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。官方 CTP 6.7.13 是唯一支持的原生 SDK ABI，其绑定始终编译；离线历史消费不需要加载 SDK 动态库或建立原生会话，md-store 仍可作为独立 package 构建。版本、运行库来源和柜台验证不可相互替代。
 
 ## 连接、会话和原生资源
 
@@ -21,7 +21,7 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 | [Data](../../src/data.rs) / [Replay](../../src/data/replay.rs) | DataClient 持有宿主生命周期及 Cache 接口，[订阅意图](../../src/data/subscriptions.rs)与[原生会话](../../src/data/live_session.rs)各自组织；Live 和 Replay 共用[逐合约投影](../../src/data/projection.rs)。每合约共享源时间与累计量观察，按各投影的字段和订阅准入生成快照、Quote/Book、快照派生 TradeTick 及 Bar。快照正差不能恢复真实逐笔或主动方。断线影响相应窗口，不跨缺口补造数据。 |
 | [Bar 聚合](../design/ctp-bar-aggregation.md) / [发布](../design/ctp-bar-publication-refactoring.md) | 每周期维护自己的窗口；持仓量扩展与标准 Bar 共用聚合。实际品种范围、半秒归属和收线边界见专题。 |
 | [md-store](../design/ctp-md-store.md) | 可选录制旁路、后台写入、离线对账与有条件修复、独立多周期聚合。盘中和盘后只持久化 CtpBar 分区；标准 Bar 是同分区的读取投影。Live 和 Backtest 经既有客户端接收历史，不从原生 SDK 请求不存在的历史 K 线。 |
-| [SDK 无关历史入口](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口) | 共用 Calendar 和生产 Bar 分窗逻辑，提供计划窗口；`md-store` 可单独启用以读取可见记录。覆盖判断与原生行情连续性分离，不引入第二套聚合算法。 |
+| [离线历史入口](../design/ctp-md-store.md#离线历史读取与计划窗口) | 共用 Calendar 和生产 Bar 分窗逻辑，提供计划窗口；`md-store` 可单独启用以读取可见记录。覆盖判断与原生行情连续性分离，不引入第二套聚合算法。 |
 
 ## Execution：命令、报告与恢复
 

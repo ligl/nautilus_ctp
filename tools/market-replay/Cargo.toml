@@ -5,8 +5,6 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["ctp"]
-ctp = ["nautilus-ctp/ctp"]
 high-precision = ["nautilus-ctp/high-precision", "nautilus-model/high-precision"]
 
 [dependencies]

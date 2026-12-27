@@ -37,8 +37,8 @@ run() {
     return "$rc"
 }
 run verifier python3 tests/regression/test-md-failover-evidence.py
-run ctp-unit cargo test --locked --no-default-features --features ctp
-if run ctp-build cargo build --locked --example node_data_tester --no-default-features --features ctp; then
+run ctp-unit cargo test --locked
+if run ctp-build cargo build --locked --example node_data_tester; then
     for case in md-login-timeout-fixture md-projection-recovery-fixture md-live-recovery-fixture; do
         run "ctp-$case" python3 tests/regression/ctp-front-faults.py "$case" "$out/ctp-$case.native.log" --headers "$ctp"
     done

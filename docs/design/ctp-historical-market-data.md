@@ -12,7 +12,7 @@
 
 CTP 客户端从同一 [Nautilus Catalog](ctp-md-store.md#4-live-预热和-backtest) 提供标准 Bar 投影或完整 CtpBar，不在请求时查询第三方。需要把同窗两种事件供给回测时，使用 [`CtpBar::into_backtest_data`](../../src/market_data/bar.rs) 的顺序，避免重复驱动标准 Bar。
 
-SDK 无关的离线研究可直接读取 Catalog 中的 CtpBar，使用同一生产 Bar 计划窗口进行覆盖核对，而不启动 Native 会话或客户端。合约定义的选择和时间可见性仍须由消费者独立校验；详见[无 SDK 历史读取与计划窗口](ctp-md-store.md#无-sdk-历史读取与计划窗口)。
+离线研究可直接读取 Catalog 中的 CtpBar，使用同一生产 Bar 计划窗口进行覆盖核对，而不加载 SDK 动态库、启动 Native 会话或客户端。合约定义的选择和时间可见性仍须由消费者独立校验；详见[离线历史读取与计划窗口](ctp-md-store.md#离线历史读取与计划窗口)。
 
 ## 历史样本的证据边界
 

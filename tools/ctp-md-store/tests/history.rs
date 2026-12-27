@@ -1,5 +1,3 @@
-#![cfg(feature = "ctp")]
-
 #[allow(dead_code)]
 mod support;
 

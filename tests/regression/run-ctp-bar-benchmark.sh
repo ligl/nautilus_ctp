@@ -44,14 +44,21 @@ cargo check --offline --manifest-path "$baseline/Cargo.toml" --no-default-featur
 cpu="${CTP_BAR_BENCH_CPU:-$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')}"
 printf 'cpu=%s\n' "$cpu" >> "$out/benchmark-environment.txt"
 for mode in timing allocation; do
-    feature=ctp
-    if [[ "$mode" == allocation ]]; then feature=ctp,hotpath-alloc; fi
     declare -A executable=()
     for group in base candidate; do
         manifest="$root/Cargo.toml"
-        if [[ "$group" == base ]]; then manifest="$baseline/Cargo.toml"; fi
+        features=()
+        if [[ "$group" == base ]]; then
+            # The pinned historical baseline still requires its CTP feature.
+            manifest="$baseline/Cargo.toml"
+            feature=ctp
+            if [[ "$mode" == allocation ]]; then feature=ctp,hotpath-alloc; fi
+            features=(--no-default-features --features "$feature")
+        elif [[ "$mode" == allocation ]]; then
+            features=(--features hotpath-alloc)
+        fi
         cargo test --locked --offline --release --no-run --message-format=json \
-            --manifest-path "$manifest" --no-default-features --features "$feature" --lib \
+            --manifest-path "$manifest" "${features[@]}" --lib \
             > "$out/$group-$mode-build.jsonl" 2> "$out/$group-$mode-build.log"
         binary="$(python3 - "$out/$group-$mode-build.jsonl" <<'PYBIN'
 import json, sys

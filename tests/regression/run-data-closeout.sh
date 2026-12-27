@@ -69,7 +69,7 @@ if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
 else
     printf 'performance-ab\tDEFERRED_RELEASE_OPT_IN\t-\n' >> "$out/status.tsv"
 fi
-if run native-build cargo build --locked --example node_data_tester --no-default-features --features ctp; then
+if run native-build cargo build --locked --example node_data_tester; then
     run native-delivery-timing python3 tests/regression/ctp-front-faults.py md-live-recovery-fixture "$out/native-delivery.native.log" --headers "$headers"
 else
     printf 'native-delivery-timing\tDEFERRED_BUILD_FAILED\t-\n' >> "$out/status.tsv"

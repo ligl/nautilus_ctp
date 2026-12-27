@@ -86,9 +86,11 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 历史窗口覆盖使用请求可见时刻的合约定义，不能借用未来版本；同一初始化时刻的不同定义拒绝。不同时间仅非行情属性变化时，可选最近可见版本。此选择与实时启动时的行情属性比对均复用 [history_source](../../src/history_source/contract.rs)。
 
-## 无 SDK 历史读取与计划窗口
+<a id="无-sdk-历史读取与计划窗口"></a>
 
-仅启用 `md-store`（关闭默认 SDK feature）即可使用 `md_store::Store`、`market_data::CtpBar`、`calendar` 和 `history_source` 的公共计划窗口函数。`history_source` 的计划功能本身不依赖 `md-store`。`StoreHistory`、`record`、`reconcile`、`aggregate` 实现需同时启用 `md-store` 与 `ctp`；Live/Replay 工厂需 `ctp` feature；不应把无 SDK 历史读取描述为包含完整客户端或聚合 CLI。
+## 离线历史读取与计划窗口
+
+启用 `md-store` 即可使用 `md_store::Store`、`market_data::CtpBar`、`calendar` 和 `history_source` 的公共计划窗口函数。`history_source` 的计划功能本身不依赖 `md-store`。`StoreHistory`、`record`、`reconcile`、`aggregate` 实现需启用 `md-store`；Live/Replay 工厂为根包基本能力。官方 CTP 绑定始终编译，但历史读取及本地对账/聚合不加载 SDK 动态库，不建立原生会话。
 
 - `Store::open(root)` 接受含 `catalog/` 的数据根目录。`bars(kind, start, end, available_at)` / `ctp_bars(kind, start, end, available_at)` 按闭区间 `ts_event` 选择已提交的有效记录，并以 `ts_init <= available_at` 限定可见性；保持时间正序，拒绝同一窗口重复记录。这是读取接口，不保证覆盖，也不采用客户端 `StoreHistory` 的 4096 根响应容量限制。
 - `history_source::bar_windows_for_day(exchange_calendar, futures_contract, kind, business_day)` 返回业务日计划的起止窗口；首窗可含相邻集合竞价阶段。`bar_window_ends(exchange_calendar, futures_contract, kind, start, end)` 返回闭区间内的计划结束标签；夜盘、休市间隔、缩短末窗和日线标签沿用生产分窗逻辑，而非按自然日或固定时钟步长另算。未知日历覆盖不可假装休市。
@@ -101,9 +103,9 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 
 ### 5.1 Crate 边界和依赖
 
-`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 重新导出 Adapter 的存储接口（含写盘、恢复和低层 Catalog 查询）。`bin` 提供 `record`、`reconcile` 和 `aggregate`，三者都需要带 `ctp` feature 的构建；其中只有 `record` 建立原生会话。
+`ctp-md-store` 在 `tools/ctp-md-store/` 下作为独立 Cargo crate，同时提供 `lib` 和 `bin`。`lib` 重新导出 Adapter 的存储接口（含写盘、恢复和低层 Catalog 查询）。`bin` 提供 `record`、`reconcile` 和 `aggregate`，其中只有 `record` 建立原生会话。
 
-编译依赖方向为 `ctp-md-store → nautilus_ctp`。Adapter 的 `md-store` Cargo feature 提供共用的存储库，CLI 复用同一份录制、查询、对账和聚合实现。独立录制使用原有行情客户端，聚合作业使用原有 Adapter 回放。宿主启用客户端录制时，使用 `md-store` 和对应的 SDK feature。
+编译依赖方向为 `ctp-md-store → nautilus_ctp`。Adapter 的 `md-store` Cargo feature 提供共用的存储库，CLI 复用同一份录制、查询、对账和聚合实现。独立录制使用原有行情客户端，聚合作业使用原有 Adapter 回放。宿主启用客户端录制时，使用 `md-store` feature。
 
 | 位置 | 职责 |
 | --- | --- |

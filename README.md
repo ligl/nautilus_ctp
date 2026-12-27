@@ -32,7 +32,7 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 独立 [`ctp-md-store` 工具](tools/ctp-md-store/README.md)负责有界录制、Tick 对账与聚合入库。策略宿主也可启用受控随录；回测和实时预热读取同一 Catalog。第三方 Tick 补齐需要可核验的原生锚点及事实，结算最终性不由盘中收线推断。
 
-仅做历史研究的 Rust 消费者可用 `default-features = false, features = ["md-store"]`，读取 `Store::bars` / `Store::ctp_bars`，用 `history_source::bar_window_ends` 核对计划窗口，无需原生 SDK 或柜台连接。读取成功不等于交易窗口完整。详见[存储契约](docs/design/ctp-md-store.md#4-live-预热和-backtest)。
+仅做历史研究的 Rust 消费者启用 `features = ["md-store"]`，读取 `Store::bars` / `Store::ctp_bars`，用 `history_source::bar_window_ends` 核对计划窗口。依赖始终编译官方 CTP 绑定；这些离线接口不加载 SDK 动态库、不连接柜台。读取成功不等于交易窗口完整。详见[存储契约](docs/design/ctp-md-store.md#4-live-预热和-backtest)。
 
 ### Trader / Execution
 
@@ -70,29 +70,28 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 ## 构建
 
-根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store`、`market-replay` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。原生接入仅支持锁定的上期技术官方 CTP SDK；无 SDK 构建仍可使用公共模块及独立 md-store。
+根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store`、`market-replay` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。原生接入始终编译锁定的上期技术官方 CTP SDK 绑定；独立 md-store package 不要求运行时原生会话。
 
 - Rust 1.100.1（Edition 2024，与锁定 Nautilus 版本一致）。
-- Native 构建需要 C/C++ 编译工具；ctp2rs 0.2.0 使用纯 Rust 绑定生成。真实连接需要与锁定原厂 ABI 匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
+- ctp2rs 0.2.0 使用纯 Rust 解析随源码提供的原厂头文件并生成绑定；构建原生依赖与 SDK 测试夹具需要适用的 C/C++ 编译工具。真实连接需要与锁定原厂 ABI 匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
 
 | 根 Adapter 构建方式 | 可用能力 | 不包含的能力 |
 | --- | --- | --- |
-| `--no-default-features` | 交易日历及窗口规划、合约身份解析、纯平仓额度分配、CtpTick/CtpBar 领域记录、JSON 与标准 Bar 转换、宿主预热/历史源接口 | 原生 CTP 会话、实时订阅、Provider/Trader、Adapter Replay、Catalog Store |
-| `--no-default-features --features md-store` | 上述能力；读取已持久化的标准 Bar、CtpBar、已记录的 CtpTick 快照及元数据；以低层 Recording 接口写入宿主提供的事实、本地存储恢复 | 原生 SDK 回调解码、连接柜台、Native Replay、原生行情录制、报撤单、record/reconcile/aggregate CLI 执行 |
-| 默认 `ctp` | 公共能力；官方 CTP ABI、原生行情订阅及聚合、Provider、只读 Trader、Adapter Replay，支持宿主提供历史源 | 内建 StoreHistory、Catalog 持久化及独立录制/对账/聚合工具 |
-| `--features md-store`（默认 ctp + md-store） | 公共、原生及存储能力；内建 Catalog 历史源、受控随录、独立 record/reconcile/aggregate | 不自动获得真实柜台连接、确认结算、报撤单权限 |
+| 默认（无额外 feature） | 交易日历及窗口规划、领域记录、宿主预热/历史源；官方 CTP ABI、原生行情订阅及聚合、Provider、只读 Trader、Adapter Replay | 内建 StoreHistory、Catalog 持久化及受控随录 |
+| `--features arrow` | 上述能力；CtpBar Arrow/Catalog 编解码及查询 | 内建 StoreHistory、Store/Recording |
+| `--features md-store` | 公共、原生及存储能力；内建 Catalog 历史源、受控随录，独立存储工具的公共实现 | 不自动获得真实柜台连接、确认结算、报撤单权限 |
 
-无 SDK 模式并非另一套 SDK 实现。它允许宿主消费已有数据研究和回测，例如将 CtpBar 转换为 Nautilus 回测输入；这不同于 Adapter 自身对原生快照的逐 Tick Replay。启用 md-store 后，`Store::bars` / `Store::ctp_bars` 按 ts_event 选窗口、按 available_at（ts_init）限制可见性；`Store::snapshots` 按记录的接收时间（ts_init）读取快照，保留接收序号，不保证原始行情覆盖完整。独立 `arrow` feature 还可只使用 CtpBar Arrow/Catalog codec 和查询，不启用 Store/Recording 或 SDK。
+官方 CTP 绑定始终编译，不再提供单独的 `ctp` feature 或无 SDK 构建模式。**编译绑定不等于运行时加载 SDK 动态库或连接柜台。** SDK 动态库仅在实际建立原生会话时加载；历史研究、计划窗口计算、本地对账、录制快照回放均不需要加载真实 SDK 动态库或连接柜台。启用 `md-store` 后，`Store::bars` / `Store::ctp_bars` 按 ts_event 选窗口、按 available_at（ts_init）限制可见性；`Store::snapshots` 按记录的接收时间（ts_init）读取快照，保留接收序号，不保证原始行情覆盖完整。将 CtpBar 转换为 Nautilus 回测输入与 Adapter 对原生快照的逐 Tick Replay 属于不同消费路径。
 
-`high-precision` 与 SDK feature 独立，默认关闭。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
+`high-precision` 默认关闭，独立于存储功能及 SDK ABI。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
 
 当前锁定 NautilusTrader [0.71.0 / a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参），必须核实官方运行库来源、版本与准入证据。第三方兼容 SDK 不在当前支持范围；旧平台的源码及证据保留在[历史索引](docs/testing/history.md)，不能继承为当前验收。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
 
 ```bash
 cargo build --locked --offline
-cargo build --locked --offline --no-default-features --features ctp,high-precision
-cargo test --locked --offline --no-default-features
-cargo test --locked --offline --no-default-features --features md-store --lib
+cargo build --locked --offline --features high-precision
+cargo test --locked --offline --features md-store --lib
+cargo test --locked --offline --features md-store,high-precision --lib
 ```
 
 ## 接入
@@ -156,7 +155,7 @@ cargo run --locked --offline --features md-store --example ctp_livenode
 
 ```bash
 bash test.sh --offline
-bash test.sh --offline --no-default-features
+bash test.sh --offline --features md-store
 CARGO_NET_OFFLINE=true bash test.sh --full
 ```
 

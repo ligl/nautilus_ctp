@@ -1,5 +1,7 @@
 # 官方 CTP 单 SDK 收敛：场景迁移与证据边界
 
+> 本页保留 [c59d69b](https://github.com/ligl/nautilus_ctp/tree/c59d69b52de05c0cd1cb99318813b9aa49e15e28) 阶段的实施计划、实际结果及复现命令。后续工程取消了可选 SDK 构建及 `ctp` feature；下方历史命令与无 SDK 构建记录只对应原提交，不是当前验收入口。当前使用 [SDK 与精度](../development/ctp-binding-selection.md) 及 [测试入口](README.md)。
+
 ## 决策及比较基线
 
 生产与原生 ABI 唯一目标为锁定官方 CTP 6.7.13；没有 SDK 的公共模块、独立 md-store、默认精度与 high-precision 保留。Nautilus 仍为消费者与领域契约权威，不修改上游 Core。移除第二套绑定及为其服务的生命周期补丁、配置和工具，不引入兼容层，也不把在线替代柜台的行为写成官方 CTP 语义。

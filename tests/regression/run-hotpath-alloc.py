@@ -146,7 +146,7 @@ def main():
     results = []
     env["CTP_API_INCLUDE_DIR"] = headers["ctp"]
     cargo = ["cargo", "test", "--locked", "--offline", "--release",
-             "--no-default-features", "--features", "ctp,hotpath-alloc", "--lib"]
+             "--features", "hotpath-alloc", "--lib"]
     calibration = m5.run([*cargo, "hotpath_alloc::allocation_counter_self_test",
                           "--", "--exact", "--test-threads=1"], env, out / "ctp-calibration.log", a.cpu)
     if "1 passed; 0 failed" not in calibration:

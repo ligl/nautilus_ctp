@@ -1,5 +1,3 @@
-#![cfg(feature = "ctp")]
-
 mod support;
 
 use std::{collections::BTreeMap, fs, time::SystemTime};

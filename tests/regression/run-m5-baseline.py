@@ -194,7 +194,7 @@ def main():
     (out/"environment.json").write_text(json.dumps(meta,indent=2)+"\n")
     results=[]
     env["CTP_API_INCLUDE_DIR"]=headers["ctp"]
-    cargo=["cargo","test","--locked","--offline","--release","--no-default-features","--features","ctp","--lib"]
+    cargo=["cargo","test","--locked","--offline","--release","--lib"]
     for i in range(a.repeats):
         log=out/f"ctp-execution-{i+1}.log"
         rows=records(run([*cargo,"benchmark_m5_","--","--ignored","--nocapture","--test-threads=1"],env,log,a.cpu))

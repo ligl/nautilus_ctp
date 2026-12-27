@@ -74,14 +74,14 @@ run() {
     [[ "$state" == EXIT_0 ]]
 }
 run verifier python3 tests/regression/test-md-failover-evidence.py
-run "ctp-unit" cargo test --locked --no-default-features --features "ctp"
+run "ctp-unit" cargo test --locked
 run "ctp-read-only-example" env NAUTILUS_LOG='stdout=Info;is_colored=false' \
     python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --read-only-example
 run "ctp-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp"
 for suite in dated-inventory startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
     run "ctp-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" "--$suite"
 done
-if run "ctp-build" cargo build --locked --example node_data_tester --no-default-features --features "ctp"; then
+if run "ctp-build" cargo build --locked --example node_data_tester; then
     for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
         run "ctp-$case" python3 tests/regression/ctp-front-faults.py "$case" "$out/ctp-$case.native.log" --headers "$ctp"
     done

@@ -5,10 +5,8 @@ pub mod enums;
 pub(crate) mod exchange_rules;
 pub mod parse;
 
-#[cfg(feature = "ctp")]
 pub(crate) mod reconnect;
 
-#[cfg(feature = "ctp")]
 pub(crate) fn sdk_decimal(value: f64) -> Option<rust_decimal::Decimal> {
     // CTP exposes these fields as doubles and can return DBL_MAX for a missing price.
     if !value.is_finite() || value == f64::MAX || value == -f64::MAX {
@@ -26,7 +24,7 @@ pub(crate) fn sdk_decimal(value: f64) -> Option<rust_decimal::Decimal> {
     value.to_string().parse().ok()
 }
 
-#[cfg(all(test, feature = "ctp"))]
+#[cfg(test)]
 mod decimal_tests {
     use super::sdk_decimal;
     use rust_decimal::Decimal;
