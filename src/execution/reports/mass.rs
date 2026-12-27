@@ -60,7 +60,7 @@ impl<'a> MassScope<'a> {
         })
     }
 
-    fn includes(&self, id: InstrumentId) -> bool {
+    pub(in crate::execution) fn includes(&self, id: InstrumentId) -> bool {
         self.instruments.is_empty() || self.instruments.contains(&id)
     }
 

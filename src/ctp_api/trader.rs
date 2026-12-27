@@ -30,7 +30,7 @@ use self::{
     reports::{AccountBinding, AccountReply},
 };
 
-pub(crate) use commands::{CommandAttempt, NativeLimitOrder, ReplyEvidence};
+pub(crate) use commands::{CommandAttempt, NativeLimitOrder, ReplyEvidence, ensure_isolated_send_scope};
 pub(crate) use definitions::{InstrumentDefinition, discover_instruments, query_instruments};
 pub(crate) use evidence::{TraderPrivateEvent, TraderSessionEvidence};
 pub(crate) use rates::CommissionRateObservations;

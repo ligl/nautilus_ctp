@@ -2,6 +2,7 @@
 
 mod availability;
 
+use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -68,12 +69,19 @@ impl CancelCommands {
     }
 }
 
+pub(super) struct NativeCommandSeed {
+    pub scope: Vec<InstrumentId>,
+    pub blocked: HashSet<InstrumentId>,
+    pub unknown_fee: bool,
+    pub instruments: Vec<InstrumentId>,
+    pub physical: Option<super::inventory::PhysicalInventory>,
+}
+
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     Report { generation: u64, query: ReportQuery, include_cancellations: bool,
         response: oneshot::Sender<Result<Observation<ReportBatch>>> },
-    InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>,
-        unknown_fee: bool, instruments: Vec<InstrumentId>, physical: Option<super::inventory::PhysicalInventory>,
+    InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>, seed: NativeCommandSeed,
         response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
@@ -194,6 +202,8 @@ pub(super) struct TraderWorker {
     pub physical: Option<PhysicalAvailability>,
     pub attempts: CommandAttempts,
     pub baseline_day: Option<String>,
+    pub command_scope: Vec<InstrumentId>,
+    pub blocked_commands: HashSet<InstrumentId>,
     pub unknown_fee: bool,
     pub pending_local: usize,
 }
@@ -431,9 +441,13 @@ impl TraderWorker {
             && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
             && session_evidence.activity_revision() == revision,
             "CTP physical refresh crossed native activity or session scope");
-        let ReportRows::Positions(positions) = positions.rows else { return Err(anyhow!("CTP unexpected physical position response")); };
+        let ReportRows::Positions(mut positions) = positions.rows else { return Err(anyhow!("CTP unexpected physical position response")); };
         let observed = orders.observed;
-        let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
+        let ReportRows::Orders(mut orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
+        // Rebase the same native command scope as startup. Unknown identity
+        // remains an error candidate rather than silently proving absence.
+        positions.retain(|row| self.physical_row_in_scope(epoch, &row.instrument, &row.exchange));
+        orders.retain(|row| self.physical_row_in_scope(epoch, &row.instrument, &row.exchange));
         let physical_rows = super::inventory::project_close_rows(&day, &positions, &orders,
             |raw, exchange| self.execution_routes.resolve_native(epoch, raw, exchange))?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
@@ -455,6 +469,9 @@ impl TraderWorker {
             || self.execution_routes.ensure_healthy(epoch).is_err()
         {
             return commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send");
+        }
+        if !self.command_allowed(prepared.instrument.id()) {
+            return commands::deny_submit(&self.emitter, &prepared.context, "CTP native command scope unavailable");
         }
         self.submit(session, prepared)
     }
@@ -500,7 +517,7 @@ impl TraderWorker {
                 }
             }
             let account_active = self.generation.load(Ordering::Acquire) == epoch
-                && (report_active || self.ready());
+                && self.consumes_private(epoch);
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.needs_physical_refresh() && self.report_refresh_safe(epoch)
                 && last_physical_attempt != Some(session_evidence.activity_revision());
@@ -559,11 +576,11 @@ impl TraderWorker {
                                 "CTP report query lost transport or active native coverage");
                             continue;
                         },
-                        WorkerRequest::InstallRoutes { generation, coverage, unknown_fee, instruments, physical, response } => {
+                        WorkerRequest::InstallRoutes { generation, coverage, seed, response } => {
                             let result = (|| -> Result<()> {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.session_evidence().initial_evidence_unchanged(), "CTP startup baseline session or activity changed");
-                                self.install_routes(session, &coverage, unknown_fee, instruments, physical)
+                                self.install_routes(session, &coverage, seed)
                             })();
                             let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                             let _ = response.send(result);
@@ -605,6 +622,7 @@ impl TraderWorker {
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session_evidence.is_transport_valid()
                                     && self.execution_routes.ensure_healthy(epoch).is_ok()
+                                    && self.command_allowed(command.instrument_id)
                                 {
                                     self.cancel(session, epoch, command)
                                 } else {

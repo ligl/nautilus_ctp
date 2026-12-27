@@ -47,7 +47,7 @@ fn reference(local: &LocalOrderIdentity) -> Result<()> {
 }
 
 // Temporary native-send fixture boundary, not an exchange domain rule.
-fn ensure_isolated_send_scope(instrument: InstrumentId) -> Result<()> {
+pub(crate) fn ensure_isolated_send_scope(instrument: InstrumentId) -> Result<()> {
     ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe,
         "CTP native send outside validated isolated fixture scope");
     Ok(())

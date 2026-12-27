@@ -1287,18 +1287,11 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             &MassScope::default(),
         )
         .unwrap();
-        assert!(
-            !super::super::commands::validate_recovered_commands(
-                &mixed,
-                &cache,
-                &mass,
-                trader,
-                client,
-                account,
-                &[CtpExchange::Shfe]
-            )
-            .unwrap()
-        );
+        let (unknown_fee, blocked) = super::super::commands::validate_recovered_commands(
+            &mixed, ReportContext { cache: &cache, client, account }, &mass, trader,
+            &[CtpExchange::Shfe], &MassScope::default(),
+        ).unwrap();
+        assert!(!unknown_fee && blocked.is_empty());
         let routes = super::super::routing::ExecutionRoutes::default();
         routes
             .activate(

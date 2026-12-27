@@ -840,7 +840,8 @@ public:
                 : scope && std::strcmp(scope, "funded-flat-difference") == 0 ? 0 : 1;
             emit(fee_symbol(), THOST_FTDC_PD_Long, quantity);
         }
-        if (scoped_mass_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
+        if (scoped_mass_fixture() || scoped_submit_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
+        if (scoped_bad_ref()) emit("rb2701", THOST_FTDC_PD_Long, 0);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2
             && !(recovered_close_fill() && recovered_close_filled_.load())) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
@@ -1083,6 +1084,11 @@ public:
             }
             spi_->OnRspQryOrder(&order, nullptr, id, true);
             return 0;
+        }
+        if (scoped_submit_fixture()) {
+            auto other = private_order_row(false, true, scoped_bad_ref() ? "BAD" : "105", "   125");
+            std::strcpy(other.InstrumentID, "hc2701");
+            spi_->OnRspQryOrder(&other, nullptr, id, false);
         }
         if (std::getenv("CTP_FIXTURE_SCOPED_ORDER_QUERY")) {
             if (request->InstrumentID[0] != '\0') {
@@ -1346,6 +1352,14 @@ public:
             }
             spi_->OnRspQryTrade(&queried_open_, nullptr, id, true);
             return 0;
+        }
+        if (scoped_submit_fixture()) {
+            auto other = private_trade_row();
+            std::strcpy(other.InstrumentID, "hc2701");
+            std::strcpy(other.OrderRef, scoped_bad_ref() ? "BAD" : "105");
+            std::strcpy(other.OrderSysID, "   125");
+            spi_->OnRspQryTrade(&other, nullptr, id, false);
+            std::puts("Fixture Trader provided a second startup trade without a rate");
         }
         for (const auto& trade : trades()) {
             auto row = trade_row(trade);
@@ -1637,6 +1651,16 @@ private:
                             std::strcmp(scenario, "public-replay") == 0);
     }
 
+    static bool scoped_submit_fixture() {
+        const auto scope = std::getenv("CTP_FIXTURE_MASS_SCOPE");
+        return scope && (std::strcmp(scope, "funded-submit") == 0 || std::strcmp(scope, "funded-bad-ref") == 0);
+    }
+
+    static bool scoped_bad_ref() {
+        const auto scope = std::getenv("CTP_FIXTURE_MASS_SCOPE");
+        return scope && std::strcmp(scope, "funded-bad-ref") == 0;
+    }
+
     static bool scoped_mass_fixture() {
         return public_mass() && std::getenv("CTP_FIXTURE_MASS_SCOPE") != nullptr;
     }
@@ -1813,13 +1837,15 @@ private:
             return -98;
         }
         const bool first = close_count_ == 0;
+        const char* expected_ref = scoped_submit_fixture() ? (first ? "106" : "107")
+            : (first || rollover_recovery()) ? "101" : "102";
         if (close_count_ >= 2 || id <= insert_id_ || request->RequestID != id ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->AccountID, "funds") != 0 ||
             std::strcmp(request->ExchangeID, "SHFE") != 0 ||
             std::strcmp(request->InstrumentID, "rb2701") != 0 ||
-            std::strcmp(request->OrderRef, (first || rollover_recovery()) ? "101" : "102") != 0 ||
+            std::strcmp(request->OrderRef, expected_ref) != 0 ||
             request->Direction != (first ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
             request->CombOffsetFlag[0] != (first ? THOST_FTDC_OF_Open :
                 rollover_recovery() ? THOST_FTDC_OF_CloseYesterday : THOST_FTDC_OF_CloseToday) ||

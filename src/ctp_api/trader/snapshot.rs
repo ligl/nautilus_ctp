@@ -12,12 +12,14 @@ use super::super::protocol::{sdk_decimal, text};
 
 /// Identity of the native account actually bound by this Trader generation.
 /// Not a deployment namespace or a Nautilus account identifier.
+#[derive(Clone)]
 pub(super) struct CoverageAccount {
     pub(super) broker_id: String,
     pub(super) investor_id: String,
     pub(super) funds_account_id: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,

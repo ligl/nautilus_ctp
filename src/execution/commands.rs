@@ -19,7 +19,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent}};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
 use super::{native_facts::{self, order_id}, reports};
 
 // A generation owns native requests, not another logical order lifecycle.
@@ -417,8 +417,7 @@ fn prepare_member(
     // This is the isolated native-dispatch profile, not the domain of a
     // valid CTP intent or a standard report. Do not widen it until the
     // market-specific physical, fee and recovery consumers are verified.
-    ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
-        "CTP native submit outside validated isolated fixture scope");
+    ensure_isolated_send_scope(intent.instrument_id)?;
     // Preserve the original conservative precheck of the isolated profile;
     // it is not proof of an offset-independent native rule. The general
     // intent and Core instrument metadata no longer assert that scope.
@@ -682,50 +681,67 @@ fn retained_unknown_commission(cache: &Cache, account: AccountId) -> bool {
             .any(|position| position.events.iter().any(unknown))
 }
 
-/// Keep the existing working-order intent/close safety checks at startup.
-/// Recovered orders and fills themselves belong to the common report route.
-/// Only orders actually submitted in this generation enter typed Dispatch.
+/// Validate recovered command evidence per eligible instrument. A conflicting
+/// working order blocks that instrument's native commands, not standard reports.
 pub(super) fn validate_recovered_commands(
-    coverage: &crate::ctp_api::ExecutionCoverage, cache: &Cache,
-    mass: &nautilus_model::reports::ExecutionMassStatus,
-    trader: TraderId, client: ClientId, account: AccountId, exchanges: &[CtpExchange],
-) -> Result<bool> {
+    coverage: &crate::ctp_api::ExecutionCoverage, context: reports::ReportContext<'_>,
+    mass: &nautilus_model::reports::ExecutionMassStatus, trader: TraderId,
+    exchanges: &[CtpExchange], scope: &reports::MassScope<'_>,
+) -> Result<(bool, HashSet<InstrumentId>)> {
+    let reports::ReportContext { cache, client, account } = context;
     coverage.ensure_current()?;
     ensure!(mass.account_id == account && mass.client_id == client,
         "CTP recovery account or route conflict");
-    // A report can be valid while historical active order outcomes are
-    // unknown. The isolated command recovery requires stronger evidence.
-    reports::ensure_active_order_coverage(cache, mass, None, &reports::MassScope::default())?;
-    let reports = mass.order_reports();
-    let mut checked_positions = HashSet::new();
-    for observation in &coverage.orders {
-        let row = observation.order();
-        let id = native_facts::resolve_instrument(cache, &row.instrument, &row.exchange)?;
-        let venue = order_id(id, &row.trading_day, &row.system_id)?;
-        let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
-        if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-            || reports::reconciliation_created_order(cache, report)? {
+    let active = mass.order_reports();
+    let mut instruments: HashSet<_> = active.values()
+        .filter(|row| matches!(row.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled))
+        .map(|row| row.instrument_id).collect();
+    instruments.extend(cache.orders_refs(None, None, None, Some(&account), None).iter()
+        .filter(|order| !order.is_closed() && (order.is_open() || order.is_inflight()
+            || cache.is_order_dispatched(&order.client_order_id())))
+        .map(|order| order.instrument_id()));
+    let mut blocked = HashSet::new();
+    for instrument in instruments {
+        if !scope.includes(instrument) || ensure_isolated_send_scope(instrument).is_err()
+            || !exchanges.contains(&split_future_id(&instrument)?.1) {
             continue;
         }
-        let owner = report.client_order_id.context("Missing local Core order identity")?;
-        let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
-        ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
-            "CTP isolated local command recovery outside validated fixture scope");
-        ensure!(intent.instrument_id == id && row.offset == Some(intent.offset)
-            && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
-            "CTP active recovery native terms conflict with Core intent");
-        if let Some(position_id) = intent.position_id {
-            let position = cache.position(&position_id).context("Missing recovered logical close position")?;
-            validate_logical_close_scope(&position, &intent, account)?;
-            if checked_positions.insert(position_id) {
-                logical_close_available(cache, &position, None)?;
+        let result = (|| -> Result<()> {
+            let selected = reports::MassScope::new(cache, std::slice::from_ref(&instrument))?;
+            reports::ensure_active_order_coverage(cache, mass, None, &selected)?;
+            let mut checked_positions = HashSet::new();
+            for observation in &coverage.orders {
+                let row = observation.order();
+                if !selected.includes_native(&row.exchange, &row.instrument) { continue; }
+                let id = native_facts::resolve_instrument(cache, &row.instrument, &row.exchange)?;
+                let venue = order_id(id, &row.trading_day, &row.system_id)?;
+                let report = active.get(&venue).context("CTP recovery missing validated order report")?;
+                if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                    || reports::reconciliation_created_order(cache, report)? {
+                    continue;
+                }
+                let owner = report.client_order_id.context("Missing local Core order identity")?;
+                let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
+                ensure!(intent.instrument_id == id && row.offset == Some(intent.offset)
+                    && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
+                    "CTP active recovery native terms conflict with Core intent");
+                if let Some(position_id) = intent.position_id {
+                    let position = cache.position(&position_id).context("Missing recovered logical close position")?;
+                    validate_logical_close_scope(&position, &intent, account)?;
+                    if checked_positions.insert(position_id) {
+                        logical_close_available(cache, &position, None)?;
+                    }
+                }
             }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            log::warn!("CTP native commands unavailable for {instrument}: {error:#}");
+            blocked.insert(instrument);
         }
     }
     coverage.ensure_current()?;
-    // Preserve the existing unknown-fee exposure guard without rebuilding
-    // a second copy of terminal orders or their trades.
-    Ok(retained_unknown_commission(cache, account))
+    Ok((retained_unknown_commission(cache, account), blocked))
 }
 
 #[cfg(test)]

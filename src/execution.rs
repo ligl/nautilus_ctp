@@ -56,7 +56,7 @@ use crate::{
 #[cfg(test)]
 use crate::ctp_api::{ReportBatch, ReportQuery, ReportRows};
 
-use worker::{CancelCommands, CoverageRequest, TraderWorker, WorkerRequest};
+use worker::{CancelCommands, CoverageRequest, NativeCommandSeed, TraderWorker, WorkerRequest};
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
@@ -466,6 +466,8 @@ impl ExecutionClient for CtpExecutionClient {
                 physical,
                 attempts: commands::CommandAttempts::default(),
                 baseline_day: None,
+                command_scope: Vec::new(),
+                blocked_commands: Default::default(),
                 unknown_fee: false,
                 pending_local: 0,
             };
@@ -536,7 +538,6 @@ impl ExecutionClient for CtpExecutionClient {
         );
         let isolated = self.native_send_enabled();
         if self.execution_routes.is_active(generation) {
-            ensure!(!isolated, "CTP startup execution routes already installed for this generation");
             return self.generate_repeat_mass(generation, instruments).await.map(Some);
         }
         ensure!(self.has_initial_execution_evidence(),
@@ -552,29 +553,46 @@ impl ExecutionClient for CtpExecutionClient {
                 generation,
                 response: sender,
             }))?;
-        let (mut coverage, rates) = receiver
+        let (coverage, rates) = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
         let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader session evidence unavailable")?;
         let (report, command_seed) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            // The isolated send fixture still needs its account-wide
-            // command baseline. The public route uses LiveNode's scope.
-            let scope = reports::MassScope::new(&cache, if isolated { &[] } else { instruments })?;
-            scope.retain_rows(&mut coverage.orders, &mut coverage.trades, &mut coverage.positions);
+            // Keep the complete native observation for OrderRef allocation.
+            // Standard reports and their witnesses follow the requested scope.
+            let scope = reports::MassScope::new(&cache, instruments)?;
+            let scoped = (!instruments.is_empty()).then(|| {
+                let mut scoped = coverage.clone();
+                scope.retain_rows(&mut scoped.orders, &mut scoped.trades, &mut scoped.positions);
+                scoped
+            });
+            let report_coverage = scoped.as_ref().unwrap_or(&coverage);
             // Standard reports use the same economic evidence irrespective
             // of command admission. A fixture fee oracle is never an input.
             let report = reports::project_mass_status(
-                &coverage, &cache, self.client_id, self.account_id(), self.venue(),
+                report_coverage, &cache, self.client_id, self.account_id(), self.venue(),
                 rates.as_deref(), &scope,
             )?;
             let command_seed = if isolated {
-                let unknown_fee = commands::validate_recovered_commands(&coverage, &cache, &report,
-                    self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
-                let instruments = report.order_reports().values().map(|row| row.instrument_id)
+                let (unknown_fee, blocked) = commands::validate_recovered_commands(report_coverage,
+                    reports::ReportContext { cache: &cache, client: self.client_id, account: self.account_id() },
+                    &report, self.trader_id, &self.config.exchanges, &scope)?;
+                let covered_instruments = report.order_reports().values().map(|row| row.instrument_id)
+                    .filter(|id| crate::ctp_api::ensure_isolated_send_scope(*id).is_ok()
+                        && crate::common::enums::split_future_id(id).is_ok_and(|(_, exchange)| self.config.exchanges.contains(&exchange)))
                     .collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>();
-                let physical = match inventory::project_close_constraints(&coverage, &cache)
+                // Known markets outside isolated command admission cannot
+                // invalidate the eligible native physical observation.
+                let mut physical_coverage = report_coverage.clone();
+                let physical_market = |exchange: &Result<crate::common::enums::CtpExchange, crate::common::enums::UnknownCtpExchange>| {
+                    exchange.as_ref().is_err() || exchange.as_ref().is_ok_and(|market|
+                        *market == crate::common::enums::CtpExchange::Shfe && self.config.exchanges.contains(market))
+                };
+                physical_coverage.orders.retain(|row| physical_market(&row.exchange));
+                physical_coverage.positions.retain(|row| physical_market(&row.exchange));
+                let physical = match inventory::project_close_constraints(&physical_coverage, &cache)
                     .and_then(|rows| inventory::PhysicalInventory::from_baseline(&rows))
                 {
                     Ok(projection) => Some(projection),
@@ -583,22 +601,23 @@ impl ExecutionClient for CtpExecutionClient {
                         None
                     }
                 };
-                Some((unknown_fee, instruments, physical))
+                Some(NativeCommandSeed { scope: instruments.to_vec(), blocked, unknown_fee,
+                    instruments: covered_instruments, physical })
             } else { None };
             // All startup facts use the same report owner. Dispatch starts
             // with no restored typed orders or terminal receipts.
             coverage.ensure_current()?;
             self.execution_routes.activate(
                 routing::RouteActivation { generation, current: &self.generation, evidence: &session_evidence },
-                &cache, &report, &coverage.orders, &coverage.trades, !isolated,
+                &cache, &report, &report_coverage.orders, &report_coverage.trades, !isolated,
             )?;
             (report, command_seed)
         };
-        if let Some((unknown_fee, instruments, physical)) = command_seed {
+        if let Some(seed) = command_seed {
             let (response, result) = oneshot::channel();
             self.worker_requests.as_ref().context("CTP Trader is not connected")?
                 .try_send(WorkerRequest::InstallRoutes { generation, coverage: Box::new(coverage),
-                    unknown_fee, instruments, physical, response })?;
+                    seed, response })?;
             result.await.context("CTP Trader stopped during isolated route installation")??;
             ensure!(
                 self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),

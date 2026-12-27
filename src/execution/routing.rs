@@ -137,6 +137,16 @@ impl ExecutionRoutes {
         Ok(())
     }
 
+    /// Native allocation may fail before any command was admitted. Preserve
+    /// the standard private route without enabling typed delivery.
+    pub(super) fn disable_native_dispatch(&self, generation: u64) -> Result<()> {
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_mut().filter(|routes| routes.generation == generation && routes.fault.is_none())
+            .context("CTP report route unavailable for native admission")?;
+        routes.public_report_scope = true;
+        Ok(())
+    }
+
     pub(super) fn is_active(&self, generation: u64) -> bool {
         self.active.lock().is_ok_and(|active| active.as_ref().is_some_and(|routes| routes.generation == generation))
     }

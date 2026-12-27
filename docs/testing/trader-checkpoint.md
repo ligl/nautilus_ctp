@@ -2,6 +2,23 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2026-12-27：标准报告与隔离原生命令准入
+
+基线 `8d29ad4`；实际验证源码及测试 diff SHA-256 `a1a80517f2d0b83e509bff0fc3920e4250ba2b007425f08711311790d5837aa8`，qcore、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。
+
+- 两套 ABI 的实际 LiveNode 夹具均验证启动范围仅选 RB，范围外 HC 历史成交缺费用，完整原生快照保留该会话 OrderRef 105。RB 隔离开平单使用 106、107，成交、账户和持仓断言通过。另一个场景中范围外当前会话引用 `BAD` 不可用于数字分配，RB 启动报告可用，提交在实际发送前拒绝，原生报撤调用均为零。
+- 工作单恢复中，原生平仓 offset 与 Core 意图冲突、前一交易日活动单覆盖冲突分别保留标准报告，受影响合约撤单拒绝且没有原生报撤调用。命令范围与恢复阻塞在当前代次内有效；物理投影对未确定的持仓/冻结仍保持保守约束，共享资金的未知费用仍限制开仓。
+
+| 离线命令 | CTP | OpenCTP |
+| --- | --- | --- |
+| `cargo test --locked --offline --no-default-features --features <family>,md-store --lib` | 550 通过、21 忽略 | 550 通过、21 忽略 |
+| `python3 tests/regression/run-native-command-fixture.py --family <family> --startup-scope` | 7/7 | 7/7 |
+| 同入口 `--working-recovery` | 7/7 | 7/7 |
+| 同入口 `--canceled-fill-recovery` | 5/5 | 5/5 |
+| 同入口 `--persistence` | 4/4 两进程场景 | 4/4 两进程场景 |
+
+最终十项命令均退出 0；日志及状态表见本机 `test_data/local/evidence/validation/native-admission-scope.e7BNZC`，SHA256SUMS 全部核对通过，源码及测试 diff 与执行前一致。较早的 CTP 验证 `native-admission-scope.vR6wJw` 仅包含新增引用异常用例前的结果。本轮未执行无 SDK、完整项目驱动、Release、高精度和实际前置验证。公开客户端发送门禁仍关闭；跨市场生产准入、未知费用的标准恢复、真实结算、物理冻结覆盖和容量仍待验证。
+
 ## 2026-12-26：启动仓位报告契约收敛
 
 基线 `b72e151`；实际验证源码及测试 diff SHA-256 `9bd7c085bac2335ce9e39a087427841b405e3a79e900acbf0b63c6eaddc92be1`，qcore、Rust 1.100.1、锁定 Nautilus a9acb694、默认精度 Debug、`CARGO_BUILD_JOBS=4`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_INCREMENTAL=0`、`RUSTFLAGS=-D warnings`、离线。非测试发送门禁保持关闭。

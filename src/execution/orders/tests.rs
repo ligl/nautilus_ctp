@@ -42,7 +42,8 @@ fn test_worker(emitter: ExecutionEventEmitter, rates: Option<CommissionRateObser
         generation_sequence: Arc::new(AtomicU64::new(1)), session_evidence: Arc::new(Mutex::new(None)),
         execution_routes: routes, rates: rates.map(Arc::new), local_orders: LocalOrders::default(),
         physical: Some(physical), attempts: CommandAttempts::default(),
-        baseline_day: None, unknown_fee: false, pending_local: 0,
+        baseline_day: None, command_scope: Vec::new(), blocked_commands: Default::default(),
+        unknown_fee: false, pending_local: 0,
     }
 }
 

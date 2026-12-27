@@ -145,7 +145,8 @@ impl TraderWorker {
                 TraderPrivateEvent::Order(_, observation) => observation.traded != 0 || observation.offset != Some(Offset::Open),
                 TraderPrivateEvent::Trade(..) => true,
                 TraderPrivateEvent::Command(..) => false,
-            } && !routes.is_covered_replay(epoch, &event)?;
+            } && identity.is_none_or(|(id, _, _)| self.physical_in_scope(id))
+                && !routes.is_covered_replay(epoch, &event)?;
             // External and local fills require the same strict prior
             // rate evidence. Reports additionally require a known fee.
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,

@@ -535,13 +535,16 @@ def main():
                 assert expected in result.stdout and not marker.exists(), case
             return
         if args.startup_scope:
-            for scope in ("funded", "unpriced", "account", "funded-position-difference", "funded-flat-difference"):
+            for scope in ("funded", "unpriced", "account", "funded-position-difference", "funded-flat-difference", "funded-submit", "funded-bad-ref"):
                 marker = Path(directory) / f"scope-{scope}"
-                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="public-mass",
+                submit = scope == "funded-submit"
+                isolated = submit or scope == "funded-bad-ref"
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="r1-fill" if isolated else "public-mass",
                                  CTP_FIXTURE_MASS_SCOPE=scope,
-                                 CTP_FIXTURE_FEE_MODE="settlement-rates",
-                                 CTP_FIXTURE_LOGIN_DAY=time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600)),
+                                 CTP_FIXTURE_FEE_MODE="" if isolated else "settlement-rates",
                                  CTP_FIXTURE_PRIVATE_TRADE_FILE=str(marker))
+                if not isolated:
+                    child_env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
                 result = subprocess.run(
                     ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                      "--lib", "execution::tests::standard_execution::native_live_node_orders",
@@ -553,8 +556,14 @@ def main():
                 assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scope
                 assert result.stdout.count("Fixture Trader provided a second startup trade without a rate") == 1, scope
                 assert result.stdout.count("Fixture Trader released") == 1, scope
-                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scope
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == (2 if submit else 0), scope
                 assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scope
+                if isolated:
+                    expected = ("standard LiveNode execution: r1-fill PASS" if submit else
+                                "Scoped startup report remained usable despite unavailable native order allocator")
+                    assert expected in result.stdout, scope
+                    assert not marker.exists(), scope
+                    continue
                 expected = ("standard LiveNode execution: public-mass PASS" if scope == "funded"
                             else "Scoped startup Core retained unresolved position after applying the native fill"
                             if scope in ("funded-position-difference", "funded-flat-difference")

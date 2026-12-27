@@ -497,7 +497,8 @@ impl DataActor for FixtureStrategy {
             return self.cancel_order(owner, None, None);
         }
         if matches!(self.scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
-            anyhow::bail!("Recovery-conflict strategy must not start");
+            let target = ClientOrderId::from(if self.scenario == "r3-close-offset-conflict" { "O-CLOSE" } else { "O-OPEN" });
+            return self.cancel_order(target, None, None);
         }
         if self.scenario == "r3-recovered-close-fill" {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
@@ -641,6 +642,12 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
+        if std::env::var("CTP_FIXTURE_MASS_SCOPE").as_deref() == Ok("funded-bad-ref") {
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-OPEN"));
+            assert_eq!(event.reason.as_str(), "CTP execution unavailable before send");
+            self.finish(OrderStatus::Denied);
+            return;
+        }
         if self.scenario == "commission-empty" {
             assert_eq!(event.reason.as_str(), "CTP opening commission rate unavailable");
             if event.client_order_id == ClientOrderId::from("O-OPEN") {
@@ -663,6 +670,12 @@ nautilus_strategy!(FixtureStrategy, {
         self.finish(OrderStatus::Canceled);
     }
     fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        if matches!(self.scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
+            assert_eq!(event.reason.as_str(), "CTP execution unavailable before send");
+            assert!(event.causation_id.is_some());
+            self.finish(OrderStatus::Accepted);
+            return;
+        }
         assert!(matches!(self.scenario.as_str(), "cancel-denied" | "batch-cancel-denied"));
         let reason = if self.scenario == "cancel-denied" {
             "Unsupported CTP cancellation parameters"
@@ -863,7 +876,7 @@ async fn native_live_node_orders() -> Result<()> {
     }).transpose()?;
     let reconciliation_instrument_ids = match mass_scope.as_deref() {
         None | Some("account") => None,
-        Some("funded" | "funded-position-difference" | "funded-flat-difference") => Some(vec![fee_id.to_string()]),
+        Some("funded" | "funded-position-difference" | "funded-flat-difference" | "funded-submit" | "funded-bad-ref") => Some(vec![fee_id.to_string()]),
         Some("unpriced") => Some(vec![other_definition.as_ref().unwrap().id.to_string()]),
         Some(value) => anyhow::bail!("Unknown startup fixture scope {value}"),
     };
@@ -945,6 +958,9 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     if let Some(other) = other_definition {
         node.kernel().cache().borrow_mut().add_instrument(other.into())?;
+    }
+    if matches!(mass_scope.as_deref(), Some("funded-submit" | "funded-bad-ref")) {
+        node.kernel().cache().borrow_mut().add_instrument(definition.clone().into())?;
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
@@ -1219,6 +1235,20 @@ async fn native_live_node_orders() -> Result<()> {
         println!("Canceled startup recovery refused: {expected}");
         return Ok(());
     }
+    if mass_scope.as_deref() == Some("funded-bad-ref") {
+        run?;
+        assert_eq!(*terminal.borrow(), Some(OrderStatus::Denied));
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].status(), OrderStatus::Denied);
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+        }
+        node.dispose();
+        println!("Scoped startup report remained usable despite unavailable native order allocator");
+        return Ok(());
+    }
     if matches!(mass_scope.as_deref(), Some("funded-position-difference" | "funded-flat-difference")) {
         let error = run.expect_err("Unresolved native position must fail startup in Core");
         assert!(format!("{error:#}").contains("Unresolved positions during startup reconciliation"), "{error:#}");
@@ -1360,14 +1390,10 @@ async fn native_live_node_orders() -> Result<()> {
         return Ok(());
     }
     if matches!(scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
-        let error = run.expect_err("Conflicting Core recovery facts must block startup");
-        let expected_error = if scenario == "r3-close-offset-conflict" {
-            "CTP active recovery native terms conflict with Core intent"
-        } else {
-            "Cached active CTP order is absent from the query batch"
-        };
-        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
-        assert!(terminal.borrow().is_none());
+        run?;
+        assert_eq!(*terminal.borrow(), Some(OrderStatus::Accepted));
+        let target = ClientOrderId::from(if scenario == "r3-close-offset-conflict" { "O-CLOSE" } else { "O-OPEN" });
+        assert_eq!(cache.borrow().order(&target).context("Missing retained order")?.status(), OrderStatus::Accepted);
         node.dispose();
         drop(node);
         println!("standard LiveNode execution: {scenario} PASS");
