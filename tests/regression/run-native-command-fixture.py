@@ -303,7 +303,9 @@ def run_persistence(args, env, directory, recovery_scenario):
             env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
             env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(directory / "replay-trade")
         persisted_position = None
-        for scenario in ("public-mass" if public else "r3-seed", recovery_scenario):
+        unresolved = recovery_scenario in ("r3-unconfirmed", "r3-unconfirmed-ambiguous")
+        seed_scenario = "public-mass" if public else "insert-unknown-no-reply" if unresolved else "r3-seed"
+        for scenario in (seed_scenario, recovery_scenario):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             if public:
                 env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
@@ -322,7 +324,7 @@ def run_persistence(args, env, directory, recovery_scenario):
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            assert result.stdout.count("Fixture Trader received one order insert") == (0 if public else 1), scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == (0 if public or (unresolved and scenario == recovery_scenario) else 1), scenario
             assert result.stdout.count("Fixture Trader received one order action") == 0, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
@@ -353,6 +355,12 @@ def run_persistence(args, env, directory, recovery_scenario):
                     assert stamp
                     env["CTP_FIXTURE_REPLAY_TIME"] = stamp[1]
                 continue
+            if unresolved:
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == (1 if scenario == seed_scenario else 0), scenario
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scenario
+                if scenario == "r3-unconfirmed-ambiguous":
+                    assert "Fixture Trader returned an unassociated prior-session order" in result.stdout
+                continue
             if scenario == recovery_scenario:
                 assert "Fixture Trader final funds report" in result.stdout
         print(f"standard Core persistence recovery {recovery_scenario}: PASS", flush=True)
@@ -376,6 +384,8 @@ def main():
                        help="run only reconnect and explicit Core reconciliation scenarios")
     modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
+    modes.add_argument("--unconfirmed-restart", action="store_true",
+                       help="two-process unresolved submission recovery with empty or ambiguous native coverage")
     modes.add_argument("--rollover-identity", action="store_true",
                        help="two-process Redis rollover with adversarial prior-day native ID reuse")
     modes.add_argument("--prior-active-orders", action="store_true",
@@ -596,8 +606,12 @@ def main():
             env["CTP_FIXTURE_ROLLOVER_REUSE_IDS"] = "1"
             run_persistence(args, env.copy(), Path(directory), "r4-rollover")
             return
+        if args.unconfirmed_restart:
+            for scenario in ("r3-unconfirmed", "r3-unconfirmed-ambiguous"):
+                run_persistence(args, env.copy(), Path(directory), scenario)
+            return
         if args.persistence:
-            for scenario in ("public-replay", "r3-covered", "r4-rollover"):
+            for scenario in ("public-replay", "r3-covered", "r4-rollover", "r3-unconfirmed", "r3-unconfirmed-ambiguous"):
                 run_persistence(args, env.copy(), Path(directory), scenario)
             # Preserve the ordinary rollover and the separately accepted
             # adversarial raw-ID reuse case in the full persistence suite.

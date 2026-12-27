@@ -243,7 +243,7 @@ impl FixtureStrategy {
     fn submit(&mut self, position: Option<PositionId>) -> Result<()> {
         let opening = position.is_none();
         let retry = opening && (self.opening_position.borrow().is_some()
-            || (self.scenario == "commission-empty"
+            || (matches!(self.scenario.as_str(), "commission-empty" | "r3-unconfirmed")
                 && self.cache().order(&ClientOrderId::from("O-OPEN")).is_some()));
         let order = self.order().limit(
             "rb2701-XSGE.CTP".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
@@ -406,6 +406,15 @@ impl DataActor for FixtureStrategy {
             }
             self.finish(OrderStatus::Accepted);
             return Ok(());
+        }
+        if self.scenario == "r3-unconfirmed" {
+            {
+                let cache = self.cache();
+                let order = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing persisted unresolved order")?;
+                ensure!(order.status() == OrderStatus::Submitted && order.venue_order_id().is_none()
+                    && order.trade_ids().is_empty(), "Core changed unresolved submission without native evidence");
+            }
+            return self.submit(None);
         }
         if self.scenario == "commission-bootstrap-empty" {
             self.handle.stop();
@@ -645,6 +654,12 @@ nautilus_strategy!(FixtureStrategy, {
             self.finish(OrderStatus::Denied);
             return;
         }
+        if self.scenario == "r3-unconfirmed" {
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-RETRY"));
+            assert_eq!(event.reason.as_str(), "CTP native command scope unavailable");
+            self.finish(OrderStatus::Denied);
+            return;
+        }
         if self.scenario == "commission-empty" {
             assert_eq!(event.reason.as_str(), "CTP opening commission rate unavailable");
             if event.client_order_id == ClientOrderId::from("O-OPEN") {
@@ -839,7 +854,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
+        "r3-unconfirmed" | "r3-unconfirmed-ambiguous" | "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
         "runtime-private-stop" | "r4-prior-active-observe" => OrderStatus::Accepted,
         "runtime-timeout-recovery" => OrderStatus::Canceled,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
@@ -889,7 +904,7 @@ async fn native_live_node_orders() -> Result<()> {
     };
     let routing = config.routing();
     let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;
-    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
+    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover" | "insert-unknown-no-reply" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
     let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "r4-prior-active-observe" | "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
@@ -905,7 +920,7 @@ async fn native_live_node_orders() -> Result<()> {
         LoggerConfig::from_spec("stdout=Warn;is_colored=false")?
     };
     let mut exec_config = LiveExecutionEngineConfig {
-        reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
+        reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous"),
         generate_missing_orders: false,
         reconciliation_instrument_ids,
         ..Default::default()
@@ -1250,6 +1265,35 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(terminal.borrow().is_none(), "Strategy ran without complete recovery evidence");
         node.dispose();
         println!("Canceled startup recovery refused: {expected}");
+        return Ok(());
+    }
+    if matches!(scenario.as_str(), "r3-unconfirmed" | "r3-unconfirmed-ambiguous") {
+        if scenario == "r3-unconfirmed" {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Denied));
+        } else {
+            let error = run.expect_err("Ambiguous native ownership must prevent startup");
+            assert!(format!("{error:#}").contains("unconfirmed local order prevents external identity classification"), "{error:#}");
+            assert!(terminal.borrow().is_none());
+        }
+        {
+            let cache = cache.borrow();
+            let order = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing persisted submission")?;
+            assert_eq!(order.status(), OrderStatus::Submitted);
+            assert!(order.venue_order_id().is_none());
+            assert!(order.trade_ids().is_empty());
+            assert_eq!(order.filled_qty(), Quantity::from(0));
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            let orders = cache.orders_refs(None, None, None, None, None);
+            assert_eq!(orders.len(), if scenario == "r3-unconfirmed" { 2 } else { 1 });
+            if scenario == "r3-unconfirmed" {
+                let retry = cache.order(&ClientOrderId::from("O-RETRY")).context("Missing denied retry")?;
+                assert_eq!(retry.status(), OrderStatus::Denied);
+                assert!(retry.venue_order_id().is_none());
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
     if fee_mode == "unknown" {

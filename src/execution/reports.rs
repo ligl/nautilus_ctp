@@ -19,7 +19,7 @@ pub(super) use mass::{
     project_mass_status,
 };
 pub(super) use orders::{
-    check_report_terms, independent_order_reports, order_report_for_venue,
+    blocks_external_order, check_report_terms, independent_order_reports, order_report_for_venue,
     order_report_with_cancel_witness, project_targeted_report, reconciliation_created_order,
     resolve_query_identity, targeted_order_report,
 };

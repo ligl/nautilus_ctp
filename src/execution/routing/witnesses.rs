@@ -1,6 +1,6 @@
 //! The sole active-generation state and its bounded native witness indexes.
 
-use std::{collections::{HashMap, hash_map::Entry}, sync::Arc};
+use std::{collections::{HashMap, HashSet, hash_map::Entry}, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
@@ -81,6 +81,7 @@ pub(super) struct ActiveExecutionRoutes {
     // The worker owns local typed delivery. Both routes retain
     // native fees here, but only public report routes retain query-first fees.
     pub(super) public_report_scope: bool,
+    pub(super) unresolved_instruments: HashSet<InstrumentId>,
     pub(super) definitions: HashMap<CtpExchange, HashMap<String, InstrumentAny>>,
     pub(super) core_attributions: HashMap<VenueOrderId, OrderContext>,
     pub(super) native_orders: HashMap<VenueOrderId, NativeOrderWitness>,

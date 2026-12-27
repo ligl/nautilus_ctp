@@ -9,7 +9,7 @@ use nautilus_model::{
     events::OrderEventAny,
     identifiers::{AccountId, ClientId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
     reports::OrderStatusReport,
     types::Quantity,
 };
@@ -111,6 +111,20 @@ pub(in crate::execution) fn independent_order_reports(
     Ok(reports)
 }
 
+/// An unresolved local submission may own an unbound native order. The
+/// account must be proven different before treating it as unrelated.
+pub(in crate::execution) fn blocks_external_order(cache: &Cache, order: &OrderAny, account: AccountId) -> bool {
+    if order.venue_order_id().is_some()
+        || !(order.is_inflight() || cache.is_order_dispatched(&order.client_order_id()))
+    {
+        return false;
+    }
+    let owner = cache.client_id(&order.client_order_id());
+    let bound_account = order.account_id()
+        .or_else(|| owner.and_then(|id| cache.account_id_for_client(id).copied()));
+    bound_account.is_none_or(|id| id == account)
+}
+
 /// Restore an already established order association from the standard Core
 /// cache. Never derive ownership from price, quantity or a native OrderRef.
 pub(super) fn correlate_cached_order(
@@ -122,21 +136,9 @@ pub(super) fn correlate_cached_order(
         // Core owns external-order discovery. An unconfirmed local submit
         // on the same account/contract could be this very native order; do
         // not let a venue-only report misclassify it as external.
-        for order in cache.orders_refs(None, Some(&report.instrument_id), None, None, None) {
-            if order.venue_order_id().is_some()
-                || !(order.is_inflight() || cache.is_order_dispatched(&order.client_order_id()))
-            {
-                continue;
-            }
-            let owner = cache.client_id(&order.client_order_id());
-            let bound_account = order
-                .account_id()
-                .or_else(|| owner.and_then(|id| cache.account_id_for_client(id).copied()));
-            ensure!(
-                bound_account.is_some_and(|id| id != report.account_id),
-                "CTP unconfirmed local order prevents external identity classification"
-            );
-        }
+        ensure!(!cache.orders_refs(None, Some(&report.instrument_id), None, None, None)
+            .iter().any(|order| blocks_external_order(cache, order, report.account_id)),
+            "CTP unconfirmed local order prevents external identity classification");
         return Ok(());
     };
     let order = cache

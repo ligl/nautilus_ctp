@@ -571,7 +571,8 @@ public:
         std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : ((new_day_recovery() || lifecycle_next_day()) ? "20261202" : "20261201"));
         if (std::getenv("CTP_FIXTURE_SEND_SCENARIO")) {
             response.FrontID = 7;
-            response.SessionID = new_day_recovery() ? -44 : -42;
+            const std::string scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            response.SessionID = new_day_recovery() || scenario == "r3-unconfirmed" || scenario == "r3-unconfirmed-ambiguous" ? -44 : -42;
             std::strcpy(response.MaxOrderRef, "100");
         }
         spi_->OnRspUserLogin(&response, nullptr, id, true);
@@ -1198,6 +1199,12 @@ public:
                 auto row = multi_cancel_row(i);
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
+        }
+        if (const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strcmp(scenario, "r3-unconfirmed-ambiguous") == 0) {
+            auto row = private_order_row(false, false, "101", "     42");
+            spi_->OnRspQryOrder(&row, nullptr, id, false);
+            std::puts("Fixture Trader returned an unassociated prior-session order");
         }
         if (prior_active_observation()) {
             // Complete current-day query, no historical order evidence.

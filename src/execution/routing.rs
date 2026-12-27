@@ -16,6 +16,7 @@ use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmi
 use nautilus_model::{
     identifiers::VenueOrderId,
     instruments::{Instrument, InstrumentAny},
+    orders::Order,
     reports::ExecutionMassStatus,
 };
 use tokio::sync::Notify;
@@ -68,8 +69,13 @@ impl ExecutionRoutes {
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         public_report_scope: bool) -> Result<()> {
         let RouteActivation { generation, current, evidence: session_evidence } = activation;
+        // A restarted submission has no worker-local selector. Keep the
+        // query identity restriction for the account-wide private stream too.
+        let unresolved_instruments = cache.orders_refs(None, None, None, None, None).iter()
+            .filter(|order| reports::blocks_external_order(cache, order, mass.account_id))
+            .map(|order| order.instrument_id()).collect();
         let mut routes = ActiveExecutionRoutes { generation, account: mass.account_id, public_report_scope,
-            definitions: HashMap::new(), core_attributions: HashMap::new(),
+            unresolved_instruments, definitions: HashMap::new(), core_attributions: HashMap::new(),
             native_orders: HashMap::new(), report_order_count: 0, held: HashMap::new(), held_count: 0, trades: HashMap::new(), fault: None };
         // Preallocate existing bounded witness budgets during activation,
         // outside private delivery. The isolated route also binds local orders.

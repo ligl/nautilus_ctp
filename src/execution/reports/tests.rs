@@ -558,8 +558,9 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
     assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
     let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
     assert!(
-        ensure_cache_covered(&unresolved_cache, &empty, "20261211", &MassScope::default()).is_err()
+        ensure_cache_covered(&unresolved_cache, &empty, "20261211", &MassScope::default()).is_ok()
     );
+    assert!(ensure_active_order_coverage(&unresolved_cache, &empty, None, &MassScope::default()).is_err());
     let cmd = GenerateOrderStatusReport::new(
         UUID4::new(),
         0.into(),
@@ -577,6 +578,52 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
     let mut unrelated_account = report();
     unrelated_account.account_id = AccountId::from("CTP-OTHER");
     correlate_cached_order(&unresolved_cache, client, &mut unrelated_account).unwrap();
+
+    // A later private callback must observe the same ownership restriction
+    // as the startup query, including when the initial report was empty.
+    drop(pending);
+    unresolved_cache.add_instrument(crate::execution::commands::tests::contract()).unwrap();
+    use crate::execution::routing::{ExecutionRoutes, RouteActivation};
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_live::execution::emitter::ExecutionEventEmitter;
+    let day = "20261211";
+    let at = event_time(day, "09:02:00").unwrap();
+    let row = OrderSnapshot {
+        local: crate::ctp_api::LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "101".into() },
+        order_status: b'3' as i8, order_submit_status: b'3' as i8,
+        exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
+        side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+        is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+        price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+        cancel_time: String::new(), trading_day: day.into(),
+    };
+    let trade = TradeSnapshot {
+        order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+        system_id: "123".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+        offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+        date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+    };
+    for public in [true, false] {
+        let routes = ExecutionRoutes::default();
+        routes.activate(RouteActivation { generation: 1, current: &std::sync::atomic::AtomicU64::new(1),
+            evidence: &crate::ctp_api::TraderSessionEvidence::for_test() },
+            &unresolved_cache, &empty, &[], &[], public).unwrap();
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader, account,
+            nautilus_model::enums::AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        for event in [
+            crate::ctp_api::TraderPrivateEvent::Order(at, std::sync::Arc::new(InvestorRow::order_for_test(
+                row.clone(), "test", "investor", "funds", "    123"))),
+            crate::ctp_api::TraderPrivateEvent::Trade(at, std::sync::Arc::new(InvestorRow::trade_for_test(
+                trade.clone(), "test", "investor"))),
+        ] {
+            let error = routes.deliver_live(1, day, &emitter, event, None).unwrap_err();
+            assert!(error.to_string().contains("unconfirmed local order prevents external identity classification"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     assert_eq!(unrelated_account.client_order_id, None);
 }
 

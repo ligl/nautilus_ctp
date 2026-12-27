@@ -253,6 +253,8 @@ impl ExecutionRoutes {
         ensure!(canceled_at.is_none_or(|canceled_at| ts_event <= canceled_at),
             "CTP private trade timestamp follows retained cancellation");
         let owner = recovered.as_ref().map(|order| &order.context).or_else(|| routes.core_attributions.get(&venue));
+        ensure!(owner.is_some() || !routes.unresolved_instruments.contains(&instrument),
+            "CTP unconfirmed local order prevents external identity classification");
         if let Some(context) = owner {
             ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
                 && context.is_reduce_only == (offset != Offset::Open) && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
@@ -342,10 +344,10 @@ impl ActiveExecutionRoutes {
         if let Some(context) = self.core_attributions.get(&report.venue_order_id) {
             reports::check_report_terms(context, &report)?;
             report.client_order_id = Some(context.identity.client_order_id);
+        } else {
+            ensure!(!self.unresolved_instruments.contains(&definition.id()),
+                "CTP unconfirmed local order prevents external identity classification");
         }
-        // Unbound public orders take the normal external report route.
-        // This client has no local send path; initial mass composition
-        // rejects ambiguous unresolved local identities before activation.
         Ok(report)
     }
 }

@@ -408,9 +408,21 @@ pub(in crate::execution) fn ensure_active_order_coverage(
         {
             continue;
         }
-        let venue = order
-            .venue_order_id()
-            .context("Cached CTP order has no verified venue identity")?;
+        let Some(venue) = order.venue_order_id() else {
+            // A completed query cannot establish a missing submission outcome.
+            // Startup leaves the submitted Core order unresolved; native command
+            // admission still requires positive identity coverage.
+            if report_day.is_some()
+                && order.status() == OrderStatus::Submitted
+                && cache.client_id(&order.client_order_id()) == Some(&report.client_id)
+                && cache.venue_order_id(&order.client_order_id()).is_none()
+            {
+                log::warn!("CTP submitted order {} remains unresolved without native identity",
+                    order.client_order_id());
+                continue;
+            }
+            anyhow::bail!("Cached CTP order has no verified venue identity");
+        };
         let Some(row) = reports.get(&venue) else {
             if let Some(day) = report_day
                 && matches!(
