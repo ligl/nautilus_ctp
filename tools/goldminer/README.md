@@ -343,8 +343,8 @@ H3 时间审计同时报告 `conditional_minute_membership`：在同一单调
 
 ### H4 首个独立历史 Bar 研究入口
 
-`history_bars.py download` / `audit` 限定 SHFE RB 实际合约和一个
-已收盘业务日，需要完整原生 instrument capture。前者使用 SDK history
+`history_bars.py download` / `audit` 支持 SHFE RB 或 DCE Y 实际月份合约和一个
+已收盘业务日，需要对应交易所及合约的完整原生 instrument capture。前者使用 SDK history
 60s/1d，显式无复权、不填充，分别保留 JSONL、查询范围、SHA 和失败
 类型；后者仅离线读原始证据及独立 WH6 min1/day CSV。按固定计划
 窗口、SDK 带时区 bob/eob 与 WH6 起点明确比较 OHLCV；缺失、重复或
@@ -352,3 +352,43 @@ H3 时间审计同时报告 `conditional_minute_membership`：在同一单调
 完整分钟时另外对照 1m 合成 vs GM 1d。OBSERVED_MATCH 不是最终性、
 覆盖、可见性或生产授权；DIAGNOSTIC_ONLY 不代表匹配。产物不
 合成 CTP Tick、不输出 Nautilus 数据集，退出0为工具执行成功。
+
+#### DCE 豆油（Y）取证
+
+使用具体合约（例如 `DCE.y2709`），不要使用主连或指数合约。必须提供
+成功完成的真实 Trader Instrument 查询，且合约有效期覆盖目标业务日。
+价格网格取该定义的 PriceTick；2026-04-10 豆油最小变动价位发生过变化（[大商所通知转载](https://www.sdicfutures.com.cn/annc/business/20318.html)），
+不得用当前定义为变更前的数据补造历史网格。工具只能核对输入定义与合约
+身份、存续日期，不能证明定义所有属性的历史生效时点。
+
+在仓库根目录、已配置 GM 和 WH6 的授权环境执行。下列示例只读外部历史
+数据，不连接 CTP 柜台。每次为一个已收盘业务日，`INSTRUMENT` 必须是
+上述原始查询文件，`RUN` 为新输出目录；`--market` 指定已核对的 WH6
+实际 Data 子目录（用 `wh6.py catalog` 发现，不猜目录或内码）。
+
+```bash
+symbol=DCE.y2709
+day=2026-12-16
+# INSTRUMENT=/path/to/verified/trader/events.jsonl
+# WH6_MARKET=<actual WH6 DCE directory>
+# RUN=/path/to/new/evidence-directory
+mkdir -p "$RUN"
+uv run --locked --offline --project tools/ctp-calendar-generator python -u \
+  tools/goldminer/history_bars.py download --symbol "$symbol" \
+  --trading-day "$day" --instrument "$INSTRUMENT" --out "$RUN/download"
+# 该业务日按仓库 DCE 日历的夜盘锚点是 2026-12-15。
+python3 tools/wh6/wh6.py export y2709 min1 day --market "$WH6_MARKET" \
+  --since 2026-12-15 --until "$day" -o "$RUN/wh6"
+python3 tools/goldminer/history_bars.py audit --symbol "$symbol" \
+  --trading-day "$day" --instrument "$INSTRUMENT" \
+  --download "$RUN/download" --wh6 "$RUN/wh6" --out "$RUN/audit"
+```
+
+日历哈希取 DCE 自身 schedule.toml 和年度文件；有夜盘的常规业务日
+计划 345 根 1m，休市不补 Bar，节后无夜盘的常规日盘计划 225 根。
+WH6 同合约重复行即使 OHLCV 相同也标为 duplicate，不覆盖、不去重；
+OHLCV 和 OI 分别比较，OI 缺失、非法、冲突均不得填零。
+`OBSERVED_MATCH` 仅代表符合候选时间标签条件的 GM/WH6 OHLCV 对照一致，
+不保证 OI、真实接收时点、结算或生产覆盖。Y 现阶段拒绝
+`--native-replay`（既有原生 recorded 路径及其 CSV 未准入 DCE Y，也缺少
+CSV 内合约身份）；后续原生证据另行设计验收，当前生产 CTP Bar 白名单不变。

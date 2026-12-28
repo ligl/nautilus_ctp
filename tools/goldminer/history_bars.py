@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""First-scope RB native GM bar evidence; no Tick synthesis or production publication."""
+"""RB and Y historical GM/WH6 Bar evidence; no Tick synthesis or production publication."""
 import argparse
 import csv
 import json
@@ -17,9 +17,17 @@ import goldminer_tool as gm
 FREQUENCIES = ("60s", "1d")
 
 
+def research_identity(symbol):
+    # This is an evidence-tool scope, not production Adapter Bar admission.
+    exchange, raw, product, delivery = gm.futures_identity(symbol)
+    if (exchange, product) not in (("SHFE", "rb"), ("DCE", "y")) or len(delivery) != 4:
+        raise ValueError("historical Bar research supports only SHFE.rbNNNN or DCE.yNNNN")
+    return exchange, raw
+
+
 def scope(symbol, day, instrument):
-    raw = gm.rb_symbol(symbol)
-    facts = gm.instrument_facts(instrument, raw)
+    exchange, raw = research_identity(symbol)
+    facts = gm.instrument_facts(instrument, raw, exchange)
     if not facts[4] <= day.strftime("%Y%m%d") <= facts[5]:
         raise ValueError("instrument lifetime does not cover day")
     calendar = gm.plans(symbol, day)
@@ -32,8 +40,9 @@ def scope(symbol, day, instrument):
     return phases, windows, facts
 
 
-def input_paths(instrument, day):
-    root = gm.ROOT / "config/calendar/SHFE"
+def input_paths(symbol, instrument, day):
+    exchange, _ = research_identity(symbol)
+    root = gm.ROOT / "config/calendar" / exchange
     if not (root/f"{day.year}.toml").is_file():
         raise ValueError("missing annual calendar")
     return {"instrument": instrument, "schedule": root / "schedule.toml",
@@ -73,7 +82,7 @@ def sdk_history():
 
 
 def download(symbol, day, instrument, out, query=None):
-    paths = input_paths(instrument, day)
+    paths = input_paths(symbol, instrument, day)
     initial = hashes(paths)
     phases, windows, _ = scope(symbol, day, instrument)
     if datetime.now(gm.TZ) <= windows[-1][1]:
@@ -252,6 +261,8 @@ def compare_key(left, right, left_source="gm", right_source="wh6"):
         return f"{right_source}_conflict", []
     if len(left) > 1:  # Vendor rows are not deduplicated even if identical.
         return f"{left_source}_duplicate", []
+    if len(right) > 1:
+        return f"{right_source}_duplicate", []
     if not left or not right:
         return ("both_absent" if not left and not right else
                 f"missing_{left_source}" if not left else f"missing_{right_source}"), []
@@ -260,7 +271,12 @@ def compare_key(left, right, left_source="gm", right_source="wh6"):
 
 
 def audit(symbol, day, instrument, downloaded, wh6, out, native=None):
-    paths = input_paths(instrument, day)
+    exchange, raw = research_identity(symbol)
+    # The existing recorded replay entry point admits only SHFE and its CSV
+    # does not carry a contract identity. Do not accept that evidence as Y.
+    if native is not None and exchange != "SHFE":
+        raise ValueError("native replay comparison is not admitted for DCE Y")
+    paths = input_paths(symbol, instrument, day)
     paths["manifest"] = downloaded / "manifest.json"
     if native is not None:
         paths["native_replay"] = native
@@ -322,7 +338,6 @@ def audit(symbol, day, instrument, downloaded, wh6, out, native=None):
                 group(vendor_oi["gm"][frequency], key, (eob, *interest(row.get("position"))))
             except (KeyError,TypeError,ValueError,ArithmeticError) as exc:
                 invalid.append({"source":"gm","frequency":frequency,"row":i,"reason":str(exc)})
-    raw = gm.rb_symbol(symbol)
     for frequency, suffix in (("60s","min1"),("1d","day")):
         for p in sorted(wh6.rglob(f"{raw}_{suffix}.csv")):
             name = "wh6/"+str(p.relative_to(wh6))
