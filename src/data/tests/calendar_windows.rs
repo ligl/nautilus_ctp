@@ -735,3 +735,418 @@ fn planned_periods_follow_compressed_business_day_not_session_reset(
     assert_eq!(window.start, timestamp(expected_start).as_u64());
     assert_eq!(window.end, timestamp(expected_end).as_u64());
 }
+
+// DCE Y is a diagnostic boundary candidate, not a public Bar profile.
+#[rstest]
+#[case(
+    "rb2701-XSGE.CTP",
+    Some(bar_schedule::BarBoundaryPolicy::ShfeHalfSecond),
+    true
+)]
+#[case(
+    "hc2701-XSGE.CTP",
+    Some(bar_schedule::BarBoundaryPolicy::ShfeHalfSecond),
+    true
+)]
+#[case(
+    "bu2701-XSGE.CTP",
+    Some(bar_schedule::BarBoundaryPolicy::ShfeHalfSecond),
+    true
+)]
+#[case(
+    "y2709-XDCE.CTP",
+    Some(bar_schedule::BarBoundaryPolicy::OrdinaryMinute),
+    false
+)]
+#[case(
+    "Y2709-XDCE.CTP",
+    Some(bar_schedule::BarBoundaryPolicy::OrdinaryMinute),
+    false
+)]
+#[case("y2709-XSGE.CTP", None, false)]
+#[case("rb2701-XDCE.CTP", None, false)]
+#[case("m2709-XDCE.CTP", None, false)]
+#[case("ma2709-XZCE.CTP", None, false)]
+#[case("au2701-XSGE.CTP", None, false)]
+#[case("y2713-XDCE.CTP", None, false)]
+fn boundary_policy_and_production_admission_are_independent(
+    #[case] id: &str,
+    #[case] boundary: Option<bar_schedule::BarBoundaryPolicy>,
+    #[case] admitted: bool,
+) {
+    use crate::bar_plan::bar_period::boundary_policy;
+    let id: InstrumentId = id.parse().unwrap();
+    assert_eq!(boundary_policy(id).ok(), boundary);
+    assert_eq!(bars::supports_instrument(id), admitted);
+    for period in ["1-MINUTE", "5-MINUTE", "1-HOUR", "1-DAY", "1-WEEK"] {
+        assert_eq!(
+            bars::period(test_bar_type(id, period), id).is_ok(),
+            admitted
+        );
+    }
+}
+
+fn diagnostic_y_instrument() -> FuturesContract {
+    // Synthetic contract metadata for the test, not an as-of definition.
+    parse_future(
+        CtpInstrument {
+            instrument_id: "y2709",
+            exchange_id: "DCE",
+            product_id: "y",
+            product_class: "1",
+            delivery_year: 2027,
+            delivery_month: 9,
+            open_date: "20260410",
+            expire_date: "20270915",
+            volume_multiple: 10,
+            price_tick: Decimal::ONE,
+        },
+        0.into(),
+        0.into(),
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[case(
+    "2026-12-15T21:00:59.500",
+    1,
+    "2026-12-15T21:00:00",
+    "2026-12-15T21:01:00"
+)]
+#[case(
+    "2026-12-15T21:04:59.500",
+    5,
+    "2026-12-15T21:00:00",
+    "2026-12-15T21:05:00"
+)]
+#[case(
+    "2026-12-15T21:59:59.500",
+    60,
+    "2026-12-15T21:00:00",
+    "2026-12-15T22:00:00"
+)]
+#[case(
+    "2026-12-15T23:00:00",
+    60,
+    "2026-12-15T22:00:00",
+    "2026-12-15T23:00:00"
+)]
+#[case(
+    "2026-12-16T10:14:59.500",
+    1,
+    "2026-12-16T10:14:00",
+    "2026-12-16T10:15:00"
+)]
+#[case("2026-12-16T10:15:00", 1, "2026-12-16T10:14:00", "2026-12-16T10:15:00")]
+#[case(
+    "2026-12-16T10:30:00",
+    60,
+    "2026-12-16T10:00:00",
+    "2026-12-16T11:15:00"
+)]
+#[case(
+    "2026-12-16T11:30:00",
+    60,
+    "2026-12-16T11:15:00",
+    "2026-12-16T14:15:00"
+)]
+#[case(
+    "2026-12-16T13:30:00",
+    60,
+    "2026-12-16T11:15:00",
+    "2026-12-16T14:15:00"
+)]
+#[case(
+    "2026-12-16T13:36:59.500",
+    1,
+    "2026-12-16T13:36:00",
+    "2026-12-16T13:37:00"
+)]
+#[case(
+    "2026-12-16T14:14:59.500",
+    60,
+    "2026-12-16T11:15:00",
+    "2026-12-16T14:15:00"
+)]
+#[case(
+    "2026-12-16T14:15:00",
+    60,
+    "2026-12-16T14:15:00",
+    "2026-12-16T15:00:00"
+)]
+#[case(
+    "2026-12-16T14:59:59.500",
+    1,
+    "2026-12-16T14:59:00",
+    "2026-12-16T15:00:00"
+)]
+#[case(
+    "2026-12-16T15:00:00",
+    60,
+    "2026-12-16T14:15:00",
+    "2026-12-16T15:00:00"
+)]
+fn y_candidate_uses_ordinary_minutes_and_real_phase_closes(
+    #[case] clock: &str,
+    #[case] minutes: u64,
+    #[case] start: &str,
+    #[case] end: &str,
+) {
+    use crate::bar_plan::bar_period::boundary_policy;
+    let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+    let exchange = calendar.exchange(CtpExchange::Dce).unwrap();
+    let day = "2026-12-16".parse().unwrap();
+    let phases = exchange.sessions("Y", day).unwrap();
+    let id = diagnostic_y_instrument().id;
+    let plan = bar_schedule::BarDayPlan::with_boundary_policy(phases, boundary_policy(id).unwrap())
+        .unwrap();
+    let at = |value: &str| snapshot_timestamp(value.parse().unwrap()).unwrap().as_u64();
+    let timestamp = at(clock);
+    let phase = phases
+        .iter()
+        .find(|phase| {
+            phase.is_continuous()
+                && (phase.start.as_u64()..=phase.end.as_u64()).contains(&timestamp)
+        })
+        .unwrap();
+    let (session, _) = plan.session_for_phase(phase).unwrap();
+    let window = plan
+        .window(session, timestamp, minutes * bar_schedule::MINUTE)
+        .unwrap();
+    assert_eq!((window.start, window.end), (at(start), at(end)));
+    assert!(window.start <= timestamp && timestamp <= window.end);
+}
+
+#[rstest]
+#[case("2026-10-08", 225, 45, 4, 1)]
+#[case("2026-12-16", 345, 69, 6, 2)]
+fn y_calendar_geometry_and_auction_prefixes_are_policy_independent(
+    #[case] day: &str,
+    #[case] one: usize,
+    #[case] five: usize,
+    #[case] hour: usize,
+    #[case] auctions: usize,
+) {
+    use bar_schedule::BarBoundaryPolicy::{OrdinaryMinute, ShfeHalfSecond};
+    let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+    let exchange = calendar.exchange(CtpExchange::Dce).unwrap();
+    let phases = exchange.sessions("Y", day.parse().unwrap()).unwrap();
+    let ordinary = bar_schedule::BarDayPlan::with_boundary_policy(phases, OrdinaryMinute).unwrap();
+    let half = bar_schedule::BarDayPlan::with_boundary_policy(phases, ShfeHalfSecond).unwrap();
+    for (minutes, count) in [(1, one), (5, five), (60, hour)] {
+        let width = minutes * bar_schedule::MINUTE;
+        let windows: Vec<_> = ordinary.window_bounds(width).collect();
+        assert_eq!(windows.len(), count);
+        assert_eq!(windows, half.window_bounds(width).collect::<Vec<_>>());
+        let mut prior_end = None;
+        for phase in phases.iter().filter(|phase| phase.is_continuous()) {
+            let (session, _) = ordinary.session_for_phase(phase).unwrap();
+            let step = bar_schedule::SECOND / 2;
+            for timestamp in (session.start..=session.end).step_by(step as usize) {
+                let window = ordinary.window(session, timestamp, width).unwrap();
+                assert!(window.start <= timestamp && timestamp <= window.end);
+                assert!(prior_end.is_none_or(|end| end <= window.end));
+                prior_end = Some(window.end);
+            }
+            assert!(ordinary.window(session, session.end + 1, width).is_none());
+        }
+    }
+    let matching: Vec<_> = phases
+        .iter()
+        .filter(|phase| phase.phase == crate::calendar::TradingPhase::AuctionMatching)
+        .collect();
+    assert_eq!(matching.len(), auctions);
+    for phase in matching {
+        let (session, is_auction) = ordinary.session_for_phase(phase).unwrap();
+        assert!(is_auction && ordinary.has_opening_auction(session));
+        assert_eq!(session.start, phase.end.as_u64());
+    }
+}
+
+#[test]
+fn y_candidate_counters_use_the_ordinary_boundary_without_public_admission() {
+    let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+    let exchange = calendar.exchange(CtpExchange::Dce).unwrap();
+    let instrument = diagnostic_y_instrument();
+    let kind = test_bar_type(instrument.id, "1-MINUTE");
+    // Deliberately bypass period() only here, to exercise the same projection
+    // and BarSeries used by admitted producers without opening the public gate.
+    assert!(bars::period(kind, instrument.id).is_err());
+    let mut series = BarSeries::new(kind, BarPeriod::Intraday(bar_schedule::MINUTE));
+    let mut source = TestBarObservations::default();
+    let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
+    for (time, millis, volume, price, oi) in [
+        ("08:59:00", 0, 0, 99, 1000),
+        ("09:00:00", 0, 1, 100, 1001),
+        ("09:00:59", 0, 3, 101, 1003),
+        ("09:00:59", 500, 8, 102, 1008),
+        ("09:01:00", 0, 11, 103, 1011),
+        ("09:01:59", 0, 13, 104, 1013),
+    ] {
+        let mut snapshot = row(time, volume, price);
+        snapshot.instrument_id = instrument.id;
+        snapshot.update_millis = millis;
+        snapshot.received = snapshot_timestamp(snapshot_datetime(&snapshot).unwrap()).unwrap();
+        snapshot.open_interest = Some(oi);
+        if volume == 0 {
+            snapshot.turnover = Some(Decimal::ZERO);
+        }
+        let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
+        if let Some(observation) = source
+            .ingest_with_calendar(&input, &instrument, exchange, "Y")
+            .unwrap()
+        {
+            series.ingest_on_day(observation, source.plan().unwrap());
+        }
+    }
+    let cutoff = row("09:02:02", 0, 1).received;
+    let (first, first_oi) = series
+        .close_at(cutoff, cutoff, &instrument)
+        .unwrap()
+        .unwrap();
+    let (second, second_oi) = series
+        .close_at(cutoff, cutoff, &instrument)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.ts_event, row("09:01:00", 0, 1).received);
+    assert_eq!(
+        (
+            first.open,
+            first.high,
+            first.low,
+            first.close,
+            first.volume,
+            first_oi
+        ),
+        (
+            Price::from("100"),
+            Price::from("102"),
+            Price::from("100"),
+            Price::from("102"),
+            Quantity::from(8),
+            Some(1008)
+        )
+    );
+    assert_eq!(second.ts_event, row("09:02:00", 0, 1).received);
+    assert_eq!(
+        (
+            second.open,
+            second.high,
+            second.low,
+            second.close,
+            second.volume,
+            second_oi
+        ),
+        (
+            Price::from("103"),
+            Price::from("104"),
+            Price::from("103"),
+            Price::from("104"),
+            Quantity::from(5),
+            Some(1013)
+        )
+    );
+}
+
+#[test]
+fn history_attribution_keeps_shfe_semantics_and_rejects_y_candidate() {
+    use crate::history_source::{bar_window_ends, bar_windows_for_day, intraday_bar_end_at};
+    let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+    let day = "2026-12-16".parse().unwrap();
+    let at = |time: &str| snapshot_timestamp(time.parse().unwrap()).unwrap();
+    let timestamp = at("2026-12-16T13:36:59.500");
+    let rb = instrument();
+    let shfe = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let bar_type = test_bar_type(rb.id, "1-MINUTE");
+    assert_eq!(
+        intraday_bar_end_at(bar_type, shfe.sessions("RB", day).unwrap(), timestamp).unwrap(),
+        Some(at("2026-12-16T13:38:00")),
+    );
+
+    let y = diagnostic_y_instrument();
+    let dce = calendar.exchange(CtpExchange::Dce).unwrap();
+    let bar_type = test_bar_type(y.id, "1-MINUTE");
+    let phases = dce.sessions("Y", day).unwrap();
+    assert!(intraday_bar_end_at(bar_type, phases, timestamp).is_err());
+    assert!(bar_windows_for_day(dce, &y, bar_type, day).is_err());
+    assert!(
+        bar_window_ends(
+            dce,
+            &y,
+            bar_type,
+            at("2026-12-15T21:00:00"),
+            at("2026-12-16T15:00:00")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn y_candidate_does_not_reopen_day_close_for_late_cumulative_volume() {
+    let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+    let exchange = calendar.exchange(CtpExchange::Dce).unwrap();
+    let instrument = diagnostic_y_instrument();
+    let kind = test_bar_type(instrument.id, "1-MINUTE");
+    let mut series = BarSeries::new(kind, BarPeriod::Intraday(bar_schedule::MINUTE));
+    let mut source = TestBarObservations::default();
+    let row = |time, volume, price, oi, millis| {
+        let mut snapshot = trade_snapshot("20261216", "20261216", time, volume, price);
+        snapshot.instrument_id = instrument.id;
+        snapshot.update_millis = millis;
+        snapshot.received = snapshot_timestamp(snapshot_datetime(&snapshot).unwrap()).unwrap();
+        snapshot.open_interest = Some(oi);
+        snapshot
+    };
+    // Synthetic positive increments over the final minute, including the
+    // ordinary 59.500 coordinate. The later +15 is outside continuous time.
+    for snapshot in [
+        row("14:58:59", 100, 8084, 1000, 500),
+        row("14:59:00", 105, 8084, 1005, 0),
+        row("14:59:12", 130, 8082, 1030, 0),
+        row("14:59:59", 141, 8086, 1041, 500),
+    ] {
+        let timed = TimedSnapshot::new(&snapshot, &instrument).unwrap();
+        if let Some(observation) = source
+            .ingest_with_calendar(&timed, &instrument, exchange, "Y")
+            .unwrap()
+        {
+            series.ingest_on_day(observation, source.plan().unwrap());
+        }
+    }
+    let cutoff = row("15:00:02", 141, 8086, 1041, 0).received;
+    let (bar, oi) = series
+        .close_at(cutoff, cutoff, &instrument)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bar.ts_event, row("15:00:00", 141, 8086, 1041, 0).received);
+    assert_eq!(
+        (bar.open, bar.high, bar.low, bar.close, bar.volume, oi),
+        (
+            Price::from("8084"),
+            Price::from("8086"),
+            Price::from("8082"),
+            Price::from("8086"),
+            Quantity::from(41),
+            Some(1041)
+        )
+    );
+    for snapshot in [
+        row("15:02:54", 141, 8086, 1041, 500),
+        row("15:31:11", 156, 8086, 1026, 0),
+    ] {
+        let timed = TimedSnapshot::new(&snapshot, &instrument).unwrap();
+        assert!(
+            source
+                .ingest_with_calendar(&timed, &instrument, exchange, "Y")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            series
+                .close_at(snapshot.received, snapshot.received, &instrument)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

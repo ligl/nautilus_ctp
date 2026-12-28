@@ -15,8 +15,8 @@ use nautilus_model::instruments::FuturesContract;
 use crate::{calendar::ExchangeCalendar, market_data::CtpBar};
 
 use crate::bar_plan::{
-    bar_period::{BarPeriod, period},
-    bar_schedule::{BarDayPlan, MINUTE},
+    bar_period::{BarPeriod, boundary_policy, period},
+    bar_schedule::{BarBoundaryPolicy, BarDayPlan, MINUTE},
     periods::CalendarWindow,
 };
 use crate::calendar::TradingSession;
@@ -52,7 +52,10 @@ pub fn bar_windows_for_day(
     let product = instrument.underlying.to_ascii_uppercase();
     let phases = calendar.sessions(&product, day)?;
     let mut windows: Vec<_> = match period(kind, instrument.id)? {
-        BarPeriod::Intraday(width) => BarDayPlan::new(phases)?
+        BarPeriod::Intraday(width) => BarDayPlan::with_boundary_policy(
+            phases,
+            boundary_policy(instrument.id)?,
+        )?
             .window_bounds(width)
             .map(|(start, end)| (start.into(), end.into()))
             .collect(),
@@ -89,7 +92,10 @@ pub fn bar_window_ends(
     for day in calendar.trading_days_with_phases(&product, start, end)? {
         match period {
             BarPeriod::Intraday(width) => {
-                let plan = BarDayPlan::new(calendar.sessions(&product, day)?)?;
+                let plan = BarDayPlan::with_boundary_policy(
+                    calendar.sessions(&product, day)?,
+                    boundary_policy(instrument.id)?,
+                )?;
                 windows.extend(
                     plan.window_ends(width)
                         .map(UnixNanos::from)
@@ -128,7 +134,7 @@ pub fn intraday_bar_end_at(
     let Some(phase) = phase else {
         return Ok(None);
     };
-    let plan = BarDayPlan::new(phases)?;
+    let plan = BarDayPlan::with_boundary_policy(phases, boundary_policy(kind.instrument_id())?)?;
     Ok(plan
         .session_for_phase(phase)
         .and_then(|(session, auction)| {
@@ -154,7 +160,12 @@ pub fn first_missing_minute(
     ensure!(start <= end, "Invalid CTP history range");
     let mut rows = bars.iter().peekable();
     for day in calendar.trading_days_with_phases(product, start, end)? {
-        let plan = BarDayPlan::new(calendar.sessions(product, day)?)?;
+        // This helper enumerates labels only, without an instrument or
+        // source coordinate. The geometry is identical for both policies.
+        let plan = BarDayPlan::with_boundary_policy(
+            calendar.sessions(product, day)?,
+            BarBoundaryPolicy::OrdinaryMinute,
+        )?;
         for window in plan.window_ends(MINUTE).map(UnixNanos::from) {
             if window < start {
                 continue;

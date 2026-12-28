@@ -9,16 +9,44 @@ use nautilus_model::{
 
 use crate::common::enums::{CtpExchange, split_future_id};
 
-use super::periods::CalendarPeriod;
+use super::{bar_schedule::BarBoundaryPolicy, periods::CalendarPeriod};
 
-pub(crate) fn supports_instrument(instrument: InstrumentId) -> bool {
-    let Ok((contract, CtpExchange::Shfe)) = split_future_id(&instrument) else {
-        return false;
-    };
+// A boundary candidate is not an admitted Bar producer. Keep the profile
+// selection and the production gate distinct even when policies coincide.
+#[derive(Clone, Copy)]
+enum BarProfile {
+    ShfeRbHcBu,
+    DceYDiagnostic,
+}
+
+fn profile(instrument: InstrumentId) -> Option<BarProfile> {
+    let (contract, exchange) = split_future_id(&instrument).ok()?;
     let product = contract.trim_end_matches(|c: char| c.is_ascii_digit());
-    ["rb", "hc", "bu"]
-        .iter()
-        .any(|supported| product.eq_ignore_ascii_case(supported))
+    match exchange {
+        CtpExchange::Shfe
+            if ["rb", "hc", "bu"]
+                .iter()
+                .any(|supported| product.eq_ignore_ascii_case(supported)) =>
+        {
+            Some(BarProfile::ShfeRbHcBu)
+        }
+        CtpExchange::Dce if product.eq_ignore_ascii_case("y") => {
+            Some(BarProfile::DceYDiagnostic)
+        }
+        _ => None,
+    }
+}
+
+/// Only the existing validated SHFE profiles are admitted to production.
+pub(crate) fn supports_instrument(instrument: InstrumentId) -> bool {
+    matches!(profile(instrument), Some(BarProfile::ShfeRbHcBu))
+}
+
+pub(crate) fn boundary_policy(instrument: InstrumentId) -> Result<BarBoundaryPolicy> {
+    match profile(instrument).context("CTP instrument has no validated or diagnostic Bar profile")? {
+        BarProfile::ShfeRbHcBu => Ok(BarBoundaryPolicy::ShfeHalfSecond),
+        BarProfile::DceYDiagnostic => Ok(BarBoundaryPolicy::OrdinaryMinute),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

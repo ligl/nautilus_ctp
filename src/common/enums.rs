@@ -164,6 +164,16 @@ pub(crate) fn native_future_symbol(id: &InstrumentId) -> Result<std::borrow::Cow
     }
 }
 
+/// Domestic futures open/close instruction. Not a Nautilus OrderSide or SDK code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Offset {
+    Open,
+    Close,
+    CloseToday,
+    CloseYesterday,
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;
@@ -192,14 +202,4 @@ mod identity_tests {
             }
         }
     }
-}
-
-/// Domestic futures open/close instruction. Not a Nautilus OrderSide or SDK code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Offset {
-    Open,
-    Close,
-    CloseToday,
-    CloseYesterday,
 }

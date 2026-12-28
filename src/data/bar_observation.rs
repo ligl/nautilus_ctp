@@ -7,7 +7,10 @@ use nautilus_model::{instruments::FuturesContract, types::Price};
 use rust_decimal::Decimal;
 
 use crate::{
-    bar_plan::bar_schedule::{MINUTE, BarSession, BarDayPlan},
+    bar_plan::{
+        bar_period::boundary_policy,
+        bar_schedule::{MINUTE, BarSession, BarDayPlan},
+    },
     calendar::{ExchangeCalendar, TradingPhase},
 };
 use super::{
@@ -157,7 +160,10 @@ impl BarObservationState {
         let day = phase.trading_day;
         if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
             let result = (|| -> Result<BarDayPlan> {
-                BarDayPlan::new(calendar.sessions(product, day)?)
+                BarDayPlan::with_boundary_policy(
+                    calendar.sessions(product, day)?,
+                    boundary_policy(instrument.id)?,
+                )
             })();
             if result.is_err() {
                 // A rejected day supplies no located endpoint or carried

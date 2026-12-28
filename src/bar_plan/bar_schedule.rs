@@ -7,6 +7,15 @@ use crate::calendar::{TradingPhase, TradingSession};
 
 pub(crate) const SECOND: u64 = 1_000_000_000;
 pub(crate) const MINUTE: u64 = 60 * SECOND;
+
+/// Source-coordinate attribution, independent of publication deadlines,
+/// calendar geometry and the production admission gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarBoundaryPolicy {
+    OrdinaryMinute,
+    ShfeHalfSecond,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BarSession {
     pub start: u64,
@@ -17,6 +26,7 @@ pub(crate) struct BarSession {
 pub(crate) struct BarDayPlan {
     segments: Vec<BarSegment>,
     duration: u64,
+    boundary: BarBoundaryPolicy,
 }
 
 struct BarSegment {
@@ -56,7 +66,18 @@ impl BarDayPlan {
         })
     }
 
+    // Existing SHFE-only regression fixtures retain their original behavior.
+    // Production callers must explicitly choose a policy rather than default
+    // to the SHFE convention for an unrelated instrument.
+    #[cfg(test)]
     pub fn new(sessions: &[TradingSession]) -> Result<Self> {
+        Self::with_boundary_policy(sessions, BarBoundaryPolicy::ShfeHalfSecond)
+    }
+
+    pub fn with_boundary_policy(
+        sessions: &[TradingSession],
+        boundary: BarBoundaryPolicy,
+    ) -> Result<Self> {
         // A valid calendar can contain schedules unsupported by this Bar
         // profile. Do not silently drop an unmatched auction.
         for (index, phase) in sessions.iter().enumerate() {
@@ -89,7 +110,7 @@ impl BarDayPlan {
                 .context("CTP trading day duration overflows")?;
         }
         ensure!(!segments.is_empty(), "CTP Bar profile has no continuous phase");
-        Ok(Self { segments, duration })
+        Ok(Self { segments, duration, boundary })
     }
 
     pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(BarSession, bool)> {
@@ -130,16 +151,16 @@ impl BarDayPlan {
             .iter()
             .find(|segment| segment.session == session)?;
         let elapsed = segment.offset.checked_add(timestamp - session.start)?;
-        // Native SHFE attribution convention supported by the fixed
-        // SimNow/WH6 oracle, not an exchange timestamp guarantee. Apply
-        // only the observed exact ordinary :59.500 coordinate; do not
-        // extrapolate to other milliseconds or mutate source time.
-        // See docs/validation/results/rb-bar-boundary-research.md for the
-        // conflicting third-party sample and nonmonotonicity limitation.
+        // Exact continuous phase close belongs to its left window under
+        // both policies. The SHFE-specific convention additionally moves
+        // only an ordinary :59.500 to the next minute, as supported by
+        // the fixed SimNow/WH6 oracle. Neither policy changes source time.
+        // See docs/design/ctp-historical-market-data.md for evidence limits.
         let half_second = SECOND / 2;
         let position = if timestamp == session.end {
             elapsed.checked_sub(1)?
-        } else if timestamp % MINUTE == MINUTE - half_second
+        } else if self.boundary == BarBoundaryPolicy::ShfeHalfSecond
+            && timestamp % MINUTE == MINUTE - half_second
             && session.end - timestamp > half_second
         {
             elapsed.checked_add(half_second)?
