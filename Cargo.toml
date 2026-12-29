@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "tests/core-consumers",
     "tools/ctp-md-store",
-    "tools/market-replay",
 ]
 default-members = ["."]
 exclude = ["tools/ctp-capture"]
@@ -78,6 +77,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 rustix = { version = "1.1", features = ["fs"], optional = true }
 
 [dev-dependencies]
+nautilus-backtest = { workspace = true }
 nautilus-data = { workspace = true }
 # Test and example executables match the locked Nautilus CLI allocator.
 # Never declare a global allocator in the production adapter library.

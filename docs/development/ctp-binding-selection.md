@@ -25,7 +25,7 @@ Linux 工厂使用锁定原厂 6.7.13 的 MD 四参数、Trader 二参数 ABI，
 
 同一 Cargo 正常依赖图中的同一 `nautilus-model` 包（同一来源与版本）合并 features：任一宿主启用 `nautilus-model/high-precision`，Adapter 实际也使用该高精度模型；Adapter 未显式启用自己的转发 feature 并不强制低精度。不存在 Adapter 单独的低精度数值实现或自动升降精度转换。分别构建的不同精度二进制不可直接共享 Price/Quantity 原始内存结构；持久化数据遵循下述精确十进制契约。
 
-根包、`ctp-md-store`、`market-replay` 和 `tests/core-consumers` 各自提供默认关闭的同名 feature。精度的唯一来源为锁定的 `nautilus-model/high-precision`；同一依赖图通过 Cargo feature 合并选择同一模型，锁定版生产序列化/持久化和消费者按实际模型精度转换。不额外打开无关的上游可选依赖。单独构建工具时，在该工具的 Cargo 命令中显式启用；只读取原生 SDK 的 `ctp-capture` 不使用 Nautilus 模型，无需选择精度。
+根包、`ctp-md-store` 和 `tests/core-consumers` 各自提供默认关闭的同名 feature。精度的唯一来源为锁定的 `nautilus-model/high-precision`；同一依赖图通过 Cargo feature 合并选择同一模型，锁定版生产序列化/持久化和消费者按实际模型精度转换。不额外打开无关的上游可选依赖。单独构建工具时，在该工具的 Cargo 命令中显式启用；只读取原生 SDK 的 `ctp-capture` 不使用 Nautilus 模型，无需选择精度。
 
 两个模式都将 CtpBar 的价格、成交量及持仓量写为 `Decimal128(38,16)`。高精度构建可直接读取标准模式的历史，无需迁移。反向读取仅限每个值都在标准模式的范围内、能以 9 位小数精确表示且声明精度不超过 9 的记录；不可表示即报错，不做舍入。见 [CtpBar 编解码](../../src/market_data/bar/arrow.rs) 与[锁定的上游 Arrow 实现](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/serialization/src/arrow/mod.rs)。
 

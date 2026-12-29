@@ -33,7 +33,6 @@ export CARGO_TARGET_DIR="$root/target"
 # Default to quiet diagnostics; an explicit caller setting takes precedence.
 export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn}"
 semantic="$root/tests/core-consumers/Cargo.toml"
-replay="$root/tools/market-replay/Cargo.toml"
 {
     printf 'HEAD=%s\n' "$head"
     rustc -Vv
@@ -72,13 +71,14 @@ run trader-query-unit-ctp cargo test --locked --lib 'ctp_api::trader::tests::'
 run instrument-capture-ctp cargo test --locked --example node_data_tester 'instrument_capture::tests::'
 run calendar-unit cargo test --locked --test calendar
 run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin market-consumers -- "$out/market-consumers.json"
-run production-replay-synthetic cargo run --locked --manifest-path "$replay"
-run production-replay-all-projections cargo run --locked --manifest-path "$replay" -- all-projections
 profile=()
 [[ "$CTP_TEST_RELEASE" == 0 ]] || profile+=(--release)
-# The multi-load oracle checks correctness in either profile. Only
-# Release timings are eligible for comparison with Release baselines.
-run production-replay-multi-load cargo run --locked "${profile[@]}" --manifest-path "$replay" -- multi-load 12
+# The named integration tests retain the former process-isolated oracles.
+# Only the multi-instrument timing is optionally measured in Release.
+for scenario in synthetic_bar all_projections all_projection_json_cross_process ctpbar_json_cross_process ctpbar_custom_only ctpbar_paired ctpbar_driver; do
+    run "$scenario" env CTP_DATA_E2E_EVIDENCE_DIR="$out" cargo test --locked --test data_end_to_end "$scenario" -- --exact --nocapture
+done
+run production-replay-multi-load cargo test --locked "${profile[@]}" --test data_end_to_end multiple_instrument_subscriptions -- --exact --nocapture
 for probe in tests/regression/test-compare-joinquant-wh6.py tests/regression/test-research-native-boundary-latency.py tests/regression/test-research-native-close-policies.py tests/regression/test-research-native-clock-offsets.py tests/regression/test-research-joinquant-boundaries.py tests/regression/test-md-failover-evidence.py tests/regression/test-data-projection-ab.py; do
     run "$(basename "$probe" .py)" python3 "$probe"
 done
@@ -101,21 +101,6 @@ fi
 defer live-md-core DEFERRED_NATIVE_MD
 defer native-multi-product-periods DEFERRED_CAPTURE
 defer native-faults-and-latency DEFERRED_NATIVE_MD
-run storage-write cargo run --locked --manifest-path "$replay" -- storage-write "$out/market-data.json"
-if [[ -f "$out/market-data.json" ]]; then
-    run storage-read cargo run --locked --manifest-path "$replay" -- storage-read "$out/market-data.json"
-else
-    defer storage-read DEFERRED_WRITE_FAILED
-fi
-run ctpbar-json-write cargo run --locked --offline --manifest-path "$replay" -- ctp-bar-json-write "$out/ctp-bar.json"
-if [[ -f "$out/ctp-bar.json" ]]; then
-    run ctpbar-json-read cargo run --locked --offline --manifest-path "$replay" -- ctp-bar-json-read "$out/ctp-bar.json"
-else
-    defer ctpbar-json-read DEFERRED_WRITE_FAILED
-fi
-for scenario in ctp-bar-custom-only ctp-bar-paired ctp-bar-driver; do
-    run "$scenario" cargo run --locked --offline --manifest-path "$replay" -- "$scenario"
-done
 run ctpbar-catalog-roundtrip cargo test --locked --offline --features arrow --lib arrow_and_catalog_preserve_canonical_partitions
 defer all-projection-parquet-catalog-roundtrip DEFERRED_STORAGE_BACKEND
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then

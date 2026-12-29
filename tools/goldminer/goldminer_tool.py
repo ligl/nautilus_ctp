@@ -3,7 +3,7 @@
 # requires-python = ">=3.13,<3.14"
 # dependencies = ["gm==3.0.193", "pandas", "six"]
 # ///
-"""Goldminer historical Snapshot research: download, convert, replay, compare, run."""
+"""Goldminer historical Snapshot research: download, convert, compare, audit."""
 import argparse
 import ast
 import csv
@@ -507,28 +507,6 @@ def compare_replays(baseline, current, output):
     return int(bool(removed or changed))
 
 
-def replay(snapshots, symbol, instrument, out):
-    if not instrument.is_file():
-        raise ValueError("a real completed Trader instrument query JSONL is required")
-    out.mkdir(parents=True, exist_ok=False)
-    write_json(out / "provenance.json", {"head": subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        "snapshots_sha256": sha(snapshots), "instrument_sha256": sha(instrument)})
-    bars = out / "bars.csv"
-    cmd = ["cargo", "run", "--locked", "--release", "--manifest-path",
-           str(ROOT / "tools/market-replay/Cargo.toml"), "--", "recorded",
-           str(snapshots.resolve()), str(instrument.resolve()), rb_symbol(symbol),
-           str(bars.resolve()), "--daily"]
-    with (out / "replay.log").open("x") as log:
-        p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in p.stdout:
-            log.write(line)
-            print(line, end="", flush=True)
-        if p.wait():
-            raise RuntimeError("Rust production replay failed")
-    return bars
-
-
 def windows(calendar, first, last):
     for day, phases in sorted(calendar.items()):
         if not first <= day <= last:
@@ -811,51 +789,35 @@ def main():
     audit = sub.add_parser("audit", help="offline source/Bar diagnostics for an existing run")
     audit.add_argument("run_dir", type=nonempty_path)
     audit.add_argument("--out", type=nonempty_path)
-    for command in ("download", "convert", "replay", "compare", "run"):
+    for command in ("download", "convert", "compare"):
         p = sub.add_parser(command)
         p.add_argument("--symbol", default="SHFE.rb2701")
-        p.add_argument("--out", required=command not in ("download", "run"), type=nonempty_path,
+        p.add_argument("--out", required=command != "download", type=nonempty_path,
                        help="new evidence directory; online commands default to local validation storage")
-        if command in ("download", "run"):
+        if command == "download":
             p.add_argument("--serv-addr", help="Windows GM RPC host:port; defaults to GM_SERV_ADDR or local config")
             p.add_argument("--days", type=int, choices=(1, 2, 3),
                            help="automatic history scope (default: 3 previous trading days; RB only)")
-        if command in ("download", "compare", "run"):
+        if command in ("download", "compare"):
             p.add_argument("--start", required=command == "compare", type=stamp)
             p.add_argument("--end", required=command == "compare", type=stamp)
-        if command in ("convert", "run"):
-            p.add_argument("--ticks", type=nonempty_path, required=command == "convert")
-        if command in ("replay", "run"):
-            p.add_argument("--instrument-capture", default=None,
-                           help="completed Trader query JSONL; omit or use auto to discover local evidence")
-        if command == "replay":
-            p.add_argument("--snapshots", required=True, type=nonempty_path)
-            p.add_argument("--baseline", type=nonempty_path, help="prior replay directory; enforce identical input hashes and compare OHLCV")
+        if command == "convert":
+            p.add_argument("--ticks", type=nonempty_path, required=True)
         if command == "compare":
             p.add_argument("--bars", required=True, type=Path)
-        if command in ("compare", "run"):
-            p.add_argument("--from-day", required=command == "compare", type=date.fromisoformat)
-            p.add_argument("--through-day", required=command == "compare", type=date.fromisoformat)
-            group = p.add_mutually_exclusive_group(required=command == "compare")
-            group.add_argument("--wh6", type=nonempty_path)
-            if command == "run":
-                group.add_argument("--wh6-root", help="WH6 installation; defaults to WH6_ROOT or local mount discovery")
-                group.add_argument("--replay-only", action="store_true", help="skip WH6 discovery/export and defer comparison")
+            p.add_argument("--from-day", required=True, type=date.fromisoformat)
+            p.add_argument("--through-day", required=True, type=date.fromisoformat)
+            p.add_argument("--wh6", required=True, type=nonempty_path)
     a = parser.parse_args()
     os.umask(0o077)
     try:
-        if a.command in ("download", "run"):
-            names = ("start", "end", "from_day", "through_day") if a.command == "run" else ("start", "end")
-            given = [getattr(a, name) is not None for name in names]
+        if a.command == "download":
+            given = (a.start is not None, a.end is not None)
             if any(given):
                 if not all(given) or a.days is not None:
-                    raise ValueError("provide all explicit time/day bounds or use automatic --days, not both")
+                    raise ValueError("provide both explicit time bounds or use automatic --days, not both")
             else:
-                if a.command == "run" and a.ticks is not None:
-                    raise ValueError("offline --ticks requires explicit --start/--end/--from-day/--through-day")
                 a.start, a.end, first, last = automatic_scope(a.symbol, a.days or 3)
-                if a.command == "run":
-                    a.from_day, a.through_day = first, last
                 print(f"Automatic SHFE RB trading days: {first} through {last}", flush=True)
             if a.out is None:
                 a.out = default_out()
@@ -873,59 +835,8 @@ def main():
             download(a.symbol, a.start, a.end, a.out, serv_addr=a.serv_addr)
         elif a.command == "convert":
             convert(a.ticks, a.symbol, a.out)
-        elif a.command == "replay":
-            instrument = resolve_instrument(a.symbol, a.instrument_capture or os.environ.get("INSTRUMENT_CAPTURE"))
-            if a.baseline:
-                check_baseline_inputs(a.baseline, a.snapshots, instrument)
-            bars = replay(a.snapshots, a.symbol, instrument, a.out)
-            if a.baseline:
-                return compare_replays(a.baseline / "bars.csv", bars, a.out / "baseline-comparison.json")
         elif a.command == "compare":
             return compare(a.bars, a.wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out)
-        else:
-            rb_symbol(a.symbol)
-            instrument = resolve_instrument(a.symbol, a.instrument_capture or os.environ.get("INSTRUMENT_CAPTURE"))
-            if a.ticks is not None and not a.ticks.is_file():
-                raise ValueError(f"tick input not found: {a.ticks}")
-            if a.wh6 is not None and not a.wh6.is_dir():
-                raise ValueError(f"WH6 CSV directory not found: {a.wh6}")
-            a.out.mkdir(parents=True, exist_ok=False)
-            ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download",
-                                        serv_addr=a.serv_addr)
-            snapshots = convert(ticks, a.symbol, a.out / "convert")
-            bars = replay(snapshots, a.symbol, instrument, a.out / "replay")
-            wh6 = a.wh6
-            report = {"symbol": a.symbol, "start": a.start, "end": a.end,
-                      "from_day": a.from_day, "through_day": a.through_day,
-                      "replay": "completed_not_validated", "comparison": "DEFERRED",
-                      "bars": str(bars.resolve())}
-            write_json(a.out / "run.json", report)
-            try:
-                audit_run(a.out)
-                report["audit"] = "completed_research_only"
-            except (OSError, ValueError, KeyError, ArithmeticError) as exc:
-                report["audit"] = "error"
-                print(f"Audit error (replay retained): {exc}", file=sys.stderr)
-                write_json(a.out / "run.json", report)
-                return 2
-            write_json(a.out / "run.json", report)
-            try:
-                if wh6 is None:
-                    wh6_root = None if a.replay_only else resolve_wh6_root(a.wh6_root)
-                    if wh6_root is None:
-                        print("DEFERRED: no WH6 comparison; replay saved to", bars, flush=True)
-                        return 2
-                    print(f"WH6 root: {wh6_root}", flush=True)
-                    wh6 = a.out / "wh6"
-                    export_wh6(wh6_root, a.symbol, a.start, a.end, wh6)
-                code = compare(bars, wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out / "compare")
-                report["comparison"] = {0: "match", 1: "different", 2: "incomplete"}[code]
-                return code
-            except (OSError, ValueError, KeyError, ArithmeticError, RuntimeError, subprocess.SubprocessError):
-                report["comparison"] = "error"
-                raise
-            finally:
-                write_json(a.out / "run.json", report)
     except (ValueError, OSError, KeyError, ArithmeticError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -934,4 +845,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

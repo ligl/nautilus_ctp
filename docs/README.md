@@ -9,7 +9,7 @@
 | [development](development/README.md) | 开发规则、SDK、依赖与运行环境 |
 | [testing](testing/README.md) | 测试入口、当前验收边界和可追溯证据 |
 
-工具使用单独维护：[ctp-md-store](../tools/ctp-md-store/README.md)、[日历生成](../tools/ctp-calendar-generator/README.md)、[Goldminer](../tools/goldminer/README.md)、[WH6](../tools/wh6/README.md)、[原生采集](../tools/ctp-capture/README.md)、[回放](../tools/market-replay/README.md)。持仓量 Bar 及历史接入见 [历史存储设计](design/ctp-md-store.md)，验收见 [Data 验收](testing/data-acceptance.md)。
+工具使用单独维护：[ctp-md-store](../tools/ctp-md-store/README.md)、[日历生成](../tools/ctp-calendar-generator/README.md)、[Goldminer](../tools/goldminer/README.md)、[WH6](../tools/wh6/README.md)、[原生采集](../tools/ctp-capture/README.md)。持仓量 Bar 及历史接入见 [历史存储设计](design/ctp-md-store.md)，验收见 [Data 验收](testing/data-acceptance.md)。
 
 ## 阅读顺序
 

@@ -8,6 +8,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -29,10 +30,10 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(command, log):
+def run(command, log, env=None):
     with log.open("x", encoding="utf-8") as stream:
         result = subprocess.run(command, cwd=ROOT, stdout=stream,
-                                stderr=subprocess.STDOUT, text=True)
+                                stderr=subprocess.STDOUT, text=True, env=env)
     return result.returncode
 
 
@@ -60,21 +61,24 @@ def main():
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "cargo_profile": "release" if args.release else "dev",
+        "close_policies_ms": {name: {"ordinary": ordinary, "phase_end": phase_end}
+                              for name, ordinary, phase_end in POLICIES},
         "inputs": {name: {"path": str(path), "sha256": sha(path)} for name, path in inputs.items()},
     }
     with (output / "inputs.json").open("x", encoding="utf-8") as stream:
         json.dump(evidence, stream, indent=2)
     results = []
-    for policy, ordinary, phase_end in POLICIES:
+    for policy, _, _ in POLICIES:
         for name, _, start, finish, expected in SLICES:
             stem = output / f"{policy}-{name}"
             bars = stem.with_suffix(".bars.csv")
             comparison = stem.with_suffix(".comparison.csv")
-            code = run(["cargo", "run", "--locked", *(["--release"] if args.release else []), "--manifest-path",
-                        str(ROOT / "tools/market-replay/Cargo.toml"),
-                        "--", "recorded", str(captures[name]), str(metadata),
-                        "rb2701", str(bars), "--ordinary-ms", str(ordinary),
-                        "--phase-end-ms", str(phase_end)], stem.with_suffix(".replay.log"))
+            env = dict(os.environ, CTP_NATIVE_RB_CAPTURE=str(captures[name]),
+                       CTP_NATIVE_RB_INSTRUMENT=str(metadata), CTP_NATIVE_RB_OUTPUT=str(bars),
+                       CTP_NATIVE_RB_POLICY=policy)
+            code = run(["cargo", "test", "--locked", *(["--release"] if args.release else []),
+                        "--test", "data_end_to_end", "fixed_native_rb2701_slice",
+                        "--", "--exact", "--ignored", "--nocapture"], stem.with_suffix(".replay.log"), env)
             if code:
                 print(f"{policy}/{name}: replay FAILED ({code}); {stem}.replay.log", flush=True)
                 results.append((policy, name, expected, "", "replay_error"))

@@ -34,7 +34,7 @@
 | MD/Trader 断线重连 | 旧 TTS 启动、运行时、全部下线、登录超时及长 soak 独立历史；原厂证据分层 | run-md-recovery-validation.sh 只跑原厂 ABI，三项 native（login-timeout、projection-recovery、live-recovery）；Trader lifecycle 保留；通用 ctp-front-faults.py 保留原厂 fixture 与显式 SimNow | 实际官方库、目标网络时序、恢复新鲜度/完整性、长时故障 |
 | 查询、登录、订阅超时 | Provider、MD lifecycle、Trader 报告超时；原厂实际大目录 25 秒超时并补查 | 原厂 native Provider discovery/lifecycle、批次超时/取消、512 有效、10,000 期权拒绝、未知交易所与回滚；MD 登录/订阅及 --report-continuity、--runtime-timeout-recovery、启动/运行中 abort | 实际限流、大查询、前置恢复及超时后的新请求 |
 | 行情恢复及历史并发 | 旧双 ABI 云端 UnixDatagram EPERM 失败、qcore 后续补验通过；两合约/五个历史请求、四实时回调 | --md-history-overlap 保留完整及缺失覆盖、每合约同源标准/扩展 Bar；Provider、MD Recovery、Replay、Catalog、Core 标准指标等；新提交重新执行 | 实际行情连续性、独立参考、尾延迟和完整阶段；若云仍 EPERM 列未验及本地补验 |
-| Market Replay、历史和 md-store | 旧双 ABI 重复回放、Provider；无 SDK 常规/高精度独立持久化 | run-data-validation.sh、run-data-closeout.sh、market-replay、ctp-md-store 独立测试及 Recorder/reconcile/aggregate 契约；不改变原始 CtpBar 数据 | 各目标品种实际完整历史、原生覆盖、发布边界；回放非真正逐笔还原 |
+| Market Replay、历史和 md-store | 旧双 ABI 重复回放、Provider；无 SDK 常规/高精度独立持久化 | run-data-validation.sh、run-data-closeout.sh、data_end_to_end（原 market-replay 的端到端断言现归入集成测试）、ctp-md-store 独立测试及 Recorder/reconcile/aggregate 契约；不改变原始 CtpBar 数据 | 各目标品种实际完整历史、原生覆盖、发布边界；回放非真正逐笔还原 |
 | Hot path 性能 | 旧 Release、M5 比对、alloc 测试属对应版本与输入证据 | 原厂单 ABI 消除兼容判断，不新增热路径分配、动态分发及请求；保留 hotpath-alloc、Release、投影/日历/Soak、M5，按相同契约重新比较 | 实际 SDK RTT、目标峰值、宿主尾延迟及长期运行 |
 | 网络故障及 raw 采集测试 | 旧故障工具名含退役环境但由官方与本地夹具共享；旧采集库 TTS11/SimNow23/LocalCTP6 通过 | ctp-front-faults.py 保留原厂网络代理、离线 C++ fixture、显式 SimNow 两环境；共用 raw collector 测试（含原 TTS ingress/race）保留，LocalCTP 专用模拟及清仓编排退役；基础事实由原厂 native（含新增日期库存）承担 | 外部网络故障与实际库时序必须独立授权实测；解析器成功非柜台事务 |
 
@@ -48,7 +48,7 @@
 
 ## 当前验收入口
 
-统一从 [测试入口](README.md) 进入。常规 bash test.sh --full、阶段性能 bash test.sh --full --release 均仅包含官方 SDK 与保留离线路径；HEADERS_CTP 是可显式提供的官方头文件目录。默认精度、高精度、无 SDK、独立 md-store、独立采集和 store/replay CLI、严格 Clippy/格式及锁文件一致性按实际运行结果报告。通用故障注入脚本可单独选择 SimNow 环境参数；真实运行库加载及官方、SimNow 在线验证须明确授权和实际输入，不能因本次离线验收扩大生产权限。
+统一从 [测试入口](README.md) 进入。常规 bash test.sh --full、阶段性能 bash test.sh --full --release 均仅包含官方 SDK 与保留离线路径；HEADERS_CTP 是可显式提供的官方头文件目录。默认精度、高精度、无 SDK、独立 md-store、独立采集、store CLI 与回放集成测试、严格 Clippy/格式及锁文件一致性按实际运行结果报告。通用故障注入脚本可单独选择 SimNow 环境参数；真实运行库加载及官方、SimNow 在线验证须明确授权和实际输入，不能因本次离线验收扩大生产权限。
 
 ## Capitus 下游影响（本任务不修改）
 
@@ -72,7 +72,7 @@ cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-featu
 cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-features --features nautilus-ctp/ctp,nautilus-ctp/md-store,ctp-md-store/ctp
 cargo test --locked --offline -p nautilus-ctp -p ctp-md-store --no-default-features --features nautilus-ctp/ctp,nautilus-ctp/md-store,nautilus-ctp/high-precision,ctp-md-store/ctp,ctp-md-store/high-precision
 cargo test --locked --offline -p ctp-md-store --no-default-features --features high-precision
-cargo run --locked --offline -p nautilus-ctp-market-replay --features high-precision -- ctp-bar-paired
+cargo test --locked --offline --features high-precision --test data_end_to_end ctpbar_paired -- --exact --nocapture
 cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml
 cargo clippy --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings

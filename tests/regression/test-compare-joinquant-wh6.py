@@ -2,6 +2,8 @@
 """Trading-day attribution regression tests for the source converter."""
 import importlib.util
 import unittest
+import subprocess
+import sys
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
@@ -16,6 +18,12 @@ def ts(value):
     return datetime.fromisoformat(value).replace(tzinfo=module.TZ)
 
 class CalendarReaderTests(unittest.TestCase):
+    def test_retired_experiment_is_not_a_silent_pass(self):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("compare-joinquant-wh6.py"))],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("experiment retired", result.stderr)
+
     def test_current_repository_rb_assignment(self):
         plans = module.calendar()
         day = date(2026, 11, 27)

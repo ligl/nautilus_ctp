@@ -2777,6 +2777,7 @@ dependencies = [
  "libloading",
  "log",
  "mimalloc",
+ "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
  "nautilus-data",
@@ -2799,24 +2800,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
-]
-
-[[package]]
-name = "nautilus-ctp-market-replay"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "jiff",
- "nautilus-backtest",
- "nautilus-common",
- "nautilus-core",
- "nautilus-ctp",
- "nautilus-data",
- "nautilus-execution",
- "nautilus-model",
- "nautilus-trading",
- "rust_decimal",
- "serde_json",
 ]
 
 [[package]]

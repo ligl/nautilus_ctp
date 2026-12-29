@@ -6,96 +6,37 @@ GM SDK、pandas、six 和正常认证的掘金终端，离线转换、对账只�
 
 本页维护现行操作、输入约束和研究产物的解释规则。真实样本结论以[行情验收](../../docs/testing/data-acceptance.md)、[RB2701 实证](../../docs/testing/goldminer-rb2701-20261215.md)和[固定历史证据](../../docs/testing/history.md)为准；H2/H3/H4 均为离线研究工具，不是生产历史源。实际合格历史的持久化和消费见 [ctp-md-store](../ctp-md-store/README.md)。
 
-## 一次完成采集/转换/生产回放/WH6 对账
+## 采集、转换与独立对账
 
-从仓库根目录运行。掘金终端须已保存正常自动登录；如需要 WH6 对账，请在 WH6 加载目标合约历史周期。
-目标部署：Ubuntu 宿主机 Linux Python 3.13、gm 3.0.193，KVM Windows
-虚拟机运行并登录 Goldminer 终端。远程 RPC 尚待本机联调，现有历史采集证据
-不代表新部署已通过。账号此前实测授权最近五个交易日；2026-12-16 19:51 实际成功下载当天已收盘日盘 Tick，
-不能把早期“不含当日”的权限提示当作所有时段的普适结论。盘中历史可用性及刷新时点未验证，
-不是永久免费承诺；最早自然日限制可能截断前一夜盘。不得绕过授权。
+旧的一键 `run` 和 `replay` 是阶段性 Tick 回放研究入口，随独立回放测试工具退休。
+源码与命令保留于[固定提交](https://github.com/ligl/nautilus_ctp/blob/dcd35a6a588e79da9eee6785e7b23bc54b84034e/tools/goldminer/README.md)。
+原始记录、旧 Bar CSV、manifest 和审计报告继续有效于各自输入及提交，不转成生产历史或真实 CTP 接收记录。
 
-首次初始化本地配置后，日常只需一条命令：
+目标部署：Ubuntu 宿主机 Python 3.13、gm 3.0.193，KVM Windows 虚拟机运行并登录 Goldminer 终端。在线采集以实际授权为准，盘中可用性、刷新时点及长期免费权限未验证。
+
+从仓库根目录：
 
 ```bash
 python3 tools/goldminer/gm.py init-config  # 仅首次或配置变更
-uv run --script tools/goldminer/gm.py run
-```
-
-脚本内置 uv inline metadata（Python 3.13、gm 3.0.193、pandas、six），
-无需在每次命令重复声明依赖。默认 SHFE.rb2701，取上海自然日之前最近
-三个交易日，从首场竞价开始到最后日盘收盘后 30 分钟。夜盘日期来自
-本地交易日历；不使用星期推算。可用 `--days 1` 或 `--days 2`。
-年度日历缺失或覆盖不足明确失败；不是自动延长权限或验证完整性的声明。
-默认输出至 `test_data/local/evidence/validation/goldminer/run-<timestamp>`，
-Git 忽略且不随默认 cargo clean 清除，CLI 以 umask 077 保存证据。
-
-显式历史区间仍可复现：
-
-```bash
-uv run --script tools/goldminer/gm.py run \
-  --symbol SHFE.rb2701 \
-  --start '2026-12-08 00:00:00' --end '2026-12-14 15:01:00' \
-  --from-day 2026-12-08 --through-day 2026-12-14 \
-  --out test_data/local/evidence/validation/goldminer/research-dec08-14
-```
-
-日期是既有实验示例，新的在线采集需改为账号实际授权范围。已下载原始数据
-则在显式日期 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
-`python3 tools/goldminer/gm.py run` 代替 uv；不会调用掘金。离线输入必须明确指定四个日期/时间边界。也可用 `--wh6 /path/to/exported/csv-directory`
-替代 WH6 安装目录。WH6 导出需 min1/min5/min15/min30/hour/day 六种原始周期；
-同一目录内重叠记录必须一致。日内按 WH6 起点标签；RB 日线按交易日历定位，
-只有最后连续阶段收盘坐标的日线可作收盘参考（不意味着结算最终性）。
-阶段内或非最终阶段结束坐标标 forming_label，不作为已结束日线；无日历归属
-标 unresolved_label。全部日线原始记录及归属留存 wh6-daily-labels.json。
-请求范围内只有形成中日线时标 reference_forming；范围外形成中行仅留证。
-同键可比较 OHLCV 冲突留存 wh6-conflicts.json，受影响窗标 reference_conflict。
-存在冲突、未定位标签或请求内仅形成中参考时退出 2，不宣称完整一致性；
-不取最新行、不使用回放值自动消歧，不改原始时间标签。此规则只针对已研究的 RB。
-输出新目录，禁止覆盖旧证据。
-
-```bash
-python3 tools/goldminer/gm.py --help
-python3 tools/goldminer/gm.py download --help
+uv run --script tools/goldminer/gm.py download
 python3 tools/goldminer/gm.py convert --help
-python3 tools/goldminer/gm.py replay --help
 python3 tools/goldminer/gm.py compare --help
+python3 tools/goldminer/gm.py audit --help
 python3 -B -m unittest discover -s tools/goldminer
 ```
 
-- download：实际合约，显式北京时间起止；2h 分页、达到 33000 行递归拆分，
-  保存所有原始分页及 SHA256。允许非递减时间戳，保留页内同时间戳的全部行
-  及源顺序，不补造毫秒。仅在请求共享端点两页的整组记录按内容、顺序、重数
-  完全一致时消除重复组；不一致则保留原页并失败，不猜测拼接。manifest
-  记录 repeated_timestamp_rows；合并成功并不认证数据完整性。RB专用 convert
-  仍要求严格递增及已研究的时间网格。含 pandas 的离线下载 mock 测试可用
-  uv run --with pandas python -B -m unittest discover -s tools/goldminer 执行。
-- convert：当前仅 SHFE RB，复用现有研究日历读取器；保留盘后记录，
-  校验相邻累计量/额与 last_volume/last_amount；原接收时间未知，用源时间
-  作为模拟时钟，不伪造 ACK 或柜台字段。只接受单 CSV 或含唯一 gm_ticks.csv 的 tar。
-- replay：真实完整 CTP Trader Instrument 查询 JSONL，使用
-  [market-replay](../market-replay/README.md) 的 recorded --daily，
-  输出 1/5/15/30/60 分钟和 1D（period_minutes=1440）Bar。
-- compare：按独立日历及显式请求范围生成固定窗口，不按实际发布 Bar 数量
-  缩小样本；请求之外标 outside_request，双方缺失不当作通过。
-  退出 0 表示对照范围全部匹配；1 表示差异；2 表示不完整或执行错误。
-  输出逐根差异、各周期计数和输入哈希。
-- run：依次执行上述链路，保存 download/convert/replay/compare 和（如需）wh6。
-  不连接 CTP 柜台，不修改生产配置。
+- download：默认 SHFE.rb2701，按实际本地交易日历取上海自然日前最近三交易日（可选 --days 1/2），或显式 --start/--end；2h 分页、达到 33000 行递归拆分，保存原始分页及 SHA256。允许非递减时间戳，保留页内同时间戳的全部行及源顺序，不补造毫秒；仅当共享端点整组记录内容、顺序、重数一致时消除重复组。冲突失败并留证，合并成功不证明完整性。默认输出 Git 忽略的本机证据目录，禁止覆盖，umask 077。
+- convert：当前仅 SHFE RB，复用研究日历读取器；保留盘后记录，校验累计量额；原接收时间未知，用源时间作为模拟时钟。产物仅供既有研究，不是原生捕获、生产导入或完整性证明。
+- compare：对已有 Bar CSV 与 WH6 参考按独立日历及显式请求范围生成固定窗口；请求范围内双方缺失不算通过。WH6 重叠记录须一致；日线仅最后连续阶段结束标签可作收盘参考，不证明结算最终性。形成中、冲突和未定位标签留证，不用回放值消歧。退出 0=全部匹配，1=差异，2=不完整/错误。
+- audit：离线复核已有研究目录，保留固定输入哈希。对照已有 CSV 不重新下载、不编译或执行 Rust。
+
+真实历史 1m/day 的 GM/WH6 对证使用本页下方独立 `history_bars.py`，不依赖旧回放 CLI。
 
 ## 已有研究证据及限制
 
 以下是历史样本观察，不是当前运行指令或权限承诺。原实验文本保留在[固定版本](https://github.com/ligl/nautilus_ctp/blob/b36768c48ac2b4efbd4afcd1c243a696c3634cd5/tools/goldminer/README.md#已有研究证据及限制)，后续验证见[专题证据](../../docs/testing/goldminer-rb2701-20261215.md)。
 
 样本观察见[2026-12-08 至 12-14 留样](../../docs/testing/history.md#goldminer-早期留样2026-12-08-至-12-14)。历史快照不具有原始接收时间，不能验证真实发布时延；账号历史授权只代表当次实测，原始行情和 Token 均保存在本机 Git 忽略目录。日志分享前检查脱敏。
-
-## 本地合约元数据发现
-
-`run` / `replay` 可省略 `--instrument-capture`（或传 `auto`）。依次在 `test_data/local/evidence`、`target/validation`、`evidence` 中搜索 JSONL，验证实际合约身份、请求终结及无错误响应；同一核心定义的候选选择本地最新文件并输出路径，发现冲突则要求明确指定。也可用 `INSTRUMENT_CAPTURE` 环境变量或显式路径。没有有效证据时明确失败，不连接柜台、不伪造合约定义。Rust 回放仍负责最终解析及领域校验。WH6 路径和 Tick 文件在昂贵的回放前检查。
-
-## WH6 可延后对账
-
-`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，否则复用 WH6 工具的项目 SMB 配置按需挂载，再检查项目 FUSE 挂载目录及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
 
 ## KVM Windows 终端及本机 Token
 
@@ -106,7 +47,7 @@ IPv4 地址（建议稳定 DHCP 地址），用 PowerShell 的
 仅凭端口探测声称 SDK 已连通。仅允许 Ubuntu 宿主机访问所需 RPC，避免
 向外网开放端口，不关闭防火墙。工具不启动虚拟机、终端或修改网络规则。
 
-在线 download / run 按以下优先级读取终端地址：
+在线 download 按以下优先级读取终端地址：
 
 1. `--serv-addr 192.168.122.100:7001`（示例，替换实际地址）。
 2. 环境变量 `GM_SERV_ADDR`。
@@ -121,12 +62,12 @@ Token 与 serv_addr 统一存放在仓库根目录的 config/goldminer.local.tom
 init-config 无回显输入 Token。环境变量 GM_TOKEN 可覆盖。旧版用户需重新
 init-config，确认可用后删除 config/goldminer.local.token；不再读取旧 Token 文件。
 不要将 Token 写入命令参数、Git 跟踪文件或研究清单。
-离线 --ticks、convert、replay、compare、audit 不读取掘金配置、不连接终端；
+离线 convert、compare、audit 不读取掘金配置、不连接终端；
 WH6 对账仍可能按独立配置访问 SMB。
 
 ## 生产回放诊断审计
 
-新 run 自动在回放成功后、WH6 对账前生成 `audit/summary.json` 与 `audit/missing_windows.csv`。既有 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不连接掘金终端、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。
+既有历史 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不连接掘金终端、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。
 
 <a id="2026-12-15-回放研究"></a>
 
@@ -134,12 +75,10 @@ WH6 对账仍可能按独立配置访问 SMB。
 
 [RB2701 证据与复市衔接研究](../../docs/testing/goldminer-rb2701-20261215.md)：三个完整业务日的六周期成交量独立复算与失效原因、窄范围修正候选及待验收边界。不得把 DEFERRED 的 WH6 对账计为通过。
 
-### 同输入修正前后回放
+### 同输入修正前后回放（历史）
 
-`replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。
-
-WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb` 保存项目内 WH6 配置，使用 rclone/FUSE 用户态只读挂载（工具不调用 sudo）。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。
-
+旧实验的输入 SHA256 门禁、前后 OHLCV 比较和日线诊断仍由原提交与已有证据解释。
+已有证据可用 `audit` / `compare` 检查；需要完整复现旧实验时使用上述固定提交，不能把历史模拟时钟当作真实接收或生产可用时间。
 
 <a id="calendar-数据源探测2026-12-16"></a>
 
@@ -390,5 +329,5 @@ WH6 同合约重复行即使 OHLCV 相同也标为 duplicate，不覆盖、不�
 OHLCV 和 OI 分别比较，OI 缺失、非法、冲突均不得填零。
 `OBSERVED_MATCH` 仅代表符合候选时间标签条件的 GM/WH6 OHLCV 对照一致，
 不保证 OI、真实接收时点、结算或生产覆盖。Y 现阶段拒绝
-`--native-replay`（既有原生 recorded 路径及其 CSV 未准入 DCE Y，也缺少
+`--native-replay`（历史固定 RB2701 验收 CSV 未准入 DCE Y，也缺少
 CSV 内合约身份）；后续原生证据另行设计验收，当前生产 CTP Bar 白名单不变。

@@ -68,5 +68,4 @@ python3 tools/wh6/wh6.py export rb2701 min1 day --market SHME \
   -o test_data/local/wh6/gm-comparison
 ```
 
-gm.py run 在完成回放后复用同一个 WH6 解析及挂载入口，挂载失败保留回放，
-不会把未对账标记为 PASS。--replay-only 和显式 --wh6 CSV 目录不挂载。
+旧 GM Tick 一键回放已退休；WH6 导出和已有 CSV 独立对账不依赖回放程序。

@@ -166,7 +166,7 @@ pub fn run(paired: bool, from_driver: bool) -> Result<()> {
     let client_id = ClientId::from("CTP-REPLAY");
     let mut driver_status = None;
     let data = if from_driver {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let calendar = Arc::new(TradingCalendar::load(
             &root.join("test_data/trading-calendar"),
         )?);
