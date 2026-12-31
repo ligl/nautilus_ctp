@@ -21,6 +21,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
 use super::{native_facts::{self, order_id}, reports};
+use crate::close::logical_close_available;
 
 // A generation owns native requests, not another logical order lifecycle.
 // Preserve each original echo until that native generation ends.
@@ -549,40 +550,6 @@ fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, acco
             (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
         "CTP close conflicts with logical position");
     Ok(())
-}
-
-/// Logical position quantity is owned by Core. Deduct only other orders
-/// already handed to execution or with a live/inflight Core status. The
-/// engine marks its dispatch index after a successful synchronous handoff,
-/// closing the gap before the first Submitted event without another ledger.
-fn logical_close_available(cache: &Cache, position: &Position,
-    excluding: Option<ClientOrderId>) -> Result<Decimal> {
-    ensure!(position.is_open(), "CTP close requires an open logical position");
-    let mut available = position.quantity.as_decimal();
-    for order in cache.orders_for_position(&position.id) {
-        let id = order.client_order_id();
-        if Some(id) == excluding || order.is_closed()
-            || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
-            continue;
-        }
-        ensure!(order.instrument_id() == position.instrument_id
-            && order.trader_id() == position.trader_id
-            && order.strategy_id() == position.strategy_id
-            && order.account_id().is_none_or(|account| account == position.account_id)
-            && order.position_id().is_none_or(|id| id == position.id),
-            "CTP logical close order scope mismatch");
-        let reduces = matches!((position.side, order.order_side()),
-            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy));
-        if !reduces {
-            ensure!(!order.is_reduce_only(), "CTP linked reduce-only order has incompatible direction");
-            continue;
-        }
-        ensure!(order.is_reduce_only(), "CTP linked opposing order is not reduce-only");
-        available = available.checked_sub(order.leaves_qty().as_decimal())
-            .context("CTP logical close quantity overflow")?;
-    }
-    ensure!(available >= Decimal::ZERO, "CTP logical close commitments exceed position quantity");
-    Ok(available)
 }
 
 pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId,
@@ -1291,10 +1258,36 @@ pub(super) mod tests {
         let second = ClientOrderId::from("O-CLOSE-2");
         cache.add_order(make_order(first.as_str(), 1), Some(position_id), Some(client), false).unwrap();
         cache.add_order(make_order(second.as_str(), 2), Some(position_id), Some(client), false).unwrap();
+        // The read-only public planner uses the very same Core commitments.
+        use crate::close::{CloseAvailability, CloseBucket, CloseInventory, ClosePosition,
+            ClosePriority, plan_position_close};
+        use nautilus_model::data::CustomData;
+        let plan = |cache: &Cache, lots, priority| plan_position_close(
+            cache, position_id, Quantity::from(lots), priority);
+        assert!(plan(&cache, 2u64, Some(ClosePriority::TodayFirst)).is_err());
+        let bucket = CloseBucket { quantity: Quantity::from(1), reserved: Quantity::from(0) };
+        let view = CloseAvailability { account_id: account, instrument_id: instrument.id(),
+            trading_day: "20261201".into(), inventory: Some(vec![CloseInventory {
+                instrument_id: instrument.id(), side: PositionSide::Long,
+                position: ClosePosition::Dated { today: bucket, yesterday: bucket },
+            }]), ts_event: 0.into(), ts_init: 0.into() };
+        let data_type = CloseAvailability::data_type(account, instrument.id());
+        cache.add_custom_data(CustomData::new(std::sync::Arc::new(view.clone()), data_type.clone()));
+        assert_eq!(plan(&cache, 2, Some(ClosePriority::TodayFirst)).unwrap(),
+            vec![(Offset::CloseToday, Quantity::from(1)), (Offset::CloseYesterday, Quantity::from(1))]);
+        assert_eq!(plan(&cache, 2, Some(ClosePriority::YesterdayFirst)).unwrap(),
+            vec![(Offset::CloseYesterday, Quantity::from(1)), (Offset::CloseToday, Quantity::from(1))]);
+        assert!(plan(&cache, 2, None).is_err());
+        assert!(plan(&cache, 1, None).is_err());
+        assert!(plan(&cache, 2, Some(ClosePriority::TodayOnly)).is_err());
+
         // Merely initialized orders have not been handed to the adapter.
         assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
         cache.mark_orders_dispatched([first]);
         assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
+        assert!(plan(&cache, 2, Some(ClosePriority::TodayFirst)).is_err());
+        assert_eq!(plan(&cache, 1, Some(ClosePriority::YesterdayFirst)).unwrap(),
+            vec![(Offset::CloseYesterday, Quantity::from(1))]);
         // Exclude the request being examined, but include prior handoffs.
         assert_eq!(logical_close_available(&cache, &position, Some(first)).unwrap(), Decimal::from(2));
         cache.clear_order_dispatch(&first);
@@ -1316,6 +1309,24 @@ pub(super) mod tests {
         assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
         cache.mark_orders_dispatched([second]);
         assert_eq!(logical_close_available(&cache, &position, None).unwrap(), Decimal::ZERO);
+        assert!(plan(&cache, 1, Some(ClosePriority::TodayFirst)).is_err());
+        cache.clear_order_dispatch(&second);
+        let mut unique = view.clone();
+        unique.inventory.as_mut().unwrap()[0].position = ClosePosition::Dated {
+            today: bucket, yesterday: CloseBucket { quantity: Quantity::from(1), reserved: Quantity::from(1) },
+        };
+        cache.add_custom_data(CustomData::new(std::sync::Arc::new(unique), data_type.clone()));
+        assert_eq!(plan(&cache, 1, None).unwrap(), vec![(Offset::CloseToday, Quantity::from(1))]);
+        // Even a correctly keyed observation cannot lie about its payload scope.
+        let mut wrong = view.clone();
+        wrong.account_id = AccountId::from("CTP-OTHER");
+        cache.add_custom_data(CustomData::new(std::sync::Arc::new(wrong), data_type.clone()));
+        assert!(plan(&cache, 1, Some(ClosePriority::TodayFirst)).is_err());
+        let mut unknown = view;
+        unknown.inventory = None;
+        cache.add_custom_data(CustomData::new(std::sync::Arc::new(unknown), data_type));
+        assert!(plan(&cache, 1, Some(ClosePriority::TodayFirst)).is_err());
+        cache.mark_orders_dispatched([second]);
         let third = ClientOrderId::from("O-CLOSE-3");
         assert_eq!(logical_close_available(&cache, &position, Some(third)).unwrap(), Decimal::ZERO);
     }

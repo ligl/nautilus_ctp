@@ -878,6 +878,22 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (split_reducing()) {
+            for (int bucket = 0; bucket < 2; ++bucket) {
+                CThostFtdcInvestorPositionField row{};
+                std::strcpy(row.BrokerID, "0000");
+                std::strcpy(row.InvestorID, "investor");
+                std::strcpy(row.InstrumentID, "rb2701");
+                std::strcpy(row.ExchangeID, "SHFE");
+                std::strcpy(row.TradingDay, "20261201");
+                row.HedgeFlag = THOST_FTDC_HF_Speculation;
+                row.PosiDirection = THOST_FTDC_PD_Long;
+                row.PositionDate = bucket == 0 ? THOST_FTDC_PSD_Today : THOST_FTDC_PSD_History;
+                row.Position = close_count_ <= bucket ? 1 : 0;
+                row.TodayPosition = bucket == 0 ? row.Position : 0;
+                spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+            }
+        }
         if (periodic_recovery && position_queries_ > 1) {
             if (periodic_close_trade_.TradeID[0] != '\0') {
                 emit(fee_symbol(), THOST_FTDC_PD_Long, 0);
@@ -920,6 +936,26 @@ public:
             std::puts("Fixture Trader recovery detail query pending");
             std::fflush(stdout);
             return 0; // Accepted query with deliberately withheld response.
+        }
+        if (split_reducing()) {
+            for (int bucket = 0; bucket < 2; ++bucket) {
+                CThostFtdcInvestorPositionDetailField row{};
+                std::strcpy(row.BrokerID, "0000");
+                std::strcpy(row.InvestorID, "investor");
+                std::strcpy(row.InstrumentID, "rb2701");
+                std::strcpy(row.ExchangeID, "SHFE");
+                std::strcpy(row.TradingDay, "20261201");
+                std::strcpy(row.OpenDate, bucket == 0 ? "20261201" : "20261130");
+                std::strcpy(row.TradeID, bucket == 0 ? "73" : "74");
+                row.HedgeFlag = THOST_FTDC_HF_Speculation;
+                row.Direction = THOST_FTDC_D_Buy;
+                row.TradeType = '0';
+                row.SpecPosiType = '#';
+                row.Volume = close_count_ <= bucket ? 1 : 0;
+                row.CloseVolume = 1 - row.Volume;
+                row.OpenPrice = 3100;
+                spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
+            }
         }
         if (worker_close() || covered_recovery() || rollover_recovery()) {
             CThostFtdcInvestorPositionDetailField row{};
@@ -1318,10 +1354,10 @@ public:
             // The previous day's order is not part of this query.
             spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
         }
-        if (worker_close()) {
+        if (worker_close() || split_reducing()) {
             auto seed = private_order_row(false, true, "27", "   123");
-            seed.VolumeTotalOriginal = 2;
-            seed.VolumeTraded = 2;
+            seed.VolumeTotalOriginal = split_reducing() ? 1 : 2;
+            seed.VolumeTraded = seed.VolumeTotalOriginal;
             spi_->OnRspQryOrder(&seed, nullptr, id, false);
             for (int i = 0; i < close_count_; ++i) spi_->OnRspQryOrder(&close_orders_[i], nullptr, id, false);
         }
@@ -1465,9 +1501,9 @@ public:
         if (rollover_recovery() && close_count_ == 2) {
             spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
         }
-        if (worker_close()) {
+        if (worker_close() || split_reducing()) {
             auto seed = private_trade_row();
-            seed.Volume = 2;
+            seed.Volume = split_reducing() ? 1 : 2;
             spi_->OnRspQryTrade(&seed, nullptr, id, false);
             for (int i = 0; i < close_count_; ++i) spi_->OnRspQryTrade(&close_trades_[i], nullptr, id, false);
         }
@@ -1496,7 +1532,7 @@ public:
             std::fflush(stdout);
             return -98;
         }
-        if (worker_close()) return worker_close_insert(request, id);
+        if (worker_close() || split_reducing()) return worker_close_insert(request, id);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (scenario && std::strcmp(scenario, "r2-close-yesterday-empty") == 0 && close_count_ != 0) {
             std::puts("ERROR: yesterday close reached native SDK without inventory");
@@ -1902,6 +1938,11 @@ private:
         return row;
     }
 
+    static bool split_reducing() {
+        const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "e2-split-reducing") == 0;
+    }
+
     static bool worker_close() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "private-worker-close") == 0 ||
@@ -1997,6 +2038,8 @@ private:
     }
 
     int worker_close_insert(CThostFtdcInputOrderField* request, int id) {
+        const auto offset = split_reducing() && close_count_ == 1
+            ? THOST_FTDC_OF_CloseYesterday : THOST_FTDC_OF_CloseToday;
         if (close_count_ >= 2 || id <= 2 || id != request->RequestID || id <= insert_id_ ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
@@ -2007,7 +2050,7 @@ private:
             std::strcmp(request->ExchangeID, "SHFE") != 0 ||
             std::strcmp(request->OrderRef, close_count_ == 0 ? "101" : "102") != 0 ||
             request->Direction != THOST_FTDC_D_Sell ||
-            request->CombOffsetFlag[0] != THOST_FTDC_OF_CloseToday ||
+            request->CombOffsetFlag[0] != offset ||
             request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
             request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
             request->TimeCondition != THOST_FTDC_TC_GFD ||
@@ -2022,14 +2065,16 @@ private:
         order = private_order_row(false, true, request->OrderRef, index == 0 ? "     42" : "     43");
         std::strcpy(order.InsertTime, index == 0 ? "09:01:00" : "09:02:00");
         order.Direction = THOST_FTDC_D_Sell;
-        order.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+        order.CombOffsetFlag[0] = offset;
         trade = private_trade_row();
         std::strcpy(trade.OrderRef, request->OrderRef);
         std::strcpy(trade.OrderSysID, order.OrderSysID);
         std::strcpy(trade.TradeID, index == 0 ? "75" : "76");
         std::strcpy(trade.TradeTime, index == 0 ? "09:01:01" : "09:02:01");
         trade.Direction = THOST_FTDC_D_Sell;
-        trade.OffsetFlag = THOST_FTDC_OF_CloseToday;
+        trade.OffsetFlag = offset;
+        if (split_reducing()) std::puts(index == 0
+            ? "Fixture Trader reducing CloseToday" : "Fixture Trader reducing CloseYesterday");
         std::puts("Fixture Trader received one order insert");
         std::fflush(stdout);
         // A filled order is not the trade. Deliver both actual SPI facts

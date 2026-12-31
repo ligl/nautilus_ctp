@@ -1,7 +1,7 @@
 //! Real Nautilus LiveNode with the compiled local CTP SDK fixture.
 //! No alternative OMS, independent identity files, or public test commands.
 use std::path::PathBuf;
-use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
+use nautilus_common::{actor::{DataActor, DataActorNative}, clock::Clock, enums::Environment,
     factories::{ClientConfig, ExecutionClientFactory}, messages::DataEvent,
     msgbus::{self, TypedHandler}};
 use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
@@ -11,7 +11,7 @@ use nautilus_model::{accounts::Account, data::{CustomData, Data}, enums::{Positi
     identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
 use super::*;
-use crate::{config::CtpAuthentication, close::{CloseAvailability, ClosePriority, Offset, allocate_close}};
+use crate::{config::CtpAuthentication, close::{CloseAvailability, ClosePriority, Offset, allocate_close, plan_position_close}};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the compiled local SDK fixture, no broker access"]
@@ -311,6 +311,55 @@ impl FixtureStrategy {
         Ok(())
     }
 
+    // Two independent standard orders through the locked Core RiskEngine.
+    fn advance_split_close(&mut self) -> Result<()> {
+        let instrument = "rb2701-XSGE.CTP".parse()?;
+        let account = AccountId::from("CTP-TEST");
+        let position_id = (*self.opening_position.borrow()).context("Missing split position")?;
+        let data_type = CloseAvailability::data_type(account, instrument);
+        let legs = {
+            let cache = DataActorNative::cache_ref(self);
+            let Some(data) = cache.custom_data(&data_type) else { return Ok(()) };
+            let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+                .context("Unexpected split close data")?;
+            if self.availability_close_sent {
+                let filled = ["O-CLOSE-TODAY", "O-CLOSE-YESTERDAY"].iter().all(|name|
+                    cache.order(&ClientOrderId::from(*name)).is_some_and(|order| order.status() == OrderStatus::Filled));
+                if filled && view.inventory.as_ref().is_some_and(|rows| rows.iter().all(|row|
+                    row.dated_buckets().is_ok_and(|(today, yesterday)|
+                        today.quantity.is_zero() && today.reserved.is_zero()
+                        && yesterday.quantity.is_zero() && yesterday.reserved.is_zero()))) {
+                    assert!(cache.position(&position_id).unwrap().is_closed());
+                    self.terminal.replace(Some(OrderStatus::Filled));
+                    println!("Strategy observed two independent reducing closes and flat inventory");
+                    self.handle.stop();
+                }
+                return Ok(());
+            }
+            if view.available(instrument, PositionSide::Long)?
+                != Some((Quantity::from(1), Quantity::from(1))) { return Ok(()) }
+            plan_position_close(&cache, position_id, Quantity::from(2), Some(ClosePriority::TodayFirst))?
+        };
+        assert_eq!(legs, vec![(Offset::CloseToday, Quantity::from(1)),
+            (Offset::CloseYesterday, Quantity::from(1))]);
+        self.availability_close_sent = true;
+        for (offset, quantity) in legs {
+            let (tag, id) = match offset {
+                Offset::CloseToday => ("ctp.offset=CLOSE_TODAY", "O-CLOSE-TODAY"),
+                Offset::CloseYesterday => ("ctp.offset=CLOSE_YESTERDAY", "O-CLOSE-YESTERDAY"),
+                _ => unreachable!("dated plan"),
+            };
+            let order = self.order().limit(
+                instrument, OrderSide::Sell, quantity, Price::from("3100"),
+                Some(TimeInForce::Day), None, None, Some(true),
+                None, None, None, None, None, None,
+                Some(vec![tag.into()]), Some(ClientOrderId::from(id)),
+            );
+            self.submit_order(order, Some(position_id), None, None)?;
+        }
+        Ok(())
+    }
+
     fn advance_recovered_close_cancel(&mut self) -> Result<()> {
         let instrument = "rb2701-XSGE.CTP".parse()?;
         let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), instrument);
@@ -387,6 +436,11 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "e2-split-reducing" {
+            self.subscribe_data(CloseAvailability::data_type(AccountId::from("CTP-TEST"),
+                "rb2701-XSGE.CTP".parse()?), None, None);
+            return self.advance_split_close();
+        }
         if matches!(self.scenario.as_str(), "startup-stop" | "startup-hosted-stop" | "startup-timeout") {
             // Mark accidental strategy start even if a Core callback error
             // is caught by the host. No command may run before reconciliation.
@@ -532,6 +586,9 @@ impl DataActor for FixtureStrategy {
         self.submit(None)
     }
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if self.scenario == "e2-split-reducing" {
+            return self.advance_split_close();
+        }
         if self.scenario == "insert-conflicting-reply" {
             let view = data.data.as_any().downcast_ref::<CloseAvailability>()
                 .context("Unexpected conflict availability data")?;
@@ -741,6 +798,20 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
+        if self.scenario == "e2-split-reducing" {
+            let offset = match event.client_order_id.as_str() {
+                "O-CLOSE-TODAY" => "CloseToday",
+                "O-CLOSE-YESTERDAY" => "CloseYesterday",
+                _ => panic!("Unexpected split close fill"),
+            };
+            assert_eq!(event.position_id, *self.opening_position.borrow());
+            assert_eq!(event.last_qty, Quantity::from(1));
+            assert_eq!(event.commission, Some(Money::from("3 CNY")));
+            assert!(event.info.as_ref().unwrap().iter().any(|(k, v)|
+                k.as_str() == "ctp.offset" && v.as_str() == offset));
+            self.advance_split_close().unwrap();
+            return;
+        }
         if matches!(self.scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
             assert!(event.reconciliation);
             let opening = event.order_side == OrderSide::Buy;
@@ -869,7 +940,7 @@ async fn native_live_node_orders() -> Result<()> {
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
-        "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" | "r3-recovered-close-fill" => OrderStatus::Filled,
+        "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" | "r3-recovered-close-fill" | "e2-split-reducing" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -989,6 +1060,59 @@ async fn native_live_node_orders() -> Result<()> {
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
+    if scenario == "e2-split-reducing" {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::{LiquiditySide, OrderType, TradingState},
+            events::OrderEventAny, identifiers::StrategyId,
+            orders::{LimitOrder, OrderAny}, position::Position};
+        let instrument = commands::tests::contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("FIXTURE-001");
+        let account = AccountId::from("CTP-TEST");
+        let position_id = PositionId::from("P-SPLIT");
+        let px = Price::from("3100");
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument.clone())?;
+        let mut position: Option<Position> = None;
+        for (name, day, sys, trade) in [
+            ("O-OPEN-YESTERDAY", "20261130", "124", "74"),
+            ("O-OPEN-TODAY", "20261201", "123", "73"),
+        ] {
+            let owner = ClientOrderId::from(name);
+            let venue = native_facts::order_id(id, day, sys)?;
+            let trade = TradeId::new_checked(format!("{id}:{day}:{trade}"))?;
+            let accepted = native_facts::event_time(day, "09:00:00")?;
+            let at = native_facts::event_time(day, "09:00:01")?;
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, id, owner, OrderSide::Buy, Quantity::from(1), px,
+                TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+                None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), accepted,
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, id, owner, account, UUID4::new(), accepted, accepted,
+            )))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, id, owner, venue, account, UUID4::new(), accepted, accepted, false,
+            )))?;
+            let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), day.into())]
+                .into_iter().collect();
+            let fill = OrderFilled::new(trader, strategy, id, owner, venue, account, trade,
+                OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
+                LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+                Some(position_id), Some(Money::from("2 CNY")), Some(info));
+            order.apply(OrderEventAny::Filled(fill.clone()))?;
+            if let Some(position) = &mut position { position.apply(&fill); }
+            else { position = Some(Position::new(&instrument, fill)); }
+            cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
+        }
+        cache.add_position(&position.unwrap(), OmsType::Hedging)?;
+        cache.build_index();
+        drop(cache);
+        opening_position.replace(Some(position_id));
+        node.kernel().risk_engine().borrow_mut().set_trading_state(TradingState::Reducing);
+    }
     if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-physical-refresh" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict" | "r4-prior-active-observe" | "r3-recovered-close-fill") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
@@ -1630,6 +1754,38 @@ async fn native_live_node_orders() -> Result<()> {
         }
         node.dispose();
         drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
+    if scenario == "e2-split-reducing" {
+        assert_eq!(node.kernel().risk_engine().borrow().trading_state(),
+            nautilus_model::enums::TradingState::Reducing);
+        {
+            let cache = cache.borrow();
+            let position_id = opening_position.borrow().unwrap();
+            let position = cache.position(&position_id).context("Missing split position")?;
+            assert!(position.is_closed());
+            assert_eq!(position.quantity, Quantity::from(0));
+            assert_eq!(position.events.len(), 4);
+            assert_eq!(position.commissions(), vec![Money::from("10 CNY")]);
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 4);
+            let mut venues = std::collections::HashSet::new();
+            for (name, sys, trade) in [("O-CLOSE-TODAY", "42", "75"), ("O-CLOSE-YESTERDAY", "43", "76")] {
+                let id = ClientOrderId::from(name);
+                let order = cache.order(&id).context("Missing independent close")?;
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert!(order.is_reduce_only());
+                assert!(order.order_list_id().is_none());
+                assert_eq!(cache.position_id(&id), Some(&position_id));
+                let venue = native_facts::order_id(order.instrument_id(), "20261201", sys)?;
+                assert_eq!(order.venue_order_id(), Some(venue));
+                assert!(venues.insert(venue));
+                assert_eq!(order.trade_ids().len(), 1);
+                assert_eq!(order.trade_ids()[0].as_str(), format!("{}:20261201:{trade}", order.instrument_id()).as_str());
+            }
+        }
+        assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+        node.dispose();
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }

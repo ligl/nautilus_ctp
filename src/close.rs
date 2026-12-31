@@ -3,12 +3,15 @@
 
 use std::{any::Any, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{DataType, HasTsInit, custom::CustomDataTrait},
-    enums::PositionSide,
-    identifiers::{AccountId, InstrumentId},
+    enums::{OmsType, OrderSide, PositionSide},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId},
+    orders::Order,
+    position::Position,
     types::Quantity,
 };
 use serde::{Deserialize, Serialize};
@@ -223,6 +226,85 @@ pub fn allocate_close_for_market(
 ) -> Result<Vec<(Offset, Quantity)>> {
     ExchangeRules::new(split_future_id(&instrument)?.1)
         .allocate_close(request, logical_available, native_available, priority)
+}
+
+/// Read a close plan for one exact Core position from the latest cached
+/// native observation and Core's outstanding logical close commitments.
+///
+/// The order of the returned legs is the selected priority order. For a
+/// dated market, None permits only a uniquely sufficient single bucket;
+/// ordinary markets ignore the dated priority. Unknown physical coverage,
+/// a closed position or insufficient logical quantity is an error.
+///
+/// This is an advisory snapshot, not an atomic reservation or permission
+/// to trade. Submit each leg as a separate standard reduce-only order with
+/// its own ClientOrderId, the same PositionId and an explicit ctp.offset tag.
+/// The caller must handle independent denials, partial fills and cancellation;
+/// Core risk and adapter admission recheck each order.
+pub fn plan_position_close(
+    cache: &Cache,
+    position_id: PositionId,
+    request: Quantity,
+    priority: Option<ClosePriority>,
+) -> Result<Vec<(Offset, Quantity)>> {
+    let position = cache.position(&position_id).context("Missing Core close position")?;
+    ensure!(cache.resolve_oms_type_with_fallback(position.strategy_id, || OmsType::Hedging)
+        == OmsType::Hedging, "CTP close plan requires Hedging OMS");
+    let logical = logical_close_available(cache, &position, None)?;
+    ensure!(logical.fract().is_zero(), "CTP logical close availability must be whole lots");
+    let logical = Quantity::from_decimal_dp(logical, 0)?;
+    let instrument = position.instrument_id;
+    let rules = ExchangeRules::new(split_future_id(&instrument)?.1);
+    let data_type = CloseAvailability::data_type(position.account_id, instrument);
+    let data = cache.custom_data(&data_type).context("Missing CTP close observation")?;
+    let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+        .context("Unexpected CTP close observation type")?;
+    ensure!(view.account_id == position.account_id && view.instrument_id == instrument,
+        "CTP close observation scope mismatch");
+    let capacity = view.capacity(instrument, position.side)?;
+    if !rules.dated() {
+        return allocate_close_for_market(instrument, request, logical, capacity, None);
+    }
+    if let (None, Some(CloseCapacity::Dated { today, yesterday })) = (priority, capacity) {
+        ensure!(request.as_decimal() <= logical.as_decimal(), "CTP insufficient logical close availability");
+        let offset = rules.select_unique_dated_close(request, today, yesterday)?;
+        return Ok(vec![(offset, Quantity::from_decimal_dp(request.as_decimal(), 0)?)]);
+    }
+    allocate_close_for_market(instrument, request, logical, capacity, priority)
+}
+
+/// Logical position quantity is owned by Core. Deduct only other orders
+/// already handed to execution or with a live/inflight Core status. The
+/// engine marks its dispatch index after a successful synchronous handoff,
+/// closing the gap before the first Submitted event without another ledger.
+pub(crate) fn logical_close_available(cache: &Cache, position: &Position,
+    excluding: Option<ClientOrderId>) -> Result<Decimal> {
+    ensure!(position.is_open(), "CTP close requires an open logical position");
+    let mut available = position.quantity.as_decimal();
+    for order in cache.orders_for_position(&position.id) {
+        let id = order.client_order_id();
+        if Some(id) == excluding || order.is_closed()
+            || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
+            continue;
+        }
+        ensure!(order.instrument_id() == position.instrument_id
+            && order.trader_id() == position.trader_id
+            && order.strategy_id() == position.strategy_id
+            && order.account_id().is_none_or(|account| account == position.account_id)
+            && order.position_id().is_none_or(|id| id == position.id),
+            "CTP logical close order scope mismatch");
+        let reduces = matches!((position.side, order.order_side()),
+            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy));
+        if !reduces {
+            ensure!(!order.is_reduce_only(), "CTP linked reduce-only order has incompatible direction");
+            continue;
+        }
+        ensure!(order.is_reduce_only(), "CTP linked opposing order is not reduce-only");
+        available = available.checked_sub(order.leaves_qty().as_decimal())
+            .context("CTP logical close quantity overflow")?;
+    }
+    ensure!(available >= Decimal::ZERO, "CTP logical close commitments exceed position quantity");
+    Ok(available)
 }
 
 #[cfg(test)]

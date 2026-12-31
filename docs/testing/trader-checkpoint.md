@@ -2,6 +2,12 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E2.3：跨日期桶的独立标准订单规划（待验收）
+
+基线 `86fa1e308b36989d9b45570ee9e06ae85db6a2e5`。新增只读 `close::plan_position_close`，按精确逻辑仓位与对应账户级物理快照规划；复用命令预检的 Core 逻辑可平量计算。计划本身无预留、无下单、无原子保证；独立标准 ReduceOnly 单各自进入 RiskEngine，保持现有 Adapter 准入。未变更上游依赖或扩大生产发送门禁。
+
+新增待验收断言：逻辑已交接/活动/撤销量与计划共用、双桶优先顺序、无配置歧义/唯一桶、物理快照错账户或未知覆盖；`e2-split-reducing` 隔离 LiveNode：前日/当日各一手历史成交归同一逻辑多仓，实际 Core RiskEngine Reducing，两笔独立标准订单及 SDK 平今、平昨各一次、不同委托/成交身份、同一仓位归零、无列表身份。保留既有 E2.2 列表和 native 夹具，继续完整离线回归。当前仅执行源码核对、`git diff --check`、Python 测试驱动语法检查；无 Rust/Cargo/SDK 编译环境，Rust 编译、C++ 夹具编译、单测、LiveNode 及完整回归均 **DEFERRED**，未连接真实或模拟交易前置。
+
 ## E2.2：可配置的严格平仓优先策略（待验收）
 
 基线 `467d44625edd61b10bbe323f72d927aae5eec5fe`。增加账户/执行客户端可选 `close_priority`，None 保留 E2.1。配置只用于无显式 Offset 的日期桶平仓，复用既有四种 ClosePriority 计算；Worker 的单腿选择与公开分配 helper 共用固定两槽计算，单腿选择不需要 Vec。两个非零腿、指定桶不足或未知物理覆盖仍拒绝，不改变显式指令、原始订单身份、恢复 Offset 或隔离发送范围。公共配置结构体字面量需提供此字段，仓库内所有调用点已同步。
