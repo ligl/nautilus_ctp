@@ -159,6 +159,21 @@ impl ExchangeRules {
         }
     }
 
+    /// Resolve only an unambiguous single native offset. The caller must
+    /// establish Hedging OMS and the logical position association separately.
+    /// No physical allocation or native admission is implied by this mapping.
+    pub(crate) fn resolve_order_offset(self, reduce_only: bool, explicit: Option<Offset>) -> Result<Offset> {
+        let offset = match explicit {
+            Some(offset) => offset,
+            None if !reduce_only => Offset::Open,
+            None if !self.dated() => Offset::Close,
+            None => anyhow::bail!("CTP dated close requires explicit offset until automatic allocation is supported"),
+        };
+        ensure!(reduce_only == (offset != Offset::Open), "CTP offset conflicts with reduce_only");
+        ensure!(self.accepts_order_offset(offset), "Invalid CTP order intent or market offset");
+        Ok(offset)
+    }
+
     pub(crate) fn allocate_close(
         self, request: Quantity, logical_available: Quantity,
         native_available: Option<CloseCapacity>, priority: Option<ClosePriority>,

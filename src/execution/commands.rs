@@ -9,7 +9,7 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_common::{cache::Cache, messages::execution::{BatchCancelOrders, CancelAllOrders, CancelOrder, SubmitOrder, SubmitOrderList}};
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{OrderCancelDenied, OrderCancelRejected, OrderDenied, OrderEventAny, OrderFilled, OrderInitialized},
     orders::Order,
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId, VenueOrderId},
@@ -199,7 +199,7 @@ pub(super) struct SubmitIntent {
     pub limit_price: Price,
 }
 
-fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Offset> {
+fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Option<Offset>> {
     let mut offset = None;
     for tag in tags {
         if let Some(value) = tag.strip_prefix("ctp.offset=") {
@@ -215,7 +215,19 @@ fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Offse
             ensure!(!tag.starts_with("ctp."), "Unsupported CTP order tag");
         }
     }
-    offset.context("Explicit CTP offset tag required")
+    Ok(offset)
+}
+
+/// The CTP client declares Hedging. Core strategy overrides still take
+/// precedence; netting orders cannot be translated to CTP offsets by this
+/// single-position contract. The fallback is the actual client OMS, not
+/// a guessed position direction or a separate adapter OMS.
+fn validate_command_oms(cache: &Cache, strategy: StrategyId) -> Result<()> {
+    ensure!(
+        cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging) == OmsType::Hedging,
+        "CTP command requires Hedging OMS"
+    );
+    Ok(())
 }
 
 impl SubmitIntent {
@@ -261,6 +273,7 @@ impl SubmitIntent {
                 && !order.strategy_id().is_external(),
             "CTP recovered Core identity or route mismatch"
         );
+        validate_command_oms(cache, order.strategy_id())?;
         match order.status() {
             OrderStatus::Submitted =>
                 ensure!(order.venue_order_id().is_none() && cache.venue_order_id(&client_order_id).is_none()
@@ -324,8 +337,9 @@ impl SubmitIntent {
                 && init.exec_spawn_id.is_none(),
             "Unsupported CTP command attributes"
         );
-        let offset = offset_from_tags(
-            init.tags.iter().flatten().map(|tag| tag.as_str()),
+        let offset = ExchangeRules::new(exchange).resolve_order_offset(
+            init.reduce_only,
+            offset_from_tags(init.tags.iter().flatten().map(|tag| tag.as_str()))?,
         )?;
         let quantity = init.quantity.as_decimal();
         let increment = contract.size_increment.as_decimal();
@@ -355,10 +369,6 @@ impl SubmitIntent {
                 && contract.min_price.is_none_or(|min| price >= min)
                 && contract.max_price.is_none_or(|max| price <= max),
             "CTP order price is outside the instrument grid or limits"
-        );
-        ensure!(
-            init.reduce_only == (offset != Offset::Open),
-            "CTP offset conflicts with reduce_only"
         );
         let result = Self {
             trader_id: init.trader_id,
@@ -412,6 +422,7 @@ fn prepare_member(
     cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
     account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
 ) -> Result<PreparedOrder> {
+    validate_command_oms(cache, command.strategy_id)?;
     let instrument = native_facts::contract(cache, command.instrument_id)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
     // This is the isolated native-dispatch profile, not the domain of a
@@ -516,12 +527,12 @@ pub(super) fn prepare_close_list(
 }
 
 fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
-    ensure!(position.is_open() && matches!(intent.offset, Offset::CloseToday | Offset::CloseYesterday)
+    ensure!(position.is_open() && intent.offset != Offset::Open
         && position.account_id == account && position.trader_id == intent.trader_id
         && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
         && matches!((position.side, intent.side),
             (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
-        "CTP isolated close conflicts with logical position");
+        "CTP close conflicts with logical position");
     Ok(())
 }
 
@@ -761,7 +772,7 @@ pub(super) mod tests {
     }
 
     use crate::common::parse::{CtpInstrument, parse_future};
-    use nautilus_model::{instruments::Instrument, enums::{LiquiditySide, OmsType}, events::{OrderAccepted, OrderCanceled, OrderSubmitted},
+    use nautilus_model::{instruments::Instrument, enums::LiquiditySide, events::{OrderAccepted, OrderCanceled, OrderSubmitted},
         identifiers::{TradeId, VenueOrderId}, orders::{LimitOrder, OrderAny}, types::{Money, Quantity}};
     use rstest::rstest;
 
@@ -895,21 +906,29 @@ pub(super) mod tests {
                 _ => unreachable!(),
             };
             let dated = matches!(market, CtpExchange::Shfe | CtpExchange::Ine);
-            for (tag, closing, valid) in [
-                ("OPEN", false, true), ("CLOSE", true, !dated),
-                ("CLOSE_TODAY", true, dated), ("CLOSE_YESTERDAY", true, dated),
+            for (tag, closing, expected) in [
+                (Some("OPEN"), false, Some(Offset::Open)),
+                (Some("CLOSE"), true, (!dated).then_some(Offset::Close)),
+                (Some("CLOSE_TODAY"), true, dated.then_some(Offset::CloseToday)),
+                (Some("CLOSE_YESTERDAY"), true, dated.then_some(Offset::CloseYesterday)),
+                (None, false, Some(Offset::Open)),
+                (None, true, (!dated).then_some(Offset::Close)),
             ] {
-                let mut cmd = command();
-                cmd.instrument_id = id;
-                cmd.order_init.instrument_id = id;
-                cmd.order_init.tags = Some(vec![format!("ctp.offset={tag}").as_str().into()]);
-                cmd.order_init.reduce_only = closing;
-                cmd.position_id = closing.then(|| PositionId::new_checked("P-1").unwrap());
-                let actual = SubmitIntent::from_command(&cmd, cmd.trader_id,
-                    ClientId::from("CTP"), &[market], &definition);
-                assert_eq!(actual.is_ok(), valid, "{market:?}/{tag}: {actual:?}");
-                assert!(SubmitIntent::from_command(&cmd, cmd.trader_id,
-                    ClientId::from("CTP"), &[], &definition).is_err());
+                for side in [OrderSide::Buy, OrderSide::Sell] {
+                    let mut cmd = command();
+                    cmd.instrument_id = id;
+                    cmd.order_init.instrument_id = id;
+                    cmd.order_init.order_side = side;
+                    cmd.order_init.tags = tag.map(|tag| vec![format!("ctp.offset={tag}").as_str().into()]);
+                    cmd.order_init.reduce_only = closing;
+                    cmd.position_id = closing.then(|| PositionId::new_checked("P-1").unwrap());
+                    let actual = SubmitIntent::from_command(&cmd, cmd.trader_id,
+                        ClientId::from("CTP"), &[market], &definition);
+                    assert_eq!(actual.as_ref().ok().map(|intent| intent.offset), expected,
+                        "{market:?}/{tag:?}/{side:?}: {actual:?}");
+                    assert!(SubmitIntent::from_command(&cmd, cmd.trader_id,
+                        ClientId::from("CTP"), &[], &definition).is_err());
+                }
             }
         }
     }
@@ -966,8 +985,81 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn untagged_orders_preserve_standard_intent_and_oms_boundary() -> Result<()> {
+        let mut cmd = command();
+        cmd.order_init.tags = None;
+        assert_eq!(prepare(&cmd)?.offset, Offset::Open);
+        cmd.order_init.tags = Some(vec!["strategy-signal".into()]);
+        assert_eq!(prepare(&cmd)?.offset, Offset::Open);
+        cmd.position_id = Some(PositionId::from("P-1"));
+        assert!(prepare(&cmd).is_err(), "opening into existing logical position is not supported");
+        cmd.order_init.reduce_only = true;
+        assert!(prepare(&cmd).is_err(), "dated close is not yet allocated");
+        cmd.position_id = None;
+        assert!(prepare(&cmd).is_err(), "a reduce-only order cannot open");
+
+        let mut cache = Cache::default();
+        let strategy = cmd.strategy_id;
+        validate_command_oms(&cache, strategy)?;
+        cache.set_strategy_oms_type(strategy, OmsType::Netting);
+        assert!(validate_command_oms(&cache, strategy).is_err());
+        cache.set_strategy_oms_type(strategy, OmsType::Hedging);
+        validate_command_oms(&cache, strategy)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_untagged_open_after_partial_fill() -> Result<()> {
+        let instrument = contract();
+        let cmd = command();
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let venue = VenueOrderId::from("V-OPEN");
+        let position_id = PositionId::from("P-OPEN");
+        let at = UnixNanos::default();
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+            OrderSide::Buy, Quantity::from(2), Price::from("3100"), TimeInForce::Day,
+            None, false, false, false, None, None, None, None, None, None,
+            None, None, None, None, None, UUID4::new(), at,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+            account, UUID4::new(), at, at,
+        )))?;
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+            venue, account, UUID4::new(), at, at, false,
+        )))?;
+        let fill = OrderFilled::new(
+            cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue,
+            account, TradeId::from("T-OPEN"), OrderSide::Buy, OrderType::Limit,
+            Quantity::from(1), Price::from("3100"), Currency::CNY(),
+            LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+            Some(position_id), Some(Money::from("2 CNY")), None,
+        );
+        order.apply(OrderEventAny::Filled(fill.clone()))?;
+        let position = Position::new(&instrument, fill);
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        cache.add_order(order, Some(position_id), Some(client), false)?;
+        cache.add_position(&position, OmsType::Hedging)?;
+        cache.build_index();
+        let recovered = SubmitIntent::from_recovered_order(
+            &cache, cmd.client_order_id, cmd.trader_id, client, account, &[CtpExchange::Shfe],
+        )?;
+        assert_eq!(recovered.offset, Offset::Open);
+        assert_eq!(recovered.quantity, 2);
+        assert_eq!(recovered.position_id, None);
+        assert!(SubmitIntent::from_recovered_order(
+            &cache, cmd.client_order_id, cmd.trader_id, client, AccountId::from("CTP-OTHER"),
+            &[CtpExchange::Shfe],
+        ).is_err());
+        Ok(())
+    }
+
     #[rstest]
-    #[case::missing("missing")]
     #[case::duplicate("duplicate")]
     #[case::unsupported_tag("tag")]
     #[case::wrong_client("client")]
@@ -982,7 +1074,6 @@ pub(super) mod tests {
     fn unsupported_command_is_not_an_intent(#[case] mutation: &str) {
         let mut cmd = command();
         match mutation {
-            "missing" => cmd.order_init.tags = None,
             "duplicate" => cmd.order_init.tags.as_mut().unwrap().push("ctp.offset=OPEN".into()),
             "tag" => cmd.order_init.tags.as_mut().unwrap().push("ctp.hedge=HEDGE".into()),
             "client" => cmd.client_id = Some(ClientId::from("OTHER")),
@@ -1133,6 +1224,20 @@ pub(super) mod tests {
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone()).unwrap();
         cache.add_position_without_order(&position, OmsType::Hedging).unwrap();
+
+        let mut close_cmd = command();
+        close_cmd.order_init.order_side = OrderSide::Sell;
+        close_cmd.order_init.reduce_only = true;
+        close_cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+        close_cmd.position_id = Some(position_id);
+        let mut intent = prepare(&close_cmd).unwrap();
+        validate_logical_close_scope(&position, &intent, account).unwrap();
+        assert!(validate_logical_close_scope(&position, &intent, AccountId::from("CTP-OTHER")).is_err());
+        intent.strategy_id = StrategyId::from("OTHER-001");
+        assert!(validate_logical_close_scope(&position, &intent, account).is_err());
+        intent.strategy_id = strategy;
+        intent.side = OrderSide::Buy;
+        assert!(validate_logical_close_scope(&position, &intent, account).is_err());
 
         let make_order = |name: &str, quantity: u64| {
             OrderAny::Limit(LimitOrder::new(

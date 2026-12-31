@@ -2,6 +2,12 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E1：标准订单意图适配（待验收）
+
+基线 `a9d6d469311de466e4c02f20f77938a70b9b91b7`。本次变更提供六市场无标签开仓/单腿平仓结构矩阵、Hedging/Netting 覆盖校验、显式标签冲突，以及现有 LiveNode 夹具中无标签部分成交、持久化种子和已知委托恢复。正式构建发送门禁、隔离发送范围、订单类型及物理库存约束未放宽。
+
+当前环境已核对锁定源码、静态 diff 及变更应用，未安装 Rust/Cargo，未执行 Rust 单元测试、LiveNode 夹具或完整回归。以上新增覆盖均为待执行，**DEFERRED，不是 PASS**。应在完整工作树以 `cargo test --locked --offline -p nautilus-ctp` 及 `bash test.sh --full` 检查，并执行默认/高精度、md-store、Arrow、独立存储及严格 Clippy；保留全部既有断言及正式构建禁止原生报撤单的证据。
+
 ## 单 SDK 迁移验收边界
 
 当前工程仅支持官方 CTP，绑定始终编译；离线数据访问不加载 SDK 动态库。见[迁移场景覆盖与证据边界](ctp-single-sdk-migration.md)及[当前测试入口](README.md)。以下按各次实际执行的提交保留无 SDK、双 SDK、TTS、LocalCTP 及其他历史结果和原始命令；这些不能外推为当前源码的通过数。旧命令需在各自归属提交复现。

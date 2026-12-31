@@ -250,9 +250,13 @@ impl FixtureStrategy {
             Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
-            Some(vec![if opening { "ctp.offset=OPEN".into() }
-                else if matches!(self.scenario.as_str(), "r2-close-yesterday-empty" | "r4-rollover") { "ctp.offset=CLOSE_YESTERDAY".into() }
-                else { "ctp.offset=CLOSE_TODAY".into() }]),
+            if opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed") {
+                None // Standard Nautilus opening order, with no CTP-specific tag.
+            } else {
+                Some(vec![if opening { "ctp.offset=OPEN".into() }
+                    else if matches!(self.scenario.as_str(), "r2-close-yesterday-empty" | "r4-rollover") { "ctp.offset=CLOSE_YESTERDAY".into() }
+                    else { "ctp.offset=CLOSE_TODAY".into() }])
+            },
             Some(ClientOrderId::from(if retry { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
         );
         self.submit_order(order, position, None, None)
@@ -991,7 +995,8 @@ async fn native_live_node_orders() -> Result<()> {
         let mut order = OrderAny::Limit(LimitOrder::new(
             trader, strategy, id, client_order, OrderSide::Buy, Quantity::from(1), px,
             TimeInForce::Day, None, false, false, false, None, None, None, None, None,
-            None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), accepted,
+            None, None, None, None, None, if scenario == "r3-working" { None }
+                else { Some(vec!["ctp.offset=OPEN".into()]) }, UUID4::new(), accepted,
         ));
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
             trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted,
@@ -1652,6 +1657,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }
         if scenario == "r3-working" {
+            assert!(open.tags().is_none_or(|tags| tags.is_empty()));
             assert!(open.trade_ids().is_empty());
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }
@@ -1735,11 +1741,13 @@ async fn native_live_node_orders() -> Result<()> {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             assert_eq!(position.quantity, Quantity::from(1));
             if scenario == "r3-seed" {
+                assert!(open.tags().is_none_or(|tags| tags.is_empty()));
                 assert_eq!(position.events.len(), 1);
                 assert_eq!(position.commissions(), vec![Money::from("2 CNY")]);
                 println!("Fixture Core persisted position identity {}", position.id);
             }
         } else if scenario == "r1-partial" {
+            assert!(open.tags().is_none_or(|tags| tags.is_empty()));
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
