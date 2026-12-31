@@ -118,7 +118,7 @@ impl TraderWorker {
                 let today = self.native_close_available(instrument.id(), day, side, Offset::CloseToday)?;
                 let yesterday = self.native_close_available(instrument.id(), day, side, Offset::CloseYesterday)?;
                 ExchangeRules::new(split_future_id(&instrument.id())?.1)
-                    .select_unique_dated_close(context.quantity, today, yesterday)
+                    .select_dated_close(context.quantity, today, yesterday, self.config.close_priority)
             })(),
         };
         let native = match selected.and_then(|offset| intent.native_order(offset)) {
@@ -241,7 +241,7 @@ impl TraderWorker {
 mod automatic_close_tests {
     use super::*;
     use crate::{
-        close::{CloseBucket, CloseInventory, ClosePosition},
+        close::{CloseBucket, CloseInventory, ClosePosition, ClosePriority},
         common::enums::CtpExchange,
         ctp_api::CtpOrderSide,
         execution::inventory::PhysicalInventory,
@@ -264,11 +264,13 @@ mod automatic_close_tests {
                 },
             };
             let mut book = PhysicalInventory::from_baseline(&[row(5_u64, 4_u64, 2_u64, 0_u64)])?;
-            let select = |book: &PhysicalInventory, quantity: u64| rules.select_unique_dated_close(
+            let select_with = |book: &PhysicalInventory, quantity: u64, priority| rules.select_dated_close(
                 Quantity::from(quantity),
                 book.available(id, position_side, Offset::CloseToday)?,
                 book.available(id, position_side, Offset::CloseYesterday)?,
+                priority,
             );
+            let select = |book: &PhysicalInventory, quantity: u64| select_with(book, quantity, None);
             let offset = select(&book, 2)?;
             assert_eq!(offset, Offset::CloseYesterday);
             // A second queued close sees the reservation, not the original baseline.
@@ -277,6 +279,10 @@ mod automatic_close_tests {
             book.fill(id, order_side, offset, 1)?;
             book.release(id, order_side, offset, 1)?;
             assert!(select(&book, 1).unwrap_err().to_string().contains("two sufficient buckets"));
+            assert_eq!(select_with(&book, 1, Some(ClosePriority::TodayFirst))?, Offset::CloseToday);
+            assert_eq!(select_with(&book, 1, Some(ClosePriority::YesterdayOnly))?, Offset::CloseYesterday);
+            assert!(select_with(&book, 2, Some(ClosePriority::TodayFirst)).is_err());
+            assert!(select_with(&book, 2, Some(ClosePriority::YesterdayOnly)).is_err());
             assert!(select(&book, 2).unwrap_err().to_string().contains("multiple Core orders"));
             assert!(select(&book, 3).unwrap_err().to_string().contains("insufficient physical"));
 

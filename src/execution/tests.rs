@@ -94,6 +94,7 @@ async fn startup_report_requires_complete_consistent_queries(
             native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1),
             rate_instruments: Vec::new(),
+            close_priority: None,
             account_refresh_interval: None,
         },
     )
@@ -456,6 +457,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
         connect_timeout: Duration::from_secs(20), rate_instruments: vec![],
+        close_priority: None,
         account_refresh_interval: idle_account.as_ref().map(|_| Duration::from_secs(3)),
     };
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -741,7 +743,7 @@ async fn native_report_timeout_continuity() -> Result<()> {
             },
             exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
             investor_id: "investor".into(), native_account_id: "funds".into(),
-            connect_timeout: Duration::from_secs(12), rate_instruments: vec![], account_refresh_interval: None,
+            connect_timeout: Duration::from_secs(12), rate_instruments: vec![], close_priority: None, account_refresh_interval: None,
         })?;
     client.emitter.set_sender(exec_tx);
     client.connect().await?;
@@ -855,7 +857,7 @@ async fn native_report_receipt_private_fill() -> Result<()> {
             },
             exchanges: vec![CtpExchange::Shfe], account_id,
             investor_id: "investor".into(), native_account_id: "funds".into(),
-            connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], account_refresh_interval: None,
+            connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], close_priority: None, account_refresh_interval: None,
         })?;
     client.emitter.set_sender(exec_tx);
     let generation = Arc::clone(&client.generation);
@@ -1052,6 +1054,7 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(20),
             rate_instruments: if case == "missing-fee" { vec![] } else { vec![id] },
+            close_priority: None,
             account_refresh_interval: None,
         })?;
     client.emitter.set_sender(exec_tx);

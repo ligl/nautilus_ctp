@@ -315,6 +315,7 @@ mod read_only {
             native_account_id: use_login_if_empty(config.native_account_id),
             connect_timeout: Duration::from_secs(10),
             rate_instruments: Vec::new(),
+            close_priority: None,
             account_refresh_interval: None,
         };
         let md_fronts = match config.md_fronts {

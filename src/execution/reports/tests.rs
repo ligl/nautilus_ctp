@@ -1780,6 +1780,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             native_account_id: "funds".into(),
             connect_timeout: std::time::Duration::from_secs(1),
             rate_instruments: Vec::new(),
+            close_priority: None,
             account_refresh_interval: None,
         },
     )

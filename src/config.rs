@@ -9,7 +9,7 @@ use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
 };
 
-use crate::calendar::TradingCalendar;
+use crate::{calendar::TradingCalendar, close::ClosePriority};
 
 pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
@@ -150,6 +150,11 @@ pub struct CtpExecutionClientConfig {
     /// Explicit QueryAccount remains independent. Runs on the existing native
     /// query owner, subject to pacing and command priority; not a freshness guarantee.
     pub account_refresh_interval: Option<Duration>,
+    /// Account/client policy for untagged dated reduce-only orders (SHFE/INE).
+    /// None keeps unique-bucket-only admission; an explicit native offset
+    /// always takes precedence. A plan requiring multiple Core orders is
+    /// denied, not silently reduced, reprioritized or split by the adapter.
+    pub close_priority: Option<ClosePriority>,
 }
 
 impl fmt::Debug for CtpExecutionClientConfig {
@@ -159,6 +164,7 @@ impl fmt::Debug for CtpExecutionClientConfig {
             .field("rate_instruments", &self.rate_instruments)
             .field("connect_timeout", &self.connect_timeout)
             .field("account_refresh_interval", &self.account_refresh_interval)
+            .field("close_priority", &self.close_priority)
             .finish_non_exhaustive()
     }
 }

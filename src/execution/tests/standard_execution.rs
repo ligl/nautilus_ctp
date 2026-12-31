@@ -56,7 +56,7 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
         },
         exchanges: vec![CtpExchange::Shfe], account_id: account,
         investor_id: "investor".into(), native_account_id: "funds".into(),
-        connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], account_refresh_interval: None,
+        connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], close_priority: None, account_refresh_interval: None,
     };
     let routing = config.routing();
     let mut node = LiveNode::builder(trader, Environment::Sandbox)?
@@ -909,6 +909,14 @@ async fn native_live_node_orders() -> Result<()> {
         exchanges: vec![market.parse()?], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
         connect_timeout: Duration::from_secs(25), rate_instruments: if matches!(fee_mode.as_str(), "rates" | "settlement-rates") { vec![fee_id] } else { vec![] },
+        close_priority: match scenario.as_str() {
+            "r4-rollover" => Some(ClosePriority::YesterdayFirst),
+            // Explicit CloseToday list still wins over the automatic policy.
+            "r2-availability" => Some(ClosePriority::YesterdayOnly),
+            // Explicit insufficient yesterday bucket must not fall back to today.
+            "r2-close-yesterday-empty" => Some(ClosePriority::TodayFirst),
+            _ => None,
+        },
         account_refresh_interval: None,
     };
     let routing = config.routing();

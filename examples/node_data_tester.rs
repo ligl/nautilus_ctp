@@ -634,6 +634,7 @@ mod native {
                 investor_id: setting("CTP_INVESTOR_ID")?,
                 native_account_id: setting("CTP_NATIVE_ACCOUNT_ID")?,
                 connect_timeout: ctp.connect_timeout,
+                close_priority: None,
                 account_refresh_interval: None,
                 rate_instruments: if env::var("CTP_TEST_RATE_FACTS").as_deref() == Ok("1") {
                     instruments.clone()

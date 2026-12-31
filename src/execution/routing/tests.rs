@@ -829,6 +829,7 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
             exchanges: vec![CtpExchange::Shfe], account_id: account,
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+            close_priority: None,
             account_refresh_interval: None,
         })?;
     adapter.generation.store(1, Ordering::Release);

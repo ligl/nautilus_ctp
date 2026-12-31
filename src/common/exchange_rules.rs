@@ -58,6 +58,21 @@ pub(crate) fn allocate_dated_close(
     native_available: Option<(Quantity, Quantity)>,
     priority: ClosePriority,
 ) -> Result<Vec<(Offset, Quantity)>> {
+    let legs = dated_close_plan(request, logical_available, native_available, priority)?;
+    legs.into_iter().filter(|(_, quantity)| !quantity.is_zero())
+        .map(|(offset, quantity)| Ok((offset, Quantity::from_decimal_dp(quantity, 0)?)))
+        .collect()
+}
+
+/// Fixed two-slot allocation shared by the public planning helper and
+/// single-order native admission. Empty legs have zero quantities; this
+/// intermediate value performs no I/O, allocation, or reservation.
+fn dated_close_plan(
+    request: Quantity,
+    logical_available: Quantity,
+    native_available: Option<(Quantity, Quantity)>,
+    priority: ClosePriority,
+) -> Result<[(Offset, Decimal); 2]> {
     let requested = checked_close_request(request, logical_available)?;
     let (today, yesterday) = native_available
         .ok_or_else(|| anyhow::anyhow!("CTP physical inventory is not covered"))?;
@@ -66,20 +81,17 @@ pub(crate) fn allocate_dated_close(
     ensure!(today >= Decimal::ZERO && yesterday >= Decimal::ZERO
         && today.fract().is_zero() && yesterday.fract().is_zero(),
         "Invalid CTP physical close availability");
-    let buckets = match priority {
+    let mut legs = match priority {
         ClosePriority::TodayOnly => [(Offset::CloseToday, today), (Offset::CloseYesterday, Decimal::ZERO)],
         ClosePriority::YesterdayOnly => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, Decimal::ZERO)],
         ClosePriority::TodayFirst => [(Offset::CloseToday, today), (Offset::CloseYesterday, yesterday)],
         ClosePriority::YesterdayFirst => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, today)],
     };
     let mut remaining = requested;
-    let mut legs = Vec::with_capacity(2);
-    for (offset, available) in buckets {
-        let quantity = remaining.min(available);
-        if quantity > Decimal::ZERO {
-            legs.push((offset, Quantity::from_decimal_dp(quantity, 0)?));
-            remaining -= quantity;
-        }
+    for (_, available) in &mut legs {
+        let quantity = remaining.min(*available);
+        *available = quantity;
+        remaining -= quantity;
     }
     ensure!(remaining.is_zero(), "CTP insufficient physical close availability");
     Ok(legs)
@@ -196,6 +208,26 @@ impl ExchangeRules {
                 ensure!(total >= requested, "CTP insufficient physical close availability");
                 anyhow::bail!("CTP dated close requires multiple Core orders")
             }
+        }
+    }
+
+    /// Apply the explicit account/client preference to an untagged dated
+    /// order. None preserves unique-bucket admission. A two-leg plan cannot
+    /// be represented by one standard order and is rejected unchanged.
+    /// The caller has already checked Core logical close availability.
+    pub(crate) fn select_dated_close(self, request: Quantity, today: Quantity,
+        yesterday: Quantity, priority: Option<ClosePriority>) -> Result<Offset> {
+        let Some(priority) = priority else {
+            return self.select_unique_dated_close(request, today, yesterday);
+        };
+        ensure!(self.dated(), "CTP automatic dated close requires a dated market");
+        let [(first, first_qty), (second, second_qty)] =
+            dated_close_plan(request, request, Some((today, yesterday)), priority)?;
+        match (first_qty.is_zero(), second_qty.is_zero()) {
+            (false, true) => Ok(first),
+            (true, false) => Ok(second),
+            (false, false) => anyhow::bail!("CTP dated close requires multiple Core orders"),
+            (true, true) => anyhow::bail!("CTP dated close plan has no quantity"),
         }
     }
 
@@ -372,6 +404,54 @@ mod tests {
         }
         assert!(ExchangeRules::new(CtpExchange::Dce).select_unique_dated_close(
             Quantity::from(1), Quantity::from(1), Quantity::from(0)).is_err());
+    }
+
+    #[test]
+    fn dated_close_priority_preserves_strict_plan_and_single_order_boundary() {
+        use ClosePriority::*;
+        let rules = ExchangeRules::new(CtpExchange::Shfe);
+        let q = |lots: u64| Quantity::from(lots);
+        let select = |request: u64, today: u64, yesterday: u64, priority| {
+            rules.select_dated_close(q(request), q(today), q(yesterday), priority)
+        };
+        assert_eq!(select(2, 3, 5, Some(TodayFirst)).unwrap(), Offset::CloseToday);
+        assert_eq!(select(2, 3, 5, Some(YesterdayFirst)).unwrap(), Offset::CloseYesterday);
+        assert_eq!(select(2, 3, 5, Some(TodayOnly)).unwrap(), Offset::CloseToday);
+        assert_eq!(select(2, 3, 5, Some(YesterdayOnly)).unwrap(), Offset::CloseYesterday);
+        assert!(select(2, 3, 5, None).is_err());
+        assert!(select(4, 3, 5, Some(TodayFirst)).unwrap_err().to_string().contains("multiple Core orders"));
+        assert_eq!(select(4, 3, 5, Some(YesterdayFirst)).unwrap(), Offset::CloseYesterday);
+        assert!(select(4, 3, 5, Some(TodayOnly)).is_err());
+        assert_eq!(select(4, 3, 5, Some(YesterdayOnly)).unwrap(), Offset::CloseYesterday);
+        assert_eq!(select(4, 0, 5, Some(TodayFirst)).unwrap(), Offset::CloseYesterday);
+        assert_eq!(select(4, 5, 0, Some(YesterdayFirst)).unwrap(), Offset::CloseToday);
+        assert!(select(4, 0, 5, Some(TodayOnly)).is_err());
+        assert!(select(4, 5, 0, Some(YesterdayOnly)).is_err());
+        assert!(select(9, 3, 5, Some(TodayFirst)).is_err());
+        assert!(select(0, 3, 5, Some(TodayFirst)).is_err());
+        assert!(rules.select_dated_close(Quantity::from("0.5"), q(3), q(5), Some(TodayFirst)).is_err());
+        assert!(ExchangeRules::new(CtpExchange::Dce).select_dated_close(
+            q(1), q(1), q(1), Some(TodayFirst)).is_err());
+
+        for market in [CtpExchange::Shfe, CtpExchange::Ine] {
+            let rules = ExchangeRules::new(market);
+            for today in 0_u64..=4 {
+                for yesterday in 0_u64..=4 {
+                    for request in 1_u64..=9 {
+                        for priority in [TodayFirst, YesterdayFirst, TodayOnly, YesterdayOnly] {
+                            let capacity = Some(CloseCapacity::Dated { today: q(today), yesterday: q(yesterday) });
+                            let expected = rules.allocate_close(q(request), q(request), capacity, Some(priority))
+                                .ok().and_then(|legs| match legs.as_slice() {
+                                    [(offset, quantity)] if *quantity == q(request) => Some(*offset),
+                                    _ => None,
+                                });
+                            let actual = rules.select_dated_close(q(request), q(today), q(yesterday), Some(priority));
+                            assert_eq!(actual.ok(), expected, "{market:?}/{priority:?}: {request}/{today}/{yesterday}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

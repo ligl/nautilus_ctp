@@ -2,6 +2,12 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E2.2：可配置的严格平仓优先策略（待验收）
+
+基线 `467d44625edd61b10bbe323f72d927aae5eec5fe`。增加账户/执行客户端可选 `close_priority`，None 保留 E2.1。配置只用于无显式 Offset 的日期桶平仓，复用既有四种 ClosePriority 计算；Worker 的单腿选择与公开分配 helper 共用固定两槽计算，单腿选择不需要 Vec。两个非零腿、指定桶不足或未知物理覆盖仍拒绝，不改变显式指令、原始订单身份、恢复 Offset 或隔离发送范围。公共配置结构体字面量需提供此字段，仓库内所有调用点已同步。
+
+待验收：四种优先于 SHFE/INE 共 1800 组容量/数量矩阵及独立边界断言；两方向物理库存预留和释放后的优先选择；LiveNode `r4-rollover` 配置平昨优先、`r2-availability` 显式平今列表覆盖自动仅平昨、`r2-close-yesterday-empty` 显式平昨不足不回退至自动平今，保留 `r1-fill` 无配置单桶；仓库内所有配置字面量及默认/高精度/可选 feature 完整离线回归。当前环境未安装 Rust/Cargo，编译、Rust 测试、隔离夹具及完整回归均 **DEFERRED**，未连接真实或模拟交易前置。
+
 ## E2.1：唯一单桶自动平仓（待验收）
 
 基线 `3e8e37e20e2aa6dc4fe5c6aa7139c4baffeaebc5`。无标签日期桶平仓只在 Worker 读取覆盖有效的同日物理库存后选择唯一完整可用桶；现有逻辑数量检查及原生预留仍独立生效。未分配意图不能直接送 SDK；双桶歧义、跨桶、未知/不足拒绝，不设优先级，不扩展隔离发送范围。确认身份的活动单恢复依据原生 offset 及已保留成交见证，不重选、不重发。显式 OrderList 边界保持。

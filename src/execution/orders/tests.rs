@@ -36,6 +36,7 @@ fn test_worker(emitter: ExecutionEventEmitter, rates: Option<CommissionRateObser
             exchanges: vec![CtpExchange::Shfe], account_id: emitter.account_id(),
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+            close_priority: None,
             account_refresh_interval: None,
         },
         native_slot: Default::default(), emitter, generation: Arc::new(AtomicU64::new(1)),
