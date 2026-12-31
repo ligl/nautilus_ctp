@@ -159,19 +159,44 @@ impl ExchangeRules {
         }
     }
 
-    /// Resolve only an unambiguous single native offset. The caller must
-    /// establish Hedging OMS and the logical position association separately.
-    /// No physical allocation or native admission is implied by this mapping.
-    pub(crate) fn resolve_order_offset(self, reduce_only: bool, explicit: Option<Offset>) -> Result<Offset> {
+    /// Resolve a fixed native offset, or leave a dated reduce-only order
+    /// unresolved for the worker's current inventory. No native admission is
+    /// implied. Hedging OMS and logical position checks belong to the caller.
+    pub(crate) fn resolve_order_offset(self, reduce_only: bool, explicit: Option<Offset>) -> Result<Option<Offset>> {
         let offset = match explicit {
             Some(offset) => offset,
             None if !reduce_only => Offset::Open,
             None if !self.dated() => Offset::Close,
-            None => anyhow::bail!("CTP dated close requires explicit offset until automatic allocation is supported"),
+            None => return Ok(None),
         };
         ensure!(reduce_only == (offset != Offset::Open), "CTP offset conflicts with reduce_only");
         ensure!(self.accepts_order_offset(offset), "Invalid CTP order intent or market offset");
-        Ok(offset)
+        Ok(Some(offset))
+    }
+
+    /// Choose a single dated bucket only when exactly one can satisfy the
+    /// entire order. The caller supplies current, already-unfrozen native
+    /// capacity for the same account/contract/direction/day. There is no
+    /// implicit priority, splitting, partial submission, or reservation here.
+    pub(crate) fn select_unique_dated_close(self, request: Quantity, today: Quantity,
+        yesterday: Quantity) -> Result<Offset> {
+        ensure!(self.dated(), "CTP automatic dated close requires a dated market");
+        let requested = checked_close_request(request, request)?;
+        let today = today.as_decimal();
+        let yesterday = yesterday.as_decimal();
+        ensure!(today >= Decimal::ZERO && yesterday >= Decimal::ZERO
+            && today.fract().is_zero() && yesterday.fract().is_zero(),
+            "Invalid CTP physical close availability");
+        match (today >= requested, yesterday >= requested) {
+            (true, false) => Ok(Offset::CloseToday),
+            (false, true) => Ok(Offset::CloseYesterday),
+            (true, true) => anyhow::bail!("CTP dated close has two sufficient buckets; explicit priority required"),
+            (false, false) => {
+                let total = today.checked_add(yesterday).context("CTP close capacity overflow")?;
+                ensure!(total >= requested, "CTP insufficient physical close availability");
+                anyhow::bail!("CTP dated close requires multiple Core orders")
+            }
+        }
     }
 
     pub(crate) fn allocate_close(
@@ -320,6 +345,33 @@ mod tests {
             assert_eq!(rules.accepts_order_offset(Offset::CloseToday), explicit);
             assert_eq!(rules.accepts_order_offset(Offset::CloseYesterday), explicit);
         }
+    }
+
+    #[test]
+    fn unique_dated_close_never_invents_a_priority_or_splits() {
+        for market in [CtpExchange::Shfe, CtpExchange::Ine] {
+            let rules = ExchangeRules::new(market);
+            for today in 0_u64..=4 {
+                for yesterday in 0_u64..=4 {
+                    for request in 1_u64..=9 {
+                        let actual = rules.select_unique_dated_close(
+                            Quantity::from(request), Quantity::from(today), Quantity::from(yesterday));
+                        let expected = match (today >= request, yesterday >= request) {
+                            (true, false) => Some(Offset::CloseToday),
+                            (false, true) => Some(Offset::CloseYesterday),
+                            _ => None,
+                        };
+                        assert_eq!(actual.ok(), expected, "{market:?}: {request}/{today}/{yesterday}");
+                    }
+                }
+            }
+            let q = Quantity::from(1);
+            assert!(rules.select_unique_dated_close(Quantity::from(0), q, q).is_err());
+            assert!(rules.select_unique_dated_close(Quantity::from("0.5"), q, q).is_err());
+            assert!(rules.select_unique_dated_close(q, Quantity::from("1.5"), q).is_err());
+        }
+        assert!(ExchangeRules::new(CtpExchange::Dce).select_unique_dated_close(
+            Quantity::from(1), Quantity::from(1), Quantity::from(0)).is_err());
     }
 
     #[test]

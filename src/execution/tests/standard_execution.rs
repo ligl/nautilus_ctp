@@ -250,11 +250,12 @@ impl FixtureStrategy {
             Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
-            if opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed") {
-                None // Standard Nautilus opening order, with no CTP-specific tag.
+            if (opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed"))
+                || (!opening && matches!(self.scenario.as_str(), "r1-fill" | "r4-rollover")) {
+                None // Standard Nautilus order, with no CTP-specific tag.
             } else {
                 Some(vec![if opening { "ctp.offset=OPEN".into() }
-                    else if matches!(self.scenario.as_str(), "r2-close-yesterday-empty" | "r4-rollover") { "ctp.offset=CLOSE_YESTERDAY".into() }
+                    else if self.scenario == "r2-close-yesterday-empty" { "ctp.offset=CLOSE_YESTERDAY".into() }
                     else { "ctp.offset=CLOSE_TODAY".into() }])
             },
             Some(ClientOrderId::from(if retry { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
@@ -819,6 +820,10 @@ nautilus_strategy!(FixtureStrategy, {
                 assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
                 assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261201:76");
             }
+            if self.scenario == "r1-fill" {
+                let info = event.info.as_ref().unwrap();
+                assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.offset" && v.as_str() == "CloseToday"));
+            }
             if self.scenario == "r4-rollover" {
                 let info = event.info.as_ref().unwrap();
                 assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.offset" && v.as_str() == "CloseYesterday"));
@@ -1023,11 +1028,15 @@ async fn native_live_node_orders() -> Result<()> {
                 let close_id = ClientOrderId::from("O-CLOSE");
                 let close_venue = native_facts::order_id(id, "20261201", "43")?;
                 let at = native_facts::event_time("20261201", "09:01:00")?;
-                let tag = if scenario == "r3-close-offset-conflict" { "ctp.offset=CLOSE_YESTERDAY" } else { "ctp.offset=CLOSE_TODAY" };
+                let tags = if scenario == "r3-close-offset-conflict" {
+                    Some(vec!["ctp.offset=CLOSE_YESTERDAY".into()])
+                } else {
+                    None // Recover the selected offset from the confirmed native order.
+                };
                 let mut close = OrderAny::Limit(LimitOrder::new(
                     trader, strategy, id, close_id, OrderSide::Sell, Quantity::from(1), px,
                     TimeInForce::Day, None, false, true, false, None, None, None, None, None,
-                    None, None, None, None, None, Some(vec![tag.into()]), UUID4::new(), at,
+                    None, None, None, None, None, tags, UUID4::new(), at,
                 ));
                 close.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                     trader, strategy, id, close_id, account, UUID4::new(), at, at,
@@ -1664,6 +1673,9 @@ async fn native_live_node_orders() -> Result<()> {
         if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r4-rollover" | "r3-recovered-close-fill") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
+            if matches!(scenario.as_str(), "r1-fill" | "r4-rollover" | "r3-recovered-close-fill") {
+                assert!(close.tags().is_none_or(|tags| tags.is_empty()));
+            }
             assert!(position.is_closed());
             assert_eq!(position.quantity, Quantity::from(0));
             // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.

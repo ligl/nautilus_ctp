@@ -19,7 +19,8 @@ use nautilus_model::{
     reports::OrderStatusReport,
 };
 use rust_decimal::Decimal;
-use crate::ctp_api::{LocalOrderIdentity, Offset, OrderSnapshot, TraderSession};
+use crate::{common::{enums::split_future_id, exchange_rules::ExchangeRules},
+    ctp_api::{LocalOrderIdentity, Offset, OrderSnapshot, TraderSession}};
 use super::{
     commands::{CancelCorrelation, CancelIntent, CommandAttempts, CommandKind, PreparedOrder, deny_submit, deny_cancel_intent},
     reports,
@@ -95,7 +96,7 @@ impl TraderWorker {
     }
 
     fn submit_inner(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
-        let PreparedOrder { context, native, instrument } = prepared;
+        let PreparedOrder { context, intent, instrument } = prepared;
         let i = context.identity;
         // Core normally prevents duplicate dispatch. A duplicate here must
         // never emit a Denied event against the already-dispatched order.
@@ -105,6 +106,25 @@ impl TraderWorker {
             || !self.attempts.local_submit_capacity() {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
+        // The Core handoff already checked the complete logical quantity.
+        // Choose only from this worker's current, same-day native inventory.
+        // No await, query, cached DataEngine snapshot or second order ID
+        // occurs between selection and the existing native reservation.
+        let selected = match intent.offset {
+            Some(offset) => Ok(offset),
+            None => (|| {
+                let day = session.login_trading_day()?;
+                let side = intent.native_side();
+                let today = self.native_close_available(instrument.id(), day, side, Offset::CloseToday)?;
+                let yesterday = self.native_close_available(instrument.id(), day, side, Offset::CloseYesterday)?;
+                ExchangeRules::new(split_future_id(&instrument.id())?.1)
+                    .select_unique_dated_close(context.quantity, today, yesterday)
+            })(),
+        };
+        let native = match selected.and_then(|offset| intent.native_order(offset)) {
+            Ok(native) => native,
+            Err(error) => return deny_submit(&self.emitter, &context, &error.to_string()),
+        };
         let offset = native.offset;
         if offset != Offset::Open {
             match self.native_close_available(instrument.id(), session.login_trading_day()?, native.side, offset) {
@@ -214,5 +234,57 @@ impl TraderWorker {
 
     fn retire(&mut self, id: ClientOrderId) -> Result<()> {
         self.local_orders.retire(id, &mut self.attempts)
+    }
+}
+
+#[cfg(test)]
+mod automatic_close_tests {
+    use super::*;
+    use crate::{
+        close::{CloseBucket, CloseInventory, ClosePosition},
+        common::enums::CtpExchange,
+        ctp_api::CtpOrderSide,
+        execution::inventory::PhysicalInventory,
+    };
+    use nautilus_model::{enums::PositionSide, identifiers::InstrumentId, types::Quantity};
+
+    #[test]
+    fn unique_bucket_tracks_physical_reservations_fills_and_day_rebase() -> Result<()> {
+        let id: InstrumentId = "rb2701-XSGE.CTP".parse()?;
+        let rules = ExchangeRules::new(CtpExchange::Shfe);
+        for (position_side, order_side) in [
+            (PositionSide::Long, CtpOrderSide::Sell),
+            (PositionSide::Short, CtpOrderSide::Buy),
+        ] {
+            let row = |today, today_reserved, yesterday, yesterday_reserved| CloseInventory {
+                instrument_id: id, side: position_side,
+                position: ClosePosition::Dated {
+                    today: CloseBucket { quantity: Quantity::from(today), reserved: Quantity::from(today_reserved) },
+                    yesterday: CloseBucket { quantity: Quantity::from(yesterday), reserved: Quantity::from(yesterday_reserved) },
+                },
+            };
+            let mut book = PhysicalInventory::from_baseline(&[row(5_u64, 4_u64, 2_u64, 0_u64)])?;
+            let select = |book: &PhysicalInventory, quantity: u64| rules.select_unique_dated_close(
+                Quantity::from(quantity),
+                book.available(id, position_side, Offset::CloseToday)?,
+                book.available(id, position_side, Offset::CloseYesterday)?,
+            );
+            let offset = select(&book, 2)?;
+            assert_eq!(offset, Offset::CloseYesterday);
+            // A second queued close sees the reservation, not the original baseline.
+            book.reserve(id, order_side, offset, 2)?;
+            assert!(select(&book, 2).is_err());
+            book.fill(id, order_side, offset, 1)?;
+            book.release(id, order_side, offset, 1)?;
+            assert!(select(&book, 1).unwrap_err().to_string().contains("two sufficient buckets"));
+            assert!(select(&book, 2).unwrap_err().to_string().contains("multiple Core orders"));
+            assert!(select(&book, 3).unwrap_err().to_string().contains("insufficient physical"));
+
+            // A fresh, independently covered day has its own date buckets;
+            // only NEW orders select from these facts.
+            let rebased = PhysicalInventory::from_baseline(&[row(0, 0, 4, 0)])?;
+            assert_eq!(select(&rebased, 2)?, Offset::CloseYesterday);
+        }
+        Ok(())
     }
 }

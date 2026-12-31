@@ -194,7 +194,8 @@ pub(super) struct SubmitIntent {
     pub instrument_id: InstrumentId,
     pub position_id: Option<PositionId>,
     pub side: OrderSide,
-    pub offset: Offset,
+    /// None is a dated reduce-only intent, never a native SDK offset.
+    pub offset: Option<Offset>,
     pub quantity: i32,
     pub limit_price: Price,
 }
@@ -385,19 +386,40 @@ impl SubmitIntent {
         Ok(result)
     }
 
+    pub(super) fn native_side(&self) -> CtpOrderSide {
+        match self.side { OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell }
+    }
+
+    /// A confirmed native offset is evidence for a recovered automatic
+    /// dated close, not a new selection from today's inventory.
+    fn matches_native_offset(&self, offset: Offset) -> bool {
+        match self.offset {
+            Some(expected) => offset == expected,
+            None => matches!(offset, Offset::CloseToday | Offset::CloseYesterday),
+        }
+    }
+
+    pub(super) fn native_order(&self, offset: Offset) -> Result<NativeLimitOrder> {
+        ensure!(self.matches_native_offset(offset), "CTP native offset conflicts with prepared intent");
+        Ok(NativeLimitOrder {
+            instrument: self.instrument_id, side: self.native_side(), offset,
+            quantity: self.quantity, price: self.limit_price.as_decimal(),
+        })
+    }
+
     // Structural facts alone do not authorize an SDK call.
     // Current strategy ownership, close availability and funds remain separate.
     pub(super) fn validate(&self) -> Result<()> {
+        let rules = ExchangeRules::new(split_future_id(&self.instrument_id)?.1);
         ensure!(
-            ExchangeRules::new(split_future_id(&self.instrument_id)?.1)
-                .accepts_order_offset(self.offset)
+            self.offset.map_or_else(|| rules.dated(), |offset| rules.accepts_order_offset(offset))
                 && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
             "Invalid CTP order intent or market offset"
         );
         ensure!(
             match self.offset {
-                Offset::Open => self.position_id.is_none(),
-                Offset::Close | Offset::CloseToday | Offset::CloseYesterday => self.position_id.is_some(),
+                Some(Offset::Open) => self.position_id.is_none(),
+                Some(Offset::Close | Offset::CloseToday | Offset::CloseYesterday) | None => self.position_id.is_some(),
             },
             "CTP position identity and offset disagree"
         );
@@ -407,7 +429,7 @@ impl SubmitIntent {
 
 pub(super) struct PreparedOrder {
     pub context: OrderContext,
-    pub(super) native: NativeLimitOrder,
+    pub(super) intent: SubmitIntent,
     pub(super) instrument: InstrumentAny,
 }
 
@@ -472,15 +494,7 @@ fn prepare_member(
         ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
             >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
     }
-    Ok(PreparedOrder {
-        context,
-        native: NativeLimitOrder {
-            instrument: intent.instrument_id,
-            side: match intent.side { OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell },
-            offset: intent.offset, quantity: intent.quantity, price: intent.limit_price.as_decimal(),
-        },
-        instrument: instrument.clone(),
-    })
+    Ok(PreparedOrder { context, intent, instrument: instrument.clone() })
 }
 
 /// Prepare only independent close legs of one standard Core OrderList.
@@ -512,8 +526,8 @@ pub(super) fn prepare_close_list(
         );
         let leg = prepare_member(cache, &member, trader, client, account, exchanges,
             Some(command.order_list.id))?;
-        ensure!(matches!(leg.native.offset, Offset::CloseToday | Offset::CloseYesterday)
-            && prepared.iter().all(|other: &PreparedOrder| other.native.offset != leg.native.offset),
+        ensure!(matches!(leg.intent.offset, Some(Offset::CloseToday | Offset::CloseYesterday))
+            && prepared.iter().all(|other: &PreparedOrder| other.intent.offset != leg.intent.offset),
             "CTP close list requires distinct explicit close buckets");
         total = total.checked_add(leg.context.quantity.as_decimal())
             .context("CTP close list quantity overflow")?;
@@ -527,7 +541,8 @@ pub(super) fn prepare_close_list(
 }
 
 fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
-    ensure!(position.is_open() && intent.offset != Offset::Open
+    ensure!(position.is_open() && intent.offset != Some(Offset::Open)
+        && intent.position_id == Some(position.id)
         && position.account_id == account && position.trader_id == intent.trader_id
         && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
         && matches!((position.side, intent.side),
@@ -733,9 +748,28 @@ pub(super) fn validate_recovered_commands(
                 }
                 let owner = report.client_order_id.context("Missing local Core order identity")?;
                 let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
-                ensure!(intent.instrument_id == id && row.offset == Some(intent.offset)
+                let offset = row.offset.context("Missing recovered CTP native offset")?;
+                ensure!(intent.instrument_id == id && intent.matches_native_offset(offset)
+                    && cache.venue_order_id(&owner) == Some(&venue)
+                    && row.side == Some(intent.native_side())
                     && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
                     "CTP active recovery native terms conflict with Core intent");
+                // A Core initialization without an offset retains no chosen
+                // bucket. The confirmed native order is authoritative, and
+                // retained typed fills must corroborate it when present.
+                // Do not use current inventory, priority, or re-send logic.
+                if intent.offset.is_none() {
+                    let order = cache.order(&owner).context("Missing recovered CTP Core order")?;
+                    let expected = format!("{offset:?}");
+                    for event in order.events() {
+                        if let OrderEventAny::Filled(fill) = event {
+                            ensure!(fill.info.as_ref().map_or(fill.reconciliation, |info|
+                                info.iter().any(|(key, value)| key.as_str() == "ctp.offset"
+                                    && value.as_str() == expected)),
+                                "CTP recovered automatic close conflicts with retained fill offset");
+                        }
+                    }
+                }
                 if let Some(position_id) = intent.position_id {
                     let position = cache.position(&position_id).context("Missing recovered logical close position")?;
                     validate_logical_close_scope(&position, &intent, account)?;
@@ -872,7 +906,7 @@ pub(super) mod tests {
         let mut timings = M5Samples::with_capacity(20_000);
         for _ in 0..20_000 {
             let prepared = m5_measure(&mut timings, prepare)?;
-            assert_eq!(prepared.native.quantity, 1);
+            assert_eq!(prepared.intent.quantity, 1);
         }
         m5_samples("submit_prepare_open", 1, &mut timings);
         Ok(())
@@ -907,12 +941,12 @@ pub(super) mod tests {
             };
             let dated = matches!(market, CtpExchange::Shfe | CtpExchange::Ine);
             for (tag, closing, expected) in [
-                (Some("OPEN"), false, Some(Offset::Open)),
-                (Some("CLOSE"), true, (!dated).then_some(Offset::Close)),
-                (Some("CLOSE_TODAY"), true, dated.then_some(Offset::CloseToday)),
-                (Some("CLOSE_YESTERDAY"), true, dated.then_some(Offset::CloseYesterday)),
-                (None, false, Some(Offset::Open)),
-                (None, true, (!dated).then_some(Offset::Close)),
+                (Some("OPEN"), false, Some(Some(Offset::Open))),
+                (Some("CLOSE"), true, (!dated).then_some(Some(Offset::Close))),
+                (Some("CLOSE_TODAY"), true, dated.then_some(Some(Offset::CloseToday))),
+                (Some("CLOSE_YESTERDAY"), true, dated.then_some(Some(Offset::CloseYesterday))),
+                (None, false, Some(Some(Offset::Open))),
+                (None, true, Some((!dated).then_some(Offset::Close))),
             ] {
                 for side in [OrderSide::Buy, OrderSide::Sell] {
                     let mut cmd = command();
@@ -989,13 +1023,18 @@ pub(super) mod tests {
     fn untagged_orders_preserve_standard_intent_and_oms_boundary() -> Result<()> {
         let mut cmd = command();
         cmd.order_init.tags = None;
-        assert_eq!(prepare(&cmd)?.offset, Offset::Open);
+        assert_eq!(prepare(&cmd)?.offset, Some(Offset::Open));
         cmd.order_init.tags = Some(vec!["strategy-signal".into()]);
-        assert_eq!(prepare(&cmd)?.offset, Offset::Open);
+        assert_eq!(prepare(&cmd)?.offset, Some(Offset::Open));
         cmd.position_id = Some(PositionId::from("P-1"));
         assert!(prepare(&cmd).is_err(), "opening into existing logical position is not supported");
         cmd.order_init.reduce_only = true;
-        assert!(prepare(&cmd).is_err(), "dated close is not yet allocated");
+        let automatic = prepare(&cmd)?;
+        assert_eq!(automatic.offset, None, "dated close is allocated only at native admission");
+        assert!(automatic.native_order(Offset::CloseToday).is_ok());
+        assert!(automatic.native_order(Offset::CloseYesterday).is_ok());
+        assert!(automatic.native_order(Offset::Open).is_err());
+        assert!(automatic.native_order(Offset::Close).is_err());
         cmd.position_id = None;
         assert!(prepare(&cmd).is_err(), "a reduce-only order cannot open");
 
@@ -1049,7 +1088,7 @@ pub(super) mod tests {
         let recovered = SubmitIntent::from_recovered_order(
             &cache, cmd.client_order_id, cmd.trader_id, client, account, &[CtpExchange::Shfe],
         )?;
-        assert_eq!(recovered.offset, Offset::Open);
+        assert_eq!(recovered.offset, Some(Offset::Open));
         assert_eq!(recovered.quantity, 2);
         assert_eq!(recovered.position_id, None);
         assert!(SubmitIntent::from_recovered_order(
