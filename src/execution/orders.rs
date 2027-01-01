@@ -146,6 +146,7 @@ impl TraderWorker {
             }
         }
         let native_quantity = native.quantity;
+        let market_depth = native.market_depth;
         let native_side = native.side;
         let raw_symbol = instrument.raw_symbol();
         // The Core-side submit handoff already registers this exact
@@ -170,7 +171,7 @@ impl TraderWorker {
             let local = insert.local().clone();
             self.attempts.register(insert, CommandKind::Insert(i.client_order_id), false);
             self.local_orders.insert(i.client_order_id, Tracked {
-                context, offset, native_quantity, instrument, local,
+                context, offset, native_quantity, market_depth, instrument, local,
                 insert: Some(request), cancel: None, first_cancel_reserved: true, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
                 fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,

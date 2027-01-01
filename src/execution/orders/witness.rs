@@ -35,6 +35,7 @@ pub(super) struct Tracked {
     pub(super) context: OrderContext,
     pub(super) offset: Offset,
     pub(super) native_quantity: i32,
+    pub(super) market_depth: Option<crate::common::exchange_rules::MarketDepth>,
     pub(super) instrument: InstrumentAny,
     // Native identity survives the request that originally created it.
     pub(super) local: LocalOrderIdentity,
@@ -66,6 +67,7 @@ pub(super) struct TerminalReceipt {
     pub(super) local: LocalOrderIdentity,
     pub(super) offset: Offset,
     pub(super) native_quantity: i32,
+    pub(super) market_depth: Option<crate::common::exchange_rules::MarketDepth>,
     pub(super) venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
     pub(super) filled: i64,
     pub(super) canceled: Option<(i32, UnixNanos)>,
@@ -76,7 +78,7 @@ impl From<Tracked> for TerminalReceipt {
     fn from(order: Tracked) -> Self {
         Self { context: order.context, raw_symbol: order.instrument.raw_symbol(),
             local: order.local, offset: order.offset,
-            native_quantity: order.native_quantity, venue: order.venue,
+            native_quantity: order.native_quantity, market_depth: order.market_depth, venue: order.venue,
             filled: order.filled, canceled: order.canceled, rejected: order.rejected }
     }
 }
@@ -88,6 +90,7 @@ impl TerminalReceipt {
             && row.instrument == self.raw_symbol.as_str() && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
             && row.quantity == self.native_quantity && row.order_type == Some(i.order_type)
             && row.time_in_force == Some(self.context.time_in_force)
+            && row.market_depth == self.market_depth
             && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.price == self.context.price.map(|p| p.as_decimal()),
             "CTP late order conflicts with terminal native terms");

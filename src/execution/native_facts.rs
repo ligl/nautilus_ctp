@@ -294,6 +294,7 @@ pub(super) fn check_native_order_terms(row: &OrderSnapshot, prior: &OrderSnapsho
         && row.system_id == prior.system_id && row.side == prior.side && row.offset == prior.offset
         && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
         && row.order_type == prior.order_type && row.time_in_force == prior.time_in_force
+        && row.market_depth == prior.market_depth
         && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
     Ok(())
 }

@@ -6,7 +6,7 @@ use ctp2rs::v1alpha1::*;
 use rust_decimal::Decimal;
 use nautilus_model::enums::{OrderType, TimeInForce};
 
-use crate::common::{enums::{CtpExchange, UnknownCtpExchange}, exchange_rules::supports_market_time_in_force};
+use crate::common::{enums::{CtpExchange, UnknownCtpExchange}, exchange_rules::{MarketDepth, supports_market_time_in_force}};
 
 use super::{InvestorRow, TraderSessionEvidence};
 use super::super::protocol::{sdk_decimal, text};
@@ -121,6 +121,8 @@ pub(crate) struct OrderSnapshot {
     pub offset: Option<Offset>,
     /// Supported single-leg speculative order terms, or unknown/unsupported.
     pub order_type: Option<OrderType>,
+    /// Original depth for supported CFFEX immediate market instructions.
+    pub market_depth: Option<MarketDepth>,
     pub time_in_force: Option<TimeInForce>,
     pub quantity: i32,
     pub traded: i32,
@@ -253,7 +255,7 @@ fn order_state(row: &CThostFtdcOrderField, exchange: Option<&CtpExchange>,
 
 /// Reject unsupported order conditions without guessing a standard TIF.
 #[allow(non_upper_case_globals, reason = "The patterns use the vendor protocol names")]
-fn order_terms(row: &CThostFtdcOrderField, exchange: Option<CtpExchange>) -> Option<(OrderType, TimeInForce)> {
+fn order_terms(row: &CThostFtdcOrderField, exchange: Option<CtpExchange>) -> Option<(OrderType, TimeInForce, Option<MarketDepth>)> {
     if !(row.ContingentCondition as u8 == THOST_FTDC_CC_Immediately
                 && row.ForceCloseReason as u8 == THOST_FTDC_FCC_NotForceClose
                 && row.IsAutoSuspend == 0
@@ -269,10 +271,18 @@ fn order_terms(row: &CThostFtdcOrderField, exchange: Option<CtpExchange>) -> Opt
         _ => None,
     }?;
     match row.OrderPriceType as u8 {
-        THOST_FTDC_OPT_LimitPrice => Some((OrderType::Limit, tif)),
+        THOST_FTDC_OPT_LimitPrice => Some((OrderType::Limit, tif, None)),
         THOST_FTDC_OPT_AnyPrice if row.LimitPrice == 0.0
             && exchange.is_some_and(|market| supports_market_time_in_force(market, tif)) =>
-            Some((OrderType::Market, tif)),
+            Some((OrderType::Market, tif, None)),
+        THOST_FTDC_OPT_BestPrice | THOST_FTDC_OPT_FiveLevelPrice
+            if row.LimitPrice == 0.0
+                && exchange.is_some_and(|market| MarketDepth::supports(market, tif)) =>
+            Some((OrderType::Market, tif, Some(if row.OrderPriceType as u8 == THOST_FTDC_OPT_BestPrice {
+                MarketDepth::One
+            } else {
+                MarketDepth::Five
+            }))),
         _ => None,
     }
 }
@@ -281,8 +291,9 @@ impl From<&CThostFtdcOrderField> for OrderSnapshot {
     fn from(row: &CThostFtdcOrderField) -> Self {
         let exchange: Result<CtpExchange, UnknownCtpExchange> = text(&row.ExchangeID).parse();
         let terms = order_terms(row, exchange.as_ref().ok().copied());
-        let order_type = terms.map(|(kind, _)| kind);
-        let time_in_force = terms.map(|(_, tif)| tif);
+        let order_type = terms.map(|(kind, _, _)| kind);
+        let time_in_force = terms.map(|(_, tif, _)| tif);
+        let market_depth = terms.and_then(|(_, _, depth)| depth);
         let state = order_state(row, exchange.as_ref().ok(), time_in_force);
         Self {
             local: LocalOrderIdentity {
@@ -299,6 +310,7 @@ impl From<&CThostFtdcOrderField> for OrderSnapshot {
             state,
             offset: offset(row.CombOffsetFlag[0]),
             order_type,
+            market_depth,
             time_in_force,
             quantity: row.VolumeTotalOriginal,
             traded: row.VolumeTraded,

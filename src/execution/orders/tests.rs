@@ -72,7 +72,7 @@ fn admitted_order_reserves_its_terminal_receipt() -> Result<()> {
         )));
         let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: i.to_string() };
         worker.local_orders.orders.insert(owner, Tracked {
-            context, offset: Offset::Open, native_quantity: 1, instrument: instrument.clone(),
+            context, offset: Offset::Open, native_quantity: 1, market_depth: None, instrument: instrument.clone(),
             local, insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
             fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: true,
@@ -127,7 +127,7 @@ fn bound_local_order_rejects_changed_insert_time_from_spi_and_query() -> Result<
         let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
         worker.local_orders.by_local.insert(local.clone(), owner);
         worker.local_orders.orders.insert(owner, Tracked {
-            context, offset: Offset::Open, native_quantity: 1, instrument,
+            context, offset: Offset::Open, native_quantity: 1, market_depth: None, instrument,
             local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
             fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,
@@ -136,7 +136,7 @@ fn bound_local_order_rejects_changed_insert_time_from_spi_and_query() -> Result<
             local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
@@ -199,7 +199,7 @@ fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -223,7 +223,7 @@ fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
     )));
     worker.local_orders.by_local.insert(local.clone(), owner);
     worker.local_orders.orders.insert(owner, Tracked {
-        context, offset: Offset::Open, native_quantity: 1, instrument,
+        context, offset: Offset::Open, native_quantity: 1, market_depth: None, instrument,
         local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
         query_binding: false, acceptance_report_pending: false, cancel_report: None,
         fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false,
@@ -288,7 +288,7 @@ fn recovered_trade_cannot_bypass_a_pending_trade_identity(
         local: local.clone(), order_status: b'5' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: "09:02:00".into(), trading_day: day.into(),
     };
@@ -302,7 +302,7 @@ fn recovered_trade_cannot_bypass_a_pending_trade_identity(
     routes.bind_local_order(1, venue, owner, Arc::clone(&binding))?;
     worker.local_orders.by_local.insert(local.clone(), owner);
     worker.local_orders.terminal.insert(owner, TerminalReceipt {
-        context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
+        context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1, market_depth: None,
         venue: Some((venue, binding)), filled: 0,
         canceled: Some((0, cancel_at)), rejected: false,
     });
@@ -451,7 +451,7 @@ fn pending_local_fill_respects_native_cancel_time(
     let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
     worker.local_orders.by_local.insert(local.clone(), owner);
     worker.local_orders.orders.insert(owner, Tracked {
-        context, offset: Offset::Open, native_quantity: quantity, instrument,
+        context, offset: Offset::Open, native_quantity: quantity, market_depth: None, instrument,
         local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
         query_binding: false, acceptance_report_pending: false, cancel_report: None,
         fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false, rejected: false,
@@ -460,7 +460,7 @@ fn pending_local_fill_respects_native_cancel_time(
         local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: 0, remaining: quantity,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: 0, remaining: quantity,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -605,7 +605,7 @@ fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<(
     let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
     worker.local_orders.by_local.insert(local.clone(), owner);
     worker.local_orders.orders.insert(owner, Tracked {
-        context, offset: Offset::Open, native_quantity: 1, instrument,
+        context, offset: Offset::Open, native_quantity: 1, market_depth: None, instrument,
         local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
         query_binding: false, acceptance_report_pending: false, cancel_report: None,
         fill_count: 0, filled: 0, latest_fill_at: None, canceled: None, cancel_emitted: false,
@@ -645,7 +645,7 @@ fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<(
         local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -727,7 +727,7 @@ fn report_fee_failure_keeps_private_route_available_for_replay() -> Result<()> {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };

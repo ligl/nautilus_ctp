@@ -19,7 +19,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, supports_limit_time_in_force, supports_market_time_in_force, supports_protected_market_time_in_force}}, ctp_api::{CommandAttempt, NativeOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, MarketDepth, supports_limit_time_in_force, supports_market_time_in_force, supports_protected_market_time_in_force}}, ctp_api::{CommandAttempt, NativeOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
 use super::{native_facts::{self, order_id}, reports};
 use crate::close::logical_close_available;
 
@@ -203,12 +203,14 @@ pub(super) struct SubmitIntent {
     /// Explicit original Market protection intent carried by the Core initialization tag.
     /// Never a limit price or a price synthesized from current quotes.
     pub protection_price: Option<Price>,
+    pub market_depth: Option<MarketDepth>,
     pub time_in_force: TimeInForce,
 }
 
-fn order_terms_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<(Option<Offset>, Option<Decimal>)> {
+pub(super) fn order_terms_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<(Option<Offset>, Option<Decimal>, Option<MarketDepth>)> {
     let mut offset = None;
     let mut protection = None;
+    let mut depth = None;
     for tag in tags {
         if let Some(value) = tag.strip_prefix("ctp.offset=") {
             ensure!(offset.is_none(), "Duplicate CTP offset tag");
@@ -226,11 +228,18 @@ fn order_terms_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<
             let decimal = Decimal::from_str_exact(value).context("Invalid CTP protection price decimal")?;
             ensure!(decimal > Decimal::ZERO, "CTP protection price must be positive");
             protection = Some(decimal);
+        } else if let Some(value) = tag.strip_prefix("ctp.market_depth=") {
+            ensure!(depth.is_none(), "Duplicate CTP market depth tag");
+            depth = Some(match value {
+                "1" => MarketDepth::One,
+                "5" => MarketDepth::Five,
+                _ => bail!("Unsupported CTP market depth"),
+            });
         } else {
             ensure!(!tag.starts_with("ctp."), "Unsupported CTP order tag");
         }
     }
-    Ok((offset, protection))
+    Ok((offset, protection, depth))
 }
 
 /// The CTP client declares Hedging. Core strategy overrides still take
@@ -354,15 +363,16 @@ impl SubmitIntent {
         let exchange = split_future_id(&contract.id)?.1;
         ensure!(contract.id == init.instrument_id && exchanges.contains(&exchange),
             "CTP command is outside the configured exchange route");
-        let (explicit_offset, protection) = order_terms_from_tags(init.tags.iter().flatten().map(|tag| tag.as_str()))?;
+        let (explicit_offset, protection, market_depth) = order_terms_from_tags(init.tags.iter().flatten().map(|tag| tag.as_str()))?;
         if init.order_type == OrderType::Market && supports_protected_market_time_in_force(exchange, init.time_in_force) {
             ensure!(protection.is_some(), "CTP protected market requires explicit ctp.protection_price tag");
         }
         ensure!(
             (match init.order_type {
-                OrderType::Limit => protection.is_none() && supports_limit_time_in_force(init.time_in_force),
+                OrderType::Limit => protection.is_none() && market_depth.is_none() && supports_limit_time_in_force(init.time_in_force),
                 OrderType::Market if protection.is_some() =>
-                    supports_protected_market_time_in_force(exchange, init.time_in_force),
+                    market_depth.is_none() && supports_protected_market_time_in_force(exchange, init.time_in_force),
+                OrderType::Market if market_depth.is_some() => MarketDepth::supports(exchange, init.time_in_force),
                 OrderType::Market => supports_market_time_in_force(exchange, init.time_in_force),
                 _ => false,
             })
@@ -435,7 +445,7 @@ impl SubmitIntent {
             side: init.order_side,
             offset,
             quantity,
-            order_type: init.order_type, price: init.price, protection_price, time_in_force: init.time_in_force,
+            order_type: init.order_type, price: init.price, protection_price, market_depth, time_in_force: init.time_in_force,
         };
         result.validate()?;
         Ok(result)
@@ -461,7 +471,7 @@ impl SubmitIntent {
         ensure!(self.matches_native_offset(offset), "CTP native offset conflicts with prepared intent");
         Ok(NativeOrder {
             instrument: self.instrument_id, side: self.native_side(), offset,
-            quantity: self.quantity, price: self.price.map(|price| price.as_decimal()), time_in_force: self.time_in_force,
+            quantity: self.quantity, price: self.price.map(|price| price.as_decimal()), market_depth: self.market_depth, time_in_force: self.time_in_force,
         })
     }
 
@@ -474,12 +484,13 @@ impl SubmitIntent {
             self.offset.map_or_else(|| rules.dated(), |offset| rules.accepts_order_offset(offset))
                 && self.quantity > 0
                 && match self.order_type {
-                    OrderType::Limit => self.protection_price.is_none()
+                    OrderType::Limit => self.protection_price.is_none() && self.market_depth.is_none()
                         && self.price.is_some_and(|p| p.as_decimal() > Decimal::ZERO)
                         && supports_limit_time_in_force(self.time_in_force),
                     OrderType::Market => self.price.is_none() && match self.protection_price {
-                        Some(price) => price.as_decimal() > Decimal::ZERO
+                        Some(price) => self.market_depth.is_none() && price.as_decimal() > Decimal::ZERO
                             && supports_protected_market_time_in_force(exchange, self.time_in_force),
+                        None if self.market_depth.is_some() => MarketDepth::supports(exchange, self.time_in_force),
                         None => supports_market_time_in_force(exchange, self.time_in_force),
                     },
                     _ => false,
@@ -795,7 +806,8 @@ pub(super) fn validate_recovered_commands(
                     && row.side == Some(intent.native_side())
                     && row.quantity == intent.quantity && row.price == intent.price.map(|p| p.as_decimal())
                     && row.order_type == Some(intent.order_type)
-                    && row.time_in_force == Some(intent.time_in_force),
+                    && row.time_in_force == Some(intent.time_in_force)
+                    && row.market_depth == intent.market_depth,
                     "CTP active recovery native terms conflict with Core intent");
                 // A Core initialization without an offset retains no chosen
                 // bucket. The confirmed native order is authoritative, and
@@ -1239,6 +1251,80 @@ pub(super) mod tests {
                 &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
             )?;
             assert_eq!(recovered, intent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cffex_depth_market_retains_explicit_core_tag_during_replay() -> Result<()> {
+        use nautilus_model::orders::MarketOrder;
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let cmd = command();
+        let at = UnixNanos::default();
+        let exchange = CtpExchange::Cffex;
+        for (tag, depth) in [("ctp.market_depth=1", MarketDepth::One), ("ctp.market_depth=5", MarketDepth::Five)] {
+            for side in [OrderSide::Buy, OrderSide::Sell] {
+                let instrument = market_contract(exchange);
+                let mut order = OrderAny::Market(MarketOrder::new(
+                    cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+                    side, Quantity::from(2), TimeInForce::Ioc, UUID4::new(), at, false, false,
+                    None, None, None, None, None, None, None, Some(vec![tag.into()]),
+                ));
+                let events = order.events();
+                let Some(OrderEventAny::Initialized(init)) = events.first().copied() else { panic!("missing init"); };
+                let intent = SubmitIntent::from_initialization(init, None, &[exchange], &instrument, true)?;
+                assert_eq!(intent.market_depth, Some(depth));
+                let native = intent.native_order(Offset::Open)?;
+                assert_eq!(native.market_depth, Some(depth));
+                assert_eq!(native.price, None);
+                assert_eq!(native.time_in_force, TimeInForce::Ioc);
+                assert!(ensure_isolated_send_scope(instrument.id()).is_err());
+                let mut bad = init.clone();
+                for tags in [vec![], vec!["ctp.market_depth=0"], vec!["ctp.market_depth=2"],
+                    vec!["ctp.market_depth=05"], vec![tag, tag], vec![tag, "ctp.protection_price=3100"]] {
+                    bad.tags = Some(tags.into_iter().map(Into::into).collect());
+                    assert!(SubmitIntent::from_initialization(&bad, None, &[exchange], &instrument, true).is_err());
+                }
+                bad = init.clone();
+                for tif in [TimeInForce::Day, TimeInForce::Gtc, TimeInForce::Fok] {
+                    bad.time_in_force = tif;
+                    assert!(SubmitIntent::from_initialization(&bad, None, &[exchange], &instrument, true).is_err());
+                }
+                bad = init.clone();
+                bad.price = Some(Price::from("3100"));
+                assert!(SubmitIntent::from_initialization(&bad, None, &[exchange], &instrument, true).is_err());
+                bad.order_type = OrderType::Limit;
+                assert!(SubmitIntent::from_initialization(&bad, None, &[exchange], &instrument, true).is_err());
+                bad = init.clone();
+                bad.reduce_only = true;
+                let close = SubmitIntent::from_initialization(&bad, Some(PositionId::from("P-DEPTH")), &[exchange], &instrument, true)?;
+                assert_eq!(close.native_order(Offset::Close)?.market_depth, Some(depth));
+                assert!(close.native_order(Offset::Open).is_err());
+                for other in [CtpExchange::Shfe, CtpExchange::Ine, CtpExchange::Dce, CtpExchange::Czce, CtpExchange::Gfex] {
+                    let other_instrument = market_contract(other);
+                    bad = init.clone();
+                    bad.instrument_id = other_instrument.id();
+                    assert!(SubmitIntent::from_initialization(&bad, None, &[other], &other_instrument, true).is_err());
+                }
+                order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+                    account, UUID4::new(), at, at,
+                )))?;
+                let venue = VenueOrderId::from("V-DEPTH");
+                order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+                    venue, account, UUID4::new(), at, at, false,
+                )))?;
+                let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect())?;
+                let mut cache = Cache::default();
+                cache.add_instrument(instrument)?;
+                cache.add_order(replayed, None, Some(client), false)?;
+                cache.build_index();
+                assert_eq!(SubmitIntent::from_recovered_order(
+                    &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                )?, intent);
+            }
         }
         Ok(())
     }

@@ -91,7 +91,7 @@ fn benchmark_m5_report_delivery() -> Result<()> {
                 order_status: b'3' as i8, order_submit_status: b'3' as i8,
                 exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: system.clone(),
                 side: row.side, offset: row.offset, state: Some(OrderState::Resting),
-                order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+                order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
                 price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
                 cancel_time: String::new(), trading_day: day.into(),
             };
@@ -300,7 +300,7 @@ fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Res
             order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(market), instrument: raw.into(), system_id: row.system_id.clone(),
             side: row.side, offset: row.offset, state: Some(OrderState::Resting),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
@@ -431,7 +431,7 @@ fn all_market_late_private_fill_uses_prior_rate_without_repricing() -> Result<()
             order_status: b'5' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(market), instrument: raw.into(), system_id: "42".into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: "09:02:00".into(), trading_day: day.into(),
         };
@@ -499,7 +499,7 @@ fn private_report_fill_respects_native_cancel_time(
         order_status: b'5' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: quantity - 1, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: quantity - 1, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: "09:02:00".into(), trading_day: day.into(),
     };
@@ -685,7 +685,7 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
             order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Dce), instrument: "m2701".into(), system_id: row.system_id.clone(),
             side: row.side, offset: row.offset, state: Some(OrderState::Resting),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: row.quantity, traded: 0, remaining: row.quantity,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: row.quantity, traded: 0, remaining: row.quantity,
             price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
@@ -771,7 +771,7 @@ fn native_trade_validation_is_independent_of_fee_and_order_attribution() -> Resu
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: row.exchange.clone(), instrument: row.instrument.clone(),
         system_id: row.system_id.clone(), side: row.side, offset: row.offset,
-        state: Some(OrderState::Resting), order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
+        state: Some(OrderState::Resting), order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 2, traded: 0, remaining: 2, price: row.price,
         insert_date: row.date.clone(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: row.trading_day.clone(),
@@ -852,7 +852,7 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
         insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: "20261201".into(),
     };

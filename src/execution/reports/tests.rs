@@ -145,7 +145,7 @@ fn immediate_limit_terminal_report_keeps_native_tif_and_first_observation() {
             order_status: if traded == 2 { b'0' as i8 } else { b'5' as i8 },
             order_submit_status: b'3' as i8, exchange: Ok(CtpExchange::Shfe),
             instrument: "rb2701".into(), system_id: "42".into(), side: Some(CtpOrderSide::Buy),
-            state: Some(state), offset: Some(Offset::Open), order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(tif),
+            state: Some(state), offset: Some(Offset::Open), order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(tif),
             quantity: 2, traded, remaining: 0, price: Some(Decimal::from(3100)),
             insert_date: "20261201".into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: "20261201".into(),
@@ -173,10 +173,13 @@ fn immediate_limit_terminal_report_keeps_native_tif_and_first_observation() {
 fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
     let account = AccountId::from("CTP-TEST");
     let at = |clock| event_time("20261201", clock).unwrap();
-    for (exchange, tif, raw) in [
-        (CtpExchange::Dce, TimeInForce::Ioc, "m2701"),
-        (CtpExchange::Dce, TimeInForce::Fok, "m2701"),
-        (CtpExchange::Czce, TimeInForce::Ioc, "MA701"),
+    use crate::common::exchange_rules::MarketDepth;
+    for (exchange, tif, raw, depth) in [
+        (CtpExchange::Dce, TimeInForce::Ioc, "m2701", None),
+        (CtpExchange::Dce, TimeInForce::Fok, "m2701", None),
+        (CtpExchange::Czce, TimeInForce::Ioc, "MA701", None),
+        (CtpExchange::Cffex, TimeInForce::Ioc, "IF2701", Some(MarketDepth::One)),
+        (CtpExchange::Cffex, TimeInForce::Ioc, "IF2701", Some(MarketDepth::Five)),
     ] {
         let instrument = super::super::commands::tests::market_contract(exchange);
         let mut row = OrderSnapshot {
@@ -184,7 +187,7 @@ fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
             order_status: b'0' as i8, order_submit_status: b'3' as i8, exchange: Ok(exchange),
             instrument: raw.into(), system_id: "42".into(), side: Some(CtpOrderSide::Buy),
             state: Some(OrderState::Filled), offset: Some(Offset::Open),
-            order_type: Some(OrderType::Market), time_in_force: Some(tif),
+            order_type: Some(OrderType::Market), market_depth: depth, time_in_force: Some(tif),
             quantity: 2, traded: 2, remaining: 0, price: None,
             insert_date: "20261201".into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: "20261201".into(),
@@ -193,6 +196,26 @@ fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
         assert_eq!(report.order_type, OrderType::Market);
         assert_eq!(report.price, None);
         assert_eq!(report.time_in_force, tif);
+        if let Some(depth) = depth {
+            let mut other = row.clone();
+            other.market_depth = Some(match depth {
+                MarketDepth::One => MarketDepth::Five,
+                MarketDepth::Five => MarketDepth::One,
+            });
+            assert!(super::super::native_facts::check_native_order_terms(&other, &row).is_err());
+            // Both types project the same economic facts to Core; the native
+            // witness, not the standard report, distinguishes them.
+            assert_eq!(order_report(&other, account, at("09:00:03"), &instrument)?.order_type, OrderType::Market);
+            let mut partial = row.clone();
+            partial.state = Some(OrderState::Canceled);
+            partial.traded = 1;
+            partial.order_status = b'2' as i8;
+            partial.cancel_time = "09:00:02".into();
+            let report = order_report(&partial, account, at("09:00:03"), &instrument)?;
+            assert_eq!(report.filled_qty, Quantity::from(1));
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.price, None);
+        }
         let trade = TradeSnapshot {
             order_ref: "101".into(), exchange: Ok(exchange), instrument: raw.into(),
             system_id: "42".into(), trade_id: "1".into(), side: Some(CtpOrderSide::Buy),
@@ -221,6 +244,50 @@ fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
 }
 
 #[test]
+fn known_cffex_market_reports_compare_original_depth_not_generic_market() -> Result<()> {
+    use crate::common::exchange_rules::MarketDepth;
+    use nautilus_model::{events::{OrderAccepted, OrderSubmitted}, orders::{MarketOrder, OrderAny}};
+    use nautilus_core::UUID4;
+    let cmd = super::super::commands::tests::command();
+    let instrument = super::super::commands::tests::market_contract(CtpExchange::Cffex);
+    let account = AccountId::from("CTP-TEST");
+    let client = ClientId::from("CTP");
+    let at = event_time("20261201", "09:00:00")?;
+    let venue = order_id(instrument.id(), "20261201", "42")?;
+    let mut row = OrderSnapshot {
+        local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "101".into() },
+        order_status: b'5' as i8, order_submit_status: b'3' as i8, exchange: Ok(CtpExchange::Cffex),
+        instrument: "IF2701".into(), system_id: "42".into(), side: Some(CtpOrderSide::Buy),
+        state: Some(OrderState::Canceled), offset: Some(Offset::Open),
+        order_type: Some(OrderType::Market), market_depth: Some(MarketDepth::One), time_in_force: Some(TimeInForce::Ioc),
+        quantity: 2, traded: 0, remaining: 0, price: None,
+        insert_date: "20261201".into(), insert_time: "09:00:00".into(),
+        cancel_time: "09:00:02".into(), trading_day: "20261201".into(),
+    };
+    let mut order = OrderAny::Market(MarketOrder::new(
+        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
+        OrderSide::Buy, Quantity::from(2), TimeInForce::Ioc, UUID4::new(), at, false, false,
+        None, None, None, None, None, None, None, Some(vec!["ctp.market_depth=1".into()]),
+    ));
+    order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, account, UUID4::new(), at, at,
+    )))?;
+    order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue, account, UUID4::new(), at, at, false,
+    )))?;
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument)?;
+    // Unknown external venue identity can be projected without an invented tag.
+    super::orders::check_cached_market_depth(&cache, venue, &row)?;
+    cache.add_order(order, None, Some(client), false)?;
+    cache.build_index();
+    super::orders::check_cached_market_depth(&cache, venue, &row)?;
+    row.market_depth = Some(MarketDepth::Five);
+    assert!(super::orders::check_cached_market_depth(&cache, venue, &row).is_err());
+    Ok(())
+}
+
+#[test]
 fn cancellation_replay_preserves_the_first_proven_civil_date() {
     let instrument = super::super::commands::tests::contract();
     let account = AccountId::from("CTP-TEST");
@@ -239,7 +306,7 @@ fn cancellation_replay_preserves_the_first_proven_civil_date() {
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Canceled),
         offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 2,
         traded: 0,
         remaining: 2,
@@ -685,7 +752,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -740,7 +807,7 @@ fn native_query_trade_coverage_requires_exact_real_fills() {
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Filled),
         offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 2,
         traded: 2,
         remaining: 0,
@@ -1300,7 +1367,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Filled),
         offset: Some(Offset::Open),
-        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
+        order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 1,
         traded: 1,
         remaining: 0,

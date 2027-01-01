@@ -2,6 +2,16 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E3.2c：中金所深度市价语义（待验收）
+
+基线 `ffee7271a5755498ca7752b4adcd27cb21f6dad3`。在标准 Market IOC 的原始初始化 tags 接受唯一的 `ctp.market_depth=1` 或 `ctp.market_depth=5`，仅限 CFFEX。分别转换 BestPrice/IOC/AV 与 FiveLevelPrice/IOC/AV；零 LimitPrice 为协议占位。保留无保护 Market、SHFE/INE 保护价与 Limit 原有边界；无默认档位、行情模拟、转限价或 FOK 替代。
+
+**规则及接口证据：** [中金所交易细则第三十三条](https://www.e-cffex.com.cn/u/cms/www/202001/17095720qdt5.pdf#page=7) 区分一档、五档即时成交剩余撤销及剩余转限价；[CTP 开发指南 §4.7.3](https://www.eastmoneyfutures.com/software/9809db08-c8cb-4cc4-b631-8a16f0c2dfb9/0f757a06-10a5-48c2-817e-362b42202b51/f3ec4355-a448-45d7-bd51-3124d046092a/CTPcdg_ch.pdf) 与[协议对照](https://forum.shinnytech.com/blog/ctp-insert-order-field/) 提供明确 wire 组合。历史材料与原厂头文件只证明规则/结构，不证明任意品种、合约、数量或交易时段的当前柜台准入。
+
+锁定 Core 的 MarketOrder 保留初始化标签，OrderStatusReport 无法标准化表达档位；无损恢复本地意图依赖原始标签，原生订单见证保留档位并拒绝重复事实的档位冲突。已确认本地身份的标准查询/批量对账核对原始深度；外部订单以标准 Market IOC 报告经济结果，不虚构原始 tag，已对账物化的外部订单不能从标准报告独立恢复档位。未新增 OMS 或持久化。保留 SHFE 隔离发送范围，所有 Market native dispatch 仍拒绝。
+
+新增待验收：六市场、四 TIF、双方向、开平及两种档位编码/解码正反矩阵；缺失/非法/重复标签及保护价/限价冲突；原生非排队终态、全部/部分/零成交、真实成交价格与原有 Limit 约束；Core 初始化与事件重放、已知身份的深度冲突及外部报告信息边界。实际执行：官方 CTP 6.7.13 头文件编译并运行 BestPrice/FiveLevelPrice、IOC/AV 常量及请求/回报字段断言通过；隔离 C++ trader fixture 编译、Python 驱动语法和静态 diff 检查通过。环境无 Rust/Cargo，Rust 编译、单测、LiveNode、完整离线回归及严格 Clippy 均 **DEFERRED**。未连接真实/模拟交易前置，未验证当前产品准入及实际柜台回报字段。
+
 ## E3.2b：保护价意图与恢复（待验收）
 
 基线 `43cdc33b2510d1a225a9b36bbd59737b27fd1ce4`。仅实现 SHFE/INE 独立 Market IOC/FOK 的可持久化原始保护价意图：标准 MarketOrder tags 中明确 `ctp.protection_price=3100`（示例价格，不是默认值），原生限价字段仍为空。严格拒绝缺失、重复、非正数、非法小数、非最小变动价位、其他市场/订单类型，以及 Market 初始化 price 冒充保护价；保留既有 ctp.offset 和未知 ctp.* 拒绝规则。恢复重读原始初始化标签、匹配 Core tags 和后续所有保护价更新见证，不使用当前行情重选。原始意图可解析不等同 native_order 可转换；发送、活动恢复和保护价报告仍拒绝，不修改依赖及其他市场。

@@ -157,6 +157,7 @@ impl TraderWorker {
                     && row.quantity == order.native_quantity
                     && row.order_type == Some(order.context.identity.order_type)
                     && row.time_in_force == Some(order.context.time_in_force)
+                    && row.market_depth == order.market_depth
                     && row.price == order.context.price.map(|p| p.as_decimal()),
                     "CTP scoped query conflicts with native order association");
                 if row.system_id.is_empty() {

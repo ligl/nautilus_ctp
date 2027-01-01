@@ -105,6 +105,7 @@ pub(in crate::execution) fn independent_order_reports(
             cancellations.get(&venue).copied(),
         )?;
         correlate_cached_order(cache, client, &mut report)?;
+        check_cached_market_depth(cache, venue, row)?;
         reports.push(report);
     }
     reports.sort_by_key(|row| (row.ts_accepted, row.venue_order_id));
@@ -156,6 +157,26 @@ pub(super) fn correlate_cached_order(
     );
     check_report_terms(&context, report)?;
     report.client_order_id = Some(id);
+    Ok(())
+}
+
+/// Compare the one native term omitted by the standard report, using only
+/// a proven venue index and the original local initialization. An external
+/// order materialized by reconciliation has no original depth tag to compare.
+pub(super) fn check_cached_market_depth(cache: &Cache, venue: VenueOrderId, row: &OrderSnapshot) -> Result<()> {
+    let Some(depth) = row.market_depth else { return Ok(()); };
+    let Some(id) = cache.client_order_id(&venue) else { return Ok(()); };
+    let order = cache.order(id).context("Missing CTP order for depth comparison")?;
+    let events = order.events();
+    let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
+        anyhow::bail!("Missing CTP Core initialization for depth comparison");
+    };
+    if !init.reconciliation {
+        let (_, _, expected) = super::super::commands::order_terms_from_tags(
+            init.tags.iter().flatten().map(|tag| tag.as_str()),
+        )?;
+        ensure!(expected == Some(depth), "CTP report depth conflicts with original Core intent");
+    }
     Ok(())
 }
 
@@ -271,6 +292,11 @@ pub(in crate::execution) fn targeted_order_report(
         get_atomic_clock_realtime().get_time_ns(),
     )?;
     correlate_cached_order(cache, client, &mut report)?;
+    for row in rows.iter().filter(|row| row.market_depth.is_some() && !row.system_id.is_empty()) {
+        if order_id(instrument, &row.trading_day, &row.system_id)? == venue {
+            check_cached_market_depth(cache, venue, row)?;
+        }
+    }
     ensure!(
         cmd.client_order_id
             .is_none_or(|id| report.client_order_id == Some(id)),

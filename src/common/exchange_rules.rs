@@ -27,6 +27,19 @@ pub(crate) fn supports_market_time_in_force(exchange: CtpExchange, value: TimeIn
         | (CtpExchange::Czce, TimeInForce::Ioc))
 }
 
+/// Explicit CFFEX counterparty depth, never inferred from current quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarketDepth {
+    One,
+    Five,
+}
+
+impl MarketDepth {
+    pub(crate) fn supports(exchange: CtpExchange, tif: TimeInForce) -> bool {
+        exchange == CtpExchange::Cffex && tif == TimeInForce::Ioc
+    }
+}
+
 /// Protected single-leg futures market intent. This is an exchange-domain
 /// shape, not an assertion that current CTP wire or reporting is verified.
 pub(crate) fn supports_protected_market_time_in_force(exchange: CtpExchange, value: TimeInForce) -> bool {

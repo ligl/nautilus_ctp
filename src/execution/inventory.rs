@@ -1007,7 +1007,7 @@ mod tests {
             order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: symbol.into(), system_id: native.into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(offset),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(),
             insert_time: "13:30:22".into(), cancel_time: String::new(), trading_day: day.into(),
         }, "test", "investor", "funds", native);
@@ -1084,7 +1084,7 @@ mod tests {
                 exchange: Ok(market), instrument: symbol.into(), system_id: "43".into(),
                 side: Some(CtpOrderSide::Sell), state: Some(OrderState::Partial),
                 offset: Some(if dated { Offset::CloseToday } else { Offset::Close }),
-                order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 3, traded: 1, remaining: 2,
+                order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 3, traded: 1, remaining: 2,
                 price: Some(Decimal::from(3100)), insert_date: day.into(),
                 insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: day.into(),
             }, "test", "investor", "funds", "43");
@@ -1238,7 +1238,7 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: "43".into(), side: Some(CtpOrderSide::Sell),
             state: Some(OrderState::Resting), offset: Some(Offset::CloseToday),
-            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 2, traded: 0, remaining: 2,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), market_depth: None, time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 2, traded: 0, remaining: 2,
             price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
             insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: day.into(),
         };

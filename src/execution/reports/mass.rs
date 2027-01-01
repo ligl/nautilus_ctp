@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use super::{
     CancelTimes, ReportContext,
     fills::{FillScope, independent_fill_reports},
-    orders::{correlate_cached_order, order_report_for_venue, venue_scope_identity},
+    orders::{check_cached_market_depth, correlate_cached_order, order_report_for_venue, venue_scope_identity},
     positions::{PositionReportScope, independent_position_reports},
 };
 use crate::{
@@ -545,6 +545,7 @@ pub(super) fn validate_order_trade_rows(
             venue,
             cancellations.get(&venue).copied(),
         )?;
+        check_cached_market_depth(cache, venue, row)?;
         ensure!(
             orders
                 .insert(
