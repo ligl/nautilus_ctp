@@ -403,7 +403,6 @@ impl super::TraderSession {
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt) -> Result<()>,
     ) -> Result<i32> {
-        ensure!(order.price.is_some() && order.market_depth.is_none(), "CTP market native dispatch not validated");
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
         let order_ref = allocator.allocate()?;
         let id = self.requests.reserve_id()?;

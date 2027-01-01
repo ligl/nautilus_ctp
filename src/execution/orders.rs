@@ -138,10 +138,15 @@ impl TraderWorker {
         }
         if offset == Offset::Open {
             let applicable = self.rates.as_deref().context("Missing CTP rate observations")
-                .and_then(|rates| rates.estimate_commission(native.instrument,
-                    session.login_trading_day()?,
-                    offset, native.price.context("CTP opening commission requires a validated limit price")?,
-                    instrument.multiplier().as_decimal(), native.quantity as u32));
+                .and_then(|rates| {
+                    let day = session.login_trading_day()?;
+                    let multiplier = instrument.multiplier().as_decimal();
+                    match native.price {
+                        Some(price) => rates.estimate_commission(native.instrument, day, offset,
+                            price, multiplier, native.quantity as u32).map(|_| ()),
+                        None => rates.validate_market_open_rate(native.instrument, day, multiplier),
+                    }
+                });
             if applicable.is_err() {
                 return deny_submit(&self.emitter, &context, "CTP opening commission rate unavailable");
             }

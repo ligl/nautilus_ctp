@@ -98,6 +98,15 @@ impl CtpOrderQuantityLimits {
             "CTP limit order quantity outside native instrument bounds");
         Ok(())
     }
+
+    /// Compare only the observed market-order bounds.
+    pub fn check_market_quantity(self, quantity: i32) -> Result<()> {
+        ensure!(quantity > 0
+            && self.min_market_order_volume.filter(|v| *v > 0).is_none_or(|v| quantity >= v)
+            && self.max_market_order_volume.filter(|v| *v > 0).is_none_or(|v| quantity <= v),
+            "CTP market order quantity outside native instrument bounds");
+        Ok(())
+    }
 }
 
 /// Converts a CTP SHFE futures definition to a checked Nautilus instrument.
@@ -297,6 +306,12 @@ mod tests {
         assert_eq!(instrument.min_quantity, Some(Quantity::from(1)));
         assert_eq!(instrument.max_quantity, None);
         assert!(distinct.check_limit_quantity(101).is_err());
+        assert!(distinct.check_market_quantity(1).is_ok());
+        assert!(distinct.check_market_quantity(101).is_ok());
+        assert!(distinct.check_market_quantity(0).is_err());
+        assert!(common.check_market_quantity(1).is_err());
+        assert!(common.check_market_quantity(101).is_err());
+        assert!(common.check_market_quantity(100).is_ok());
         assert_eq!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap(), Some(distinct));
 
         // Explicit host bounds are independent of raw SDK observations.

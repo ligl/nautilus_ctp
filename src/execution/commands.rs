@@ -527,17 +527,19 @@ fn prepare_member(
     validate_command_oms(cache, command.strategy_id)?;
     let instrument = native_facts::contract(cache, command.instrument_id)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
-    // Market dispatch needs separate fee, quantity and lifecycle evidence.
     ensure!(intent.protection_price.is_none(),
         "CTP protected market wire and report contract not validated");
-    ensure!(intent.order_type == OrderType::Limit, "CTP market native dispatch not validated");
     // Preserve the original conservative precheck of the isolated profile;
     // it is not proof of an offset-independent native rule. The general
     // intent and Core instrument metadata no longer assert that scope.
     if let InstrumentAny::FuturesContract(future) = instrument
         && let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(future)?
     {
-        limits.check_limit_quantity(intent.quantity)?;
+        match intent.order_type {
+            OrderType::Limit => limits.check_limit_quantity(intent.quantity)?,
+            OrderType::Market => limits.check_market_quantity(intent.quantity)?,
+            _ => unreachable!("validated CTP order type"),
+        }
     }
     let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
@@ -579,47 +581,46 @@ fn prepare_member(
     Ok(PreparedOrder { context, intent, instrument: instrument.clone() })
 }
 
-/// Prepare only independent close legs of one standard Core OrderList.
-pub(super) fn prepare_close_list(
+/// Prepare independent members of one standard Core OrderList.
+pub(super) fn prepare_order_list(
     cache: &Cache, command: &SubmitOrderList, trader: TraderId, client: ClientId,
     account: AccountId, exchanges: &[CtpExchange],
 ) -> Result<Vec<PreparedOrder>> {
     command.order_list.validate()?;
-    let position_id = command.position_id.context("CTP close list requires a logical position")?;
     ensure!(command.trader_id == trader && command.client_id.is_none_or(|id| id == client)
         && command.exec_algorithm_id.is_none() && command.params.is_none()
         && command.order_list.strategy_id == command.strategy_id
         && command.order_list.instrument_id == command.instrument_id
         && command.order_inits.len() == command.order_list.client_order_ids.len()
-        && command.order_inits.len() <= 2,
-        "Unsupported CTP close order list");
-    let position = cache.position(&position_id).context("Missing logical position")?;
-    let mut total = Decimal::ZERO;
+        && command.order_inits.len() <= super::orders::MAX_LOCAL_ORDER_WITNESSES
+        && command.order_inits.first().is_some_and(|init| init.instrument_id == command.instrument_id)
+        && (command.position_id.is_none() || command.order_inits.iter().all(|init| init.instrument_id == command.instrument_id)),
+        "Unsupported CTP order list");
+    let mut total_close = Decimal::ZERO;
     let mut prepared = Vec::with_capacity(command.order_inits.len());
     for (id, init) in command.order_list.client_order_ids.iter().zip(&command.order_inits) {
-        ensure!(*id == init.client_order_id && init.instrument_id == command.instrument_id
-            && init.strategy_id == command.strategy_id && init.reduce_only,
-            "CTP close list member scope mismatch");
-        // Reuse the actual Core initialization and identity, not a new order.
+        ensure!(*id == init.client_order_id && init.instrument_id.venue == command.instrument_id.venue
+            && init.strategy_id == command.strategy_id,
+            "CTP order list member scope mismatch");
         let member = SubmitOrder::new(
-            command.trader_id, command.client_id, command.strategy_id, command.instrument_id,
-            *id, init.clone(), None, Some(position_id), None,
+            command.trader_id, command.client_id, command.strategy_id, init.instrument_id,
+            *id, init.clone(), None, command.position_id, None,
             command.command_id, command.ts_init, command.correlation_id, command.causation_id,
         );
         let leg = prepare_member(cache, &member, trader, client, account, exchanges,
             Some(command.order_list.id))?;
-        ensure!(leg.intent.order_type == OrderType::Limit && leg.intent.time_in_force == TimeInForce::Day
-            && matches!(leg.intent.offset, Some(Offset::CloseToday | Offset::CloseYesterday))
-            && prepared.iter().all(|other: &PreparedOrder| other.intent.offset != leg.intent.offset),
-            "CTP close list requires Day orders with distinct explicit close buckets");
-        total = total.checked_add(leg.context.quantity.as_decimal())
-            .context("CTP close list quantity overflow")?;
+        if leg.intent.offset != Some(Offset::Open) {
+            total_close = total_close.checked_add(leg.context.quantity.as_decimal())
+                .context("CTP close list quantity overflow")?;
+        }
         prepared.push(leg);
     }
-    // All legs share one logical position. Check their aggregate before
-    // handing any member to the worker; per-leg checks alone are insufficient.
-    let available = logical_close_available(cache, &position, Some(prepared[0].context.identity.client_order_id))?;
-    ensure!(total <= available, "CTP close list exceeds logical close availability");
+    if total_close > Decimal::ZERO {
+        let position_id = command.position_id.context("CTP close list requires a logical position")?;
+        let position = cache.position(&position_id).context("Missing logical position")?;
+        let available = logical_close_available(cache, &position, None)?;
+        ensure!(total_close <= available, "CTP close list exceeds logical close availability");
+    }
     Ok(prepared)
 }
 
@@ -896,6 +897,99 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn independent_order_list_preserves_members_and_aggregate_close_capacity() -> Result<()> {
+        use nautilus_model::{enums::ContingencyType, orders::OrderList};
+
+        let template = command();
+        let trader = template.trader_id;
+        let strategy = template.strategy_id;
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let first = contract();
+        let mut second = parse_future(CtpInstrument {
+            instrument_id: "jd2701", exchange_id: "DCE", product_id: "jd",
+            product_class: "1", delivery_year: 2027, delivery_month: 1,
+            open_date: "20260102", expire_date: "20270115",
+            volume_multiple: 10, price_tick: Decimal::ONE,
+        }, 0.into(), 0.into())?;
+        crate::common::parse::CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2), max_limit_order_volume: Some(2),
+            min_market_order_volume: Some(1), max_market_order_volume: Some(1),
+        }.apply_to(&mut second)?;
+        let second: InstrumentAny = second.into();
+        let list_id = OrderListId::from("L-1");
+        let position_id = PositionId::from("P-1");
+        let position = Position::new(&first, OrderFilled::new(
+            trader, strategy, first.id(), ClientOrderId::from("O-EXISTING"),
+            VenueOrderId::from("V-EXISTING"), account, TradeId::from("T-EXISTING"),
+            OrderSide::Buy, OrderType::Limit, Quantity::from(2), Price::from("3100"),
+            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
+            0.into(), 0.into(), false, Some(position_id), None, None, None,
+        ));
+        let make_init = |name: &str, id: InstrumentId, quantity: u64, reduce_only: bool| {
+            let mut init = template.order_init.clone();
+            init.client_order_id = ClientOrderId::from(name);
+            init.event_id = UUID4::new();
+            init.instrument_id = id;
+            init.order_list_id = Some(list_id);
+            init.quantity = Quantity::from(quantity);
+            init.reduce_only = reduce_only;
+            init.order_side = if reduce_only { OrderSide::Sell } else { OrderSide::Buy };
+            init.tags = None;
+            init
+        };
+        let make_list = |inits: Vec<OrderInitialized>, target: Option<PositionId>| -> Result<_> {
+            let mut cache = Cache::default();
+            cache.add_instrument(first.clone())?;
+            cache.add_instrument(second.clone())?;
+            cache.add_position_without_order(&position, OmsType::Hedging)?;
+            for init in &inits {
+                cache.add_order(OrderAny::from_events(vec![OrderEventAny::Initialized(init.clone())])?,
+                    target, Some(client), false)?;
+            }
+            let list = OrderList::new(list_id, inits[0].instrument_id, strategy,
+                inits.iter().map(|init| init.client_order_id).collect(), 0.into());
+            let cmd = SubmitOrderList::new(trader, Some(client), strategy, list, inits,
+                None, target, None, UUID4::new(), 0.into(), None, None);
+            Ok((cache, cmd))
+        };
+        let markets = [CtpExchange::Shfe, CtpExchange::Dce];
+        let prepare_list = |cache: &Cache, cmd: &SubmitOrderList| {
+            prepare_order_list(cache, cmd, trader, client, account, &markets)
+        };
+        let mut market = make_init("O-MARKET", second.id(), 1, false);
+        market.order_type = OrderType::Market;
+        market.price = None;
+        market.time_in_force = TimeInForce::Ioc;
+        let (cache, mut mixed) = make_list(vec![make_init("O-LIMIT", first.id(), 1, false), market], None)?;
+        let members = prepare_list(&cache, &mixed)?;
+        assert_eq!(members[0].intent.instrument_id, first.id());
+        assert_eq!(members[1].intent.instrument_id, second.id());
+        assert_eq!(members[1].intent.order_type, OrderType::Market);
+        assert_eq!(members[1].intent.client_order_id, ClientOrderId::from("O-MARKET"));
+        mixed.position_id = Some(position_id);
+        assert!(prepare_list(&cache, &mixed).is_err());
+
+        let close = |quantity| make_list(vec![make_init("O-CLOSE-1", first.id(), 1, true),
+            make_init("O-CLOSE-2", first.id(), quantity, true)], Some(position_id));
+        let (cache, cmd) = close(1)?;
+        assert_eq!(prepare_list(&cache, &cmd)?.len(), 2);
+        let (cache, cmd) = close(2)?;
+        let error = prepare_list(&cache, &cmd).err().context("Oversized close list was accepted")?;
+        assert!(error.to_string().contains("exceeds logical close availability"));
+
+        let mut linked = make_init("O-LINKED", first.id(), 1, false);
+        linked.contingency_type = Some(ContingencyType::Oco);
+        linked.linked_order_ids = Some(vec![ClientOrderId::from("O-OTHER")]);
+        let mut other = make_init("O-OTHER", first.id(), 1, false);
+        other.contingency_type = Some(ContingencyType::Oco);
+        other.linked_order_ids = Some(vec![ClientOrderId::from("O-LINKED")]);
+        let (cache, cmd) = make_list(vec![linked, other], None)?;
+        assert!(prepare_list(&cache, &cmd).is_err());
+        Ok(())
     }
 
     #[test]

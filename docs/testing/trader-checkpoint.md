@@ -2,6 +2,22 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：已证即时 Market 与独立 OrderList
+
+基线 `f6cff35687bd7d7c66923fa4a98951cbce9c8dc4`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 和官方 CTP 6.7.13。已有 AnyPrice/BestPrice/FiveLevelPrice 原生转换与报告经相同订单执行机制进入隔离发送路径。市场开仓手续费准入验证当日已绑定的非负两项费率，无需构造虚假委托价；实际价和量来自原生成交。根据原生类型分别比较观察到的 Limit/Market 数量边界。独立列表复用单订单预检和实际成员身份，累计减仓不得超过已知逻辑可平量；同 Venue 跨合约共享 PositionId 拒绝。无原子报单承诺、隐式拆单、重复发送或 Core 修改。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --market-and-list`（官方头文件；加跨合约样本前的完整专项） | 27 PASS、EXIT_0：六市场各 2 个独立列表；SHFE 列表第二成员拒绝；DCE/GFEX IOC/FOK、CZCE IOC、CFFEX 一档/五档 IOC 的七个开仓/加仓/平仓生命周期；六个即时部分/空成交，另含一个无行情风控拒绝 |
+| 补测 `e5-list-mixed`、`r2-availability`、`e3-split-reducing`、`e4-limit-fok` | 4 PASS、EXIT_0，分别验证 SHFE/DCE 同列表成员、原有列表、Reducing 逐腿及原有 FOK |
+| 默认 `cargo test --locked --offline --lib execution::` | 109 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --lib ctp_api::trader::` | 56 PASS、0 失败、2 原定忽略 |
+| `cargo test --locked --offline --lib common::parse::` | 2 PASS、0 失败 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 109 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标、全 feature Clippy | EXIT_0 |
+
+首次新增无行情拒绝场景的断言使用自然语言查找原因而失败，Core 实际已返回 `MARKET_PRICE_UNAVAILABLE` 且无 native send；改为精确比较锁定版 `OrderDeniedReason::MarketPriceUnavailable` 后专项通过。列表拒绝、部分/空成交、真实 Core 仓位和费用、重复回报、独立身份及原生调用计数均保留强断言。本批使用 `RUSTFLAGS=-D warnings`，不重复根全量回归。MarketToLimit、SHFE/INE 原生保护价、CZCE/CFFEX FOK 与联动列表仍 DEFERRED/BLOCKED；生产实际资金、保证金、柜台准入及发送门禁未开放。详见[六市场运行契约](../architecture/ctp-refactoring-implementation.md#六市场订单语义复审2027-01-01)。
+
 ## 2027-01-01：Nautilus 0.72.0 / 02c03cc 升级
 
 起点 `46d17fc327ad83ea2eece527f896fecfcb444239`，锁定上游 develop 经远端确认的 `02c03cc8630e66345cb778989a29cfbe3708e858`。按新版依赖最低版本约束更新统一 lock（Arrow/Parquet 60.3、DataFusion 56.1、Tokio 1.55.1 等），ctp2rs 维持原 revision。全局 Rust stable 已从 1.100.1 升至 1.101.0。首次严格 Clippy 揭示新增的可选 causation_id 与策略 OrderApi builder API，调整现有事件、命令及测试调用并保留已有因果关联。再次执行 `RUSTFLAGS='-D warnings' cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` EXIT_0；layout PASS。真实交易发送 BLOCKED。

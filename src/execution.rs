@@ -650,7 +650,7 @@ impl ExecutionClient for CtpExecutionClient {
         ensure!(generation != 0 && self.is_connected() && self.execution_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            commands::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
+            commands::prepare_order_list(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
         for order in &prepared {

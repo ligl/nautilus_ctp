@@ -421,6 +421,8 @@ def main():
                        help="run the public LiveNode example using offline SDK fixtures")
     modes.add_argument("--six-market-limit", action="store_true",
                        help="run the six-market standard Limit lifecycle matrix")
+    modes.add_argument("--market-and-list", action="store_true",
+                       help="run supported Market and independent OrderList lifecycle cases")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -438,10 +440,23 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit:
+        if args.six_market_limit or args.market_and_list:
+            market_cases = {
+                "SHFE": ("e5-list-reject", "e5-list-mixed"),
+                "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
+                "CZCE": ("e5-market-ioc", "e5-market-ioc-empty"),
+                "CFFEX": ("e5-market-one", "e5-market-five", "e5-market-one-empty", "e5-market-five-partial"),
+                "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
+            }
             for market, symbol in markets:
-                for scenario in ("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working"):
-                    inserts = 0 if scenario == "r3-close-working" else 4
+                cases = (("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working")
+                         if args.six_market_limit else ("e5-list", "e5-list-open", *market_cases.get(market, ())))
+                for scenario in cases:
+                    single = scenario.endswith(("-partial", "-empty"))
+                    no_quote = scenario == "e5-market-ioc-no-quote"
+                    open_list = scenario in ("e5-list-open", "e5-list-reject", "e5-list-mixed")
+                    inserts = 0 if scenario == "r3-close-working" or no_quote else 1 if single else 2 if open_list else 4
+                    actions = 0 if single or open_list or no_quote else 1
                     child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                      CTP_FIXTURE_FEE_MARKET=market, CTP_FIXTURE_FEE_SYMBOL=symbol)
                     print(f"standard fixture {scenario}, market={market}", flush=True)
@@ -456,8 +471,8 @@ def main():
                     assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, (market, scenario)
                     assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == inserts, (market, scenario)
                     assert result.stdout.count("Fixture Trader received one order insert") == inserts, (market, scenario)
-                    assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 1, (market, scenario)
-                    assert result.stdout.count("Fixture Trader received one order action") == 1, (market, scenario)
+                    assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, (market, scenario)
+                    assert result.stdout.count("Fixture Trader received one order action") == actions, (market, scenario)
                     assert result.stdout.count("Fixture Trader released") == 1, (market, scenario)
                     if scenario == "r3-close-working":
                         assert "Strategy observed recovered reservation released exactly once" in result.stdout

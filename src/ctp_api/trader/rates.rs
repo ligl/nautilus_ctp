@@ -195,6 +195,19 @@ impl CommissionRateObservations {
         Ok((amount, row.commission.received_at_ns))
     }
 
+    /// A market order has no execution price yet. Check bound terms and
+    /// defer monetary arithmetic to the actual native fill.
+    pub(crate) fn validate_market_open_rate(&self, instrument: InstrumentId,
+        day: &str, multiplier: Decimal) -> Result<()> {
+        let row = self.bound_contract(instrument, day, multiplier)?;
+        let rate = row.commission.rate.open;
+        ensure!(row.multiplier > 0
+            && rate.by_money.is_some_and(|value| value >= Decimal::ZERO)
+            && rate.by_volume.is_some_and(|value| value >= Decimal::ZERO),
+            "Invalid or missing CTP opening commission terms");
+        Ok(())
+    }
+
     fn bound_contract(&self, instrument: InstrumentId, day: &str, multiplier: Decimal) -> Result<&ContractCommissionObservation> {
         ensure!(day == self.login_trading_day, "CTP commission rate trading day mismatch");
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
@@ -374,6 +387,12 @@ mod tests {
             facts
         }
 
+        pub(crate) fn fixture_add_by_volume(&mut self, id: InstrumentId, observed: u64,
+            open: Decimal, close: Decimal) {
+            let additional = Self::fixture_by_volume(&self.login_trading_day, id, observed, open, close);
+            self.contracts.extend(additional.contracts);
+        }
+
         // Decode all six SDK fields. Keep the unused tier distinct so a
         // swapped selector cannot pass by returning the same amount.
         pub(crate) fn matrix_fixture(id: InstrumentId, observed: u64, offset: Offset,
@@ -421,6 +440,21 @@ mod tests {
                 contracts: vec![ContractCommissionObservation { instrument_id: id, multiplier: 10, commission }],
             }
         }
+    }
+
+    #[test]
+    fn market_open_checks_bound_terms_without_inventing_price() {
+        let mut rates = CommissionRateObservations::for_fee_test(1);
+        let id = "rb2701-XSGE.CTP".parse().unwrap();
+        assert!(rates.validate_market_open_rate(id, "20261201", Decimal::TEN).is_ok());
+        assert!(rates.validate_market_open_rate(id, "20261202", Decimal::TEN).is_err());
+        assert!(rates.validate_market_open_rate(id, "20261201", Decimal::ONE).is_err());
+        assert!(rates.validate_market_open_rate("rb2702-XSGE.CTP".parse().unwrap(), "20261201", Decimal::TEN).is_err());
+        rates.contracts[0].commission.rate.open.by_money = None;
+        assert!(rates.validate_market_open_rate(id, "20261201", Decimal::TEN).is_err());
+        rates.contracts[0].commission.rate.open.by_money = Some(Decimal::ZERO);
+        rates.contracts[0].commission.rate.open.by_volume = Some(-Decimal::ONE);
+        assert!(rates.validate_market_open_rate(id, "20261201", Decimal::TEN).is_err());
     }
 
     #[test]
