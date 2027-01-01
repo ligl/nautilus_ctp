@@ -5,7 +5,7 @@ use nautilus_common::{cache::Cache, messages::execution::GenerateOrderStatusRepo
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::context::OrderContext;
 use nautilus_model::{
-    enums::{OrderStatus, OrderType, TimeInForce},
+    enums::{OrderStatus, OrderType},
     events::OrderEventAny,
     identifiers::{AccountId, ClientId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -20,7 +20,7 @@ use crate::{
     common::enums::split_future_id,
     ctp_api::{InvestorRow, Offset, OrderSnapshot, OrderState},
     execution::native_facts::{
-        cancellation_time, checked_price, contract, event_time, matches_native, nautilus_side,
+        order_cancellation_time, checked_price, contract, event_time, matches_native, nautilus_side,
         order_id, resolve_instrument, trading_date, valid_native_id,
     },
 };
@@ -353,9 +353,9 @@ pub(in crate::execution) fn order_report_for_venue(
     );
     let offset = row.offset.context("Unsupported CTP order offset")?;
     let side = row.side.context("Unknown CTP order direction")?;
+    let time_in_force = row.limit_time_in_force.context("Unsupported CTP order conditions")?;
     ensure!(
-        row.is_speculative_limit_day
-            && row.quantity > 0
+        row.quantity > 0
             && row.traded >= 0
             && row.traded <= row.quantity,
         "Unsupported CTP order conditions or quantities"
@@ -392,13 +392,7 @@ pub(in crate::execution) fn order_report_for_venue(
         } else {
             observed
         };
-        last = cancellation_time(
-            &row.insert_date,
-            &row.trading_day,
-            &row.cancel_time,
-            accepted,
-            cutoff,
-        )?;
+        last = order_cancellation_time(row, accepted, cutoff)?;
         ensure!(
             canceled.is_none_or(|(_, at)| at == last),
             "CTP conflicting cancellation clock"
@@ -415,7 +409,7 @@ pub(in crate::execution) fn order_report_for_venue(
         venue,
         Some(nautilus_side(side)),
         OrderType::Limit,
-        TimeInForce::Day,
+        time_in_force,
         status,
         Quantity::from(row.quantity as u64),
         Quantity::from(row.traded as u64),

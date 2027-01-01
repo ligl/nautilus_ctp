@@ -239,16 +239,28 @@ struct FixtureStrategy {
     local_denials: usize,
 }
 
+fn immediate_limit_scenario(scenario: &str) -> Option<(TimeInForce, u64)> {
+    match scenario {
+        "e3-ioc-full" => Some((TimeInForce::Ioc, 2)),
+        "e3-ioc-partial" => Some((TimeInForce::Ioc, 1)),
+        "e3-ioc-empty" => Some((TimeInForce::Ioc, 0)),
+        "e3-fok-full" => Some((TimeInForce::Fok, 2)),
+        "e3-fok-empty" => Some((TimeInForce::Fok, 0)),
+        _ => None,
+    }
+}
+
 impl FixtureStrategy {
     fn submit(&mut self, position: Option<PositionId>) -> Result<()> {
         let opening = position.is_none();
         let retry = opening && (self.opening_position.borrow().is_some()
             || (matches!(self.scenario.as_str(), "commission-empty" | "r3-unconfirmed")
                 && self.cache().order(&ClientOrderId::from("O-OPEN")).is_some()));
+        let immediate = immediate_limit_scenario(&self.scenario);
         let order = self.order().limit(
             "rb2701-XSGE.CTP".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
-            Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
-            Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
+            Quantity::from(if self.scenario == "r1-partial" || immediate.is_some() { 2 } else { 1 }),
+            Price::from("3100"), Some(immediate.map_or(TimeInForce::Day, |(tif, _)| tif)), None, None, Some(!opening),
             None, None, None, None, None, None,
             if (opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed"))
                 || (!opening && matches!(self.scenario.as_str(), "r1-fill" | "r4-rollover")) {
@@ -349,9 +361,12 @@ impl FixtureStrategy {
                 Offset::CloseYesterday => ("ctp.offset=CLOSE_YESTERDAY", "O-CLOSE-YESTERDAY"),
                 _ => unreachable!("dated plan"),
             };
+            let tif = if self.scenario == "e3-split-reducing" {
+                if offset == Offset::CloseToday { TimeInForce::Ioc } else { TimeInForce::Fok }
+            } else { TimeInForce::Day };
             let order = self.order().limit(
                 instrument, OrderSide::Sell, quantity, Price::from("3100"),
-                Some(TimeInForce::Day), None, None, Some(true),
+                Some(tif), None, None, Some(true),
                 None, None, None, None, None, None,
                 Some(vec![tag.into()]), Some(ClientOrderId::from(id)),
             );
@@ -436,7 +451,7 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
-        if self.scenario == "e2-split-reducing" {
+        if matches!(self.scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
             self.subscribe_data(CloseAvailability::data_type(AccountId::from("CTP-TEST"),
                 "rb2701-XSGE.CTP".parse()?), None, None);
             return self.advance_split_close();
@@ -586,7 +601,7 @@ impl DataActor for FixtureStrategy {
         self.submit(None)
     }
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
-        if self.scenario == "e2-split-reducing" {
+        if matches!(self.scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
             return self.advance_split_close();
         }
         if self.scenario == "insert-conflicting-reply" {
@@ -798,7 +813,17 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        if self.scenario == "e2-split-reducing" {
+        if let Some((_, filled)) = immediate_limit_scenario(&self.scenario) {
+            assert!(filled > 0);
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-OPEN"));
+            assert_eq!(event.last_qty, Quantity::from(filled));
+            assert_eq!(event.commission, Some(Money::from_decimal_exact(
+                Decimal::from(2 * filled), Currency::CNY()).unwrap()));
+            self.opening_position.replace(Some(event.position_id.unwrap()));
+            if filled == 2 { self.finish(OrderStatus::Filled); }
+            return;
+        }
+        if matches!(self.scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
             let offset = match event.client_order_id.as_str() {
                 "O-CLOSE-TODAY" => "CloseToday",
                 "O-CLOSE-YESTERDAY" => "CloseYesterday",
@@ -940,7 +965,8 @@ async fn native_live_node_orders() -> Result<()> {
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
-        "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" | "r3-recovered-close-fill" | "e2-split-reducing" => OrderStatus::Filled,
+        "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" | "r3-recovered-close-fill" | "e2-split-reducing" | "e3-split-reducing" | "e3-ioc-full" | "e3-fok-full" => OrderStatus::Filled,
+        "e3-ioc-partial" | "e3-ioc-empty" | "e3-fok-empty" => OrderStatus::Canceled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -1060,7 +1086,7 @@ async fn native_live_node_orders() -> Result<()> {
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if scenario == "e2-split-reducing" {
+    if matches!(scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType, TradingState},
             events::OrderEventAny, identifiers::StrategyId,
@@ -1757,7 +1783,7 @@ async fn native_live_node_orders() -> Result<()> {
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
-    if scenario == "e2-split-reducing" {
+    if matches!(scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
         assert_eq!(node.kernel().risk_engine().borrow().trading_state(),
             nautilus_model::enums::TradingState::Reducing);
         {
@@ -1775,6 +1801,9 @@ async fn native_live_node_orders() -> Result<()> {
                 let order = cache.order(&id).context("Missing independent close")?;
                 assert_eq!(order.status(), OrderStatus::Filled);
                 assert!(order.is_reduce_only());
+                assert_eq!(order.time_in_force(), if scenario == "e3-split-reducing" {
+                    if name == "O-CLOSE-TODAY" { TimeInForce::Ioc } else { TimeInForce::Fok }
+                } else { TimeInForce::Day });
                 assert!(order.order_list_id().is_none());
                 assert_eq!(cache.position_id(&id), Some(&position_id));
                 let venue = native_facts::order_id(order.instrument_id(), "20261201", sys)?;
@@ -1921,6 +1950,18 @@ async fn native_live_node_orders() -> Result<()> {
                 assert_eq!(position.events.len(), 1);
                 assert_eq!(position.commissions(), vec![Money::from("2 CNY")]);
                 println!("Fixture Core persisted position identity {}", position.id);
+            }
+        } else if let Some((tif, filled)) = immediate_limit_scenario(&scenario) {
+            assert_eq!(open.time_in_force(), tif);
+            assert_eq!(open.quantity(), Quantity::from(2));
+            assert_eq!(open.filled_qty(), Quantity::from(filled));
+            assert_eq!(open.trade_ids().len(), usize::from(filled != 0));
+            assert!(open.venue_order_id().is_some());
+            if filled == 0 {
+                assert!(opening_position.borrow().is_none());
+                assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            } else {
+                assert_eq!(cache.position(&opening_position.borrow().unwrap()).unwrap().quantity, Quantity::from(filled));
             }
         } else if scenario == "r1-partial" {
             assert!(open.tags().is_none_or(|tags| tags.is_empty()));

@@ -500,7 +500,7 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_revisions
     assert_eq!(order.order_submit_status, THOST_FTDC_OSS_Accepted as i8);
     assert_eq!(order.instrument, "m2701");
     assert_eq!(order.state, Some(OrderState::Resting));
-    assert!(order.is_speculative_limit_day);
+    assert_eq!(order.limit_time_in_force, Some(nautilus_model::enums::TimeInForce::Day));
     assert_eq!(order.offset, Some(Offset::Open));
     assert!(matches!(order.side, Some(OrderSide::Sell)));
     assert!(

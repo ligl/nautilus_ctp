@@ -579,7 +579,7 @@ pub(super) fn project_close_rows(
                 continue;
             };
             ensure!(resolve(&row.instrument, &row.exchange)? == id
-                && row.trading_day == day && row.is_speculative_limit_day
+                && row.trading_day == day && row.limit_time_in_force.is_some()
                 && row.quantity > 0 && row.traded >= 0 && row.remaining > 0
                 && row.quantity.checked_sub(row.traded) == Some(row.remaining),
                 "CTP unsupported opening freeze evidence");
@@ -595,7 +595,7 @@ pub(super) fn project_close_rows(
         let market = split_future_id(&id)?.1;
         let rules = ExchangeRules::new(market);
         ensure!(row.exchange.as_ref().ok() == Some(&market) && rules.accepts_order_offset(offset)
-            && row.trading_day == day && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
+            && row.trading_day == day && row.limit_time_in_force.is_some() && row.quantity > 0 && row.traded >= 0
             && row.remaining > 0 && row.quantity.checked_sub(row.traded) == Some(row.remaining),
             "CTP unsupported close order inventory scope");
         ensure!(seen_orders.insert(super::native_facts::order_id(id, day, &row.system_id)?),
@@ -1007,7 +1007,7 @@ mod tests {
             order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: symbol.into(), system_id: native.into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(offset),
-            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(),
             insert_time: "13:30:22".into(), cancel_time: String::new(), trading_day: day.into(),
         }, "test", "investor", "funds", native);
@@ -1039,7 +1039,7 @@ mod tests {
         wrong.side = Some(CtpOrderSide::Sell);
         assert!(project(&positions, &[wrong, close.clone()]).is_err());
         let mut wrong = open.clone();
-        wrong.is_speculative_limit_day = false;
+        wrong.limit_time_in_force = None;
         assert!(project(&positions, &[wrong, close.clone()]).is_err());
         let mut wrong_bucket = positions.clone();
         wrong_bucket[0].bucket = Some(PositionBucket::Yesterday);
@@ -1084,7 +1084,7 @@ mod tests {
                 exchange: Ok(market), instrument: symbol.into(), system_id: "43".into(),
                 side: Some(CtpOrderSide::Sell), state: Some(OrderState::Partial),
                 offset: Some(if dated { Offset::CloseToday } else { Offset::Close }),
-                is_speculative_limit_day: true, quantity: 3, traded: 1, remaining: 2,
+                limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 3, traded: 1, remaining: 2,
                 price: Some(Decimal::from(3100)), insert_date: day.into(),
                 insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: day.into(),
             }, "test", "investor", "funds", "43");
@@ -1238,7 +1238,7 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: "43".into(), side: Some(CtpOrderSide::Sell),
             state: Some(OrderState::Resting), offset: Some(Offset::CloseToday),
-            is_speculative_limit_day: true, quantity: 2, traded: 0, remaining: 2,
+            limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 2, traded: 0, remaining: 2,
             price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
             insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: day.into(),
         };

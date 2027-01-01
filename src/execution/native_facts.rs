@@ -218,6 +218,23 @@ pub(super) fn cancellation_time(
     Ok(candidate)
 }
 
+/// For terminal immediate orders only, a missing CancelTime means the
+/// terminal observation provides an upper bound, not an exchange timestamp.
+/// Existing witnesses pass their first observation as the cutoff on replay.
+/// DAY orders keep the strict native cancellation clock contract.
+pub(super) fn order_cancellation_time(
+    row: &OrderSnapshot, inserted: UnixNanos, cutoff: UnixNanos,
+) -> Result<UnixNanos> {
+    if matches!(row.limit_time_in_force, Some(nautilus_model::enums::TimeInForce::Ioc
+        | nautilus_model::enums::TimeInForce::Fok)) && row.cancel_time.is_empty() {
+        ensure!(row.report_state() == Some(crate::ctp_api::OrderState::Canceled)
+            && trading_date(&row.insert_date)? <= trading_date(&row.trading_day)?
+            && inserted <= cutoff, "CTP invalid immediate terminal observation");
+        return Ok(cutoff);
+    }
+    cancellation_time(&row.insert_date, &row.trading_day, &row.cancel_time, inserted, cutoff)
+}
+
 pub(super) fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<Price> {
     let value = value.context("Invalid CTP price")?;
     let tick = instrument.price_increment().as_decimal();
@@ -242,7 +259,7 @@ impl ValidatedTrade<'_> {
         let row = self.row;
         ensure!(instrument.id() == self.instrument
             && matches_native(instrument, &order.instrument, &order.exchange)?
-            && order.is_speculative_limit_day
+            && order.limit_time_in_force.is_some()
             && row.side == order.side && row.offset == order.offset
             && row.quantity <= order.quantity
             && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
@@ -269,6 +286,7 @@ pub(super) fn check_native_order_terms(row: &OrderSnapshot, prior: &OrderSnapsho
         && row.instrument == prior.instrument && row.trading_day == prior.trading_day
         && row.system_id == prior.system_id && row.side == prior.side && row.offset == prior.offset
         && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
+        && row.limit_time_in_force == prior.limit_time_in_force
         && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
     Ok(())
 }

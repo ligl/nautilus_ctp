@@ -6,11 +6,17 @@
 
 use anyhow::{Result, ensure};
 use anyhow::Context;
-use nautilus_model::types::Quantity;
+use nautilus_model::{enums::TimeInForce, types::Quantity};
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
 use crate::{close::{CloseCapacity, ClosePriority}, common::enums::{CtpExchange, Offset}};
+
+/// Standard limit instructions expressible by the CTP wire protocol.
+/// Venue/product/session acceptance is separate from structural translation.
+pub(crate) fn supports_limit_time_in_force(value: TimeInForce) -> bool {
+    matches!(value, TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
+}
 
 fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
     value.map(|amount| amount.to_string()).serialize(serializer)

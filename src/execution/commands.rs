@@ -19,7 +19,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, supports_limit_time_in_force}}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
 use super::{native_facts::{self, order_id}, reports};
 use crate::close::logical_close_available;
 
@@ -199,6 +199,7 @@ pub(super) struct SubmitIntent {
     pub offset: Option<Offset>,
     pub quantity: i32,
     pub limit_price: Price,
+    pub time_in_force: TimeInForce,
 }
 
 fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Option<Offset>> {
@@ -326,7 +327,7 @@ impl SubmitIntent {
         ensure!(contract.id == init.instrument_id && exchanges.contains(&exchange),
             "CTP command is outside the configured exchange route");
         ensure!(
-            init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Day
+            init.order_type == OrderType::Limit && supports_limit_time_in_force(init.time_in_force)
                 && !init.post_only && !init.quote_quantity && !init.reconciliation
                 && init.activation_price.is_none() && init.trigger_price.is_none()
                 && init.trigger_type.is_none() && init.limit_offset.is_none()
@@ -381,7 +382,7 @@ impl SubmitIntent {
             side: init.order_side,
             offset,
             quantity,
-            limit_price: price,
+            limit_price: price, time_in_force: init.time_in_force,
         };
         result.validate()?;
         Ok(result)
@@ -404,7 +405,7 @@ impl SubmitIntent {
         ensure!(self.matches_native_offset(offset), "CTP native offset conflicts with prepared intent");
         Ok(NativeLimitOrder {
             instrument: self.instrument_id, side: self.native_side(), offset,
-            quantity: self.quantity, price: self.limit_price.as_decimal(),
+            quantity: self.quantity, price: self.limit_price.as_decimal(), time_in_force: self.time_in_force,
         })
     }
 
@@ -414,7 +415,8 @@ impl SubmitIntent {
         let rules = ExchangeRules::new(split_future_id(&self.instrument_id)?.1);
         ensure!(
             self.offset.map_or_else(|| rules.dated(), |offset| rules.accepts_order_offset(offset))
-                && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
+                && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO
+                && supports_limit_time_in_force(self.time_in_force),
             "Invalid CTP order intent or market offset"
         );
         ensure!(
@@ -527,9 +529,10 @@ pub(super) fn prepare_close_list(
         );
         let leg = prepare_member(cache, &member, trader, client, account, exchanges,
             Some(command.order_list.id))?;
-        ensure!(matches!(leg.intent.offset, Some(Offset::CloseToday | Offset::CloseYesterday))
+        ensure!(leg.intent.time_in_force == TimeInForce::Day
+            && matches!(leg.intent.offset, Some(Offset::CloseToday | Offset::CloseYesterday))
             && prepared.iter().all(|other: &PreparedOrder| other.intent.offset != leg.intent.offset),
-            "CTP close list requires distinct explicit close buckets");
+            "CTP close list requires Day orders with distinct explicit close buckets");
         total = total.checked_add(leg.context.quantity.as_decimal())
             .context("CTP close list quantity overflow")?;
         prepared.push(leg);
@@ -719,7 +722,8 @@ pub(super) fn validate_recovered_commands(
                 ensure!(intent.instrument_id == id && intent.matches_native_offset(offset)
                     && cache.venue_order_id(&owner) == Some(&venue)
                     && row.side == Some(intent.native_side())
-                    && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
+                    && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal())
+                    && row.limit_time_in_force == Some(intent.time_in_force),
                     "CTP active recovery native terms conflict with Core intent");
                 // A Core initialization without an offset retains no chosen
                 // bucket. The confirmed native order is authoritative, and
@@ -1015,8 +1019,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn recover_untagged_open_after_partial_fill() -> Result<()> {
+    #[rstest]
+    #[case::day(TimeInForce::Day, 1)]
+    #[case::ioc(TimeInForce::Ioc, 1)]
+    #[case::fok(TimeInForce::Fok, 2)]
+    fn recover_untagged_open_after_fill(#[case] tif: TimeInForce, #[case] filled: i32) -> Result<()> {
         let instrument = contract();
         let cmd = command();
         let client = ClientId::from("CTP");
@@ -1026,7 +1033,7 @@ pub(super) mod tests {
         let at = UnixNanos::default();
         let mut order = OrderAny::Limit(LimitOrder::new(
             cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-            OrderSide::Buy, Quantity::from(2), Price::from("3100"), TimeInForce::Day,
+            OrderSide::Buy, Quantity::from(2), Price::from("3100"), tif,
             None, false, false, false, None, None, None, None, None, None,
             None, None, None, None, None, UUID4::new(), at,
         ));
@@ -1041,9 +1048,9 @@ pub(super) mod tests {
         let fill = OrderFilled::new(
             cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue,
             account, TradeId::from("T-OPEN"), OrderSide::Buy, OrderType::Limit,
-            Quantity::from(1), Price::from("3100"), Currency::CNY(),
+            Quantity::from(filled as u64), Price::from("3100"), Currency::CNY(),
             LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-            Some(position_id), Some(Money::from("2 CNY")), None,
+            Some(position_id), Some(Money::from(if filled == 1 { "2 CNY" } else { "4 CNY" })), None,
         );
         order.apply(OrderEventAny::Filled(fill.clone()))?;
         let position = Position::new(&instrument, fill);
@@ -1057,6 +1064,7 @@ pub(super) mod tests {
         )?;
         assert_eq!(recovered.offset, Some(Offset::Open));
         assert_eq!(recovered.quantity, 2);
+        assert_eq!(recovered.time_in_force, tif);
         assert_eq!(recovered.position_id, None);
         assert!(SubmitIntent::from_recovered_order(
             &cache, cmd.client_order_id, cmd.trader_id, client, AccountId::from("CTP-OTHER"),
@@ -1095,6 +1103,23 @@ pub(super) mod tests {
             _ => unreachable!(),
         }
         assert!(prepare(&cmd).is_err());
+    }
+
+    #[test]
+    fn standard_limit_time_in_force_survives_intent_and_native_terms() {
+        for tif in [TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok] {
+            let mut cmd = command();
+            cmd.order_init.time_in_force = tif;
+            let intent = prepare(&cmd).unwrap();
+            assert_eq!(intent.time_in_force, tif);
+            assert_eq!(intent.native_order(Offset::Open).unwrap().time_in_force, tif);
+            cmd.order_init.reduce_only = true;
+            cmd.order_init.order_side = OrderSide::Sell;
+            cmd.order_init.tags = None;
+            cmd.position_id = Some(PositionId::from("P-CLOSE"));
+            let intent = prepare(&cmd).unwrap();
+            assert_eq!(intent.native_order(Offset::CloseToday).unwrap().time_in_force, tif);
+        }
     }
 
     #[test]

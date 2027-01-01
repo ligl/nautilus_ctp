@@ -1548,6 +1548,9 @@ public:
             std::fflush(stdout);
             return -99;
         }
+        const bool immediate_ioc = std::strncmp(scenario, "e3-ioc-", 7) == 0;
+        const bool immediate_fok = std::strncmp(scenario, "e3-fok-", 7) == 0;
+        const bool immediate = immediate_ioc || immediate_fok;
         if (inserted_ || id <= 2 || id != request->RequestID ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
@@ -1561,12 +1564,12 @@ public:
             request->CombOffsetFlag[0] != THOST_FTDC_OF_Open ||
             request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
             request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
-            request->TimeCondition != THOST_FTDC_TC_GFD ||
-            request->VolumeCondition != THOST_FTDC_VC_AV ||
+            request->TimeCondition != (immediate ? THOST_FTDC_TC_IOC : THOST_FTDC_TC_GFD) ||
+            request->VolumeCondition != (immediate_fok ? THOST_FTDC_VC_CV : THOST_FTDC_VC_AV) ||
             request->ContingentCondition != THOST_FTDC_CC_Immediately ||
             request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose ||
             request->LimitPrice != 3100 ||
-            request->VolumeTotalOriginal != (std::strcmp(scenario, "r1-partial") == 0 ? 2 : 1)) return -98;
+            request->VolumeTotalOriginal != (immediate || std::strcmp(scenario, "r1-partial") == 0 ? 2 : 1)) return -98;
         inserted_ = true;
         insert_id_ = id;
         std::puts("Fixture Trader received one order insert");
@@ -1625,6 +1628,30 @@ public:
             // Native action happened, but neither reply nor SPI order reached
             // the adapter. Only the scoped query can resolve this ambiguity.
             return -1;
+        }
+        if (immediate) {
+            const int traded = std::strcmp(scenario + 7, "full") == 0 ? 2 :
+                std::strcmp(scenario + 7, "partial") == 0 ? 1 : 0;
+            row.VolumeTraded = traded;
+            row.VolumeTotal = 0;
+            row.OrderStatus = traded == 2 ? THOST_FTDC_OST_AllTraded :
+                traded == 1 ? THOST_FTDC_OST_PartTradedNotQueueing : THOST_FTDC_OST_NoTradeNotQueueing;
+            std::puts("Fixture Trader native immediate limit outcome");
+            std::fflush(stdout);
+            // Send the terminal order before fills to exercise delayed native
+            // trade evidence and duplicate suppression. No client cancel.
+            spi_->OnRtnOrder(&row);
+            if (traded) {
+                auto trade = private_trade_row();
+                std::strcpy(trade.OrderRef, row.OrderRef);
+                std::strcpy(trade.OrderSysID, row.OrderSysID);
+                std::strcpy(trade.TradeID, "75");
+                trade.Volume = traded;
+                spi_->OnRtnTrade(&trade);
+                spi_->OnRtnTrade(&trade);
+            }
+            spi_->OnRtnOrder(&row);
+            return 0;
         }
         spi_->OnRtnOrder(&row);
         return std::strcmp(scenario, "insert-unknown-accepted") == 0 ? -1 : 0;
@@ -1940,7 +1967,8 @@ private:
 
     static bool split_reducing() {
         const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return scenario && std::strcmp(scenario, "e2-split-reducing") == 0;
+        return scenario && (std::strcmp(scenario, "e2-split-reducing") == 0 ||
+            std::strcmp(scenario, "e3-split-reducing") == 0);
     }
 
     static bool worker_close() {
@@ -2040,6 +2068,10 @@ private:
     int worker_close_insert(CThostFtdcInputOrderField* request, int id) {
         const auto offset = split_reducing() && close_count_ == 1
             ? THOST_FTDC_OF_CloseYesterday : THOST_FTDC_OF_CloseToday;
+        const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        const bool immediate = scenario && std::strcmp(scenario, "e3-split-reducing") == 0;
+        const auto time = immediate ? THOST_FTDC_TC_IOC : THOST_FTDC_TC_GFD;
+        const auto volume = immediate && close_count_ == 1 ? THOST_FTDC_VC_CV : THOST_FTDC_VC_AV;
         if (close_count_ >= 2 || id <= 2 || id != request->RequestID || id <= insert_id_ ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
@@ -2053,8 +2085,8 @@ private:
             request->CombOffsetFlag[0] != offset ||
             request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
             request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
-            request->TimeCondition != THOST_FTDC_TC_GFD ||
-            request->VolumeCondition != THOST_FTDC_VC_AV ||
+            request->TimeCondition != time ||
+            request->VolumeCondition != volume ||
             request->ContingentCondition != THOST_FTDC_CC_Immediately ||
             request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose ||
             request->LimitPrice != 3100 || request->VolumeTotalOriginal != 1) return -98;
@@ -2066,6 +2098,8 @@ private:
         std::strcpy(order.InsertTime, index == 0 ? "09:01:00" : "09:02:00");
         order.Direction = THOST_FTDC_D_Sell;
         order.CombOffsetFlag[0] = offset;
+        order.TimeCondition = time;
+        order.VolumeCondition = volume;
         trade = private_trade_row();
         std::strcpy(trade.OrderRef, request->OrderRef);
         std::strcpy(trade.OrderSysID, order.OrderSysID);

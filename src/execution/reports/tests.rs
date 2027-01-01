@@ -129,6 +129,47 @@ fn cancellation_date_requires_a_unique_supported_candidate() {
 }
 
 #[test]
+fn immediate_limit_terminal_report_keeps_native_tif_and_first_observation() {
+    let instrument = super::super::commands::tests::contract();
+    let account = AccountId::from("CTP-TEST");
+    let at = |clock| event_time("20261201", clock).unwrap();
+    for (tif, traded, state, status) in [
+        (TimeInForce::Ioc, 0, OrderState::Canceled, OrderStatus::Canceled),
+        (TimeInForce::Ioc, 1, OrderState::Canceled, OrderStatus::Canceled),
+        (TimeInForce::Ioc, 2, OrderState::Filled, OrderStatus::Filled),
+        (TimeInForce::Fok, 0, OrderState::Canceled, OrderStatus::Canceled),
+        (TimeInForce::Fok, 2, OrderState::Filled, OrderStatus::Filled),
+    ] {
+        let mut row = OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "101".into() },
+            order_status: if traded == 2 { b'0' as i8 } else { b'5' as i8 },
+            order_submit_status: b'3' as i8, exchange: Ok(CtpExchange::Shfe),
+            instrument: "rb2701".into(), system_id: "42".into(), side: Some(CtpOrderSide::Buy),
+            state: Some(state), offset: Some(Offset::Open), limit_time_in_force: Some(tif),
+            quantity: 2, traded, remaining: 0, price: Some(Decimal::from(3100)),
+            insert_date: "20261201".into(), insert_time: "09:00:00".into(),
+            cancel_time: String::new(), trading_day: "20261201".into(),
+        };
+        let report = order_report(&row, account, at("09:00:03"), &instrument).unwrap();
+        assert_eq!(report.time_in_force, tif);
+        assert_eq!(report.order_status, status);
+        assert_eq!(report.filled_qty, Quantity::from(traded as u64));
+        if status == OrderStatus::Canceled {
+            assert_eq!(report.ts_last, at("09:00:03"));
+            let repeated = order_report_with_cancel_witness(&row, account, at("09:00:10"),
+                &instrument, Some((traded, report.ts_last))).unwrap();
+            assert_eq!(repeated.ts_last, report.ts_last);
+            row.limit_time_in_force = Some(TimeInForce::Day);
+            assert!(order_report(&row, account, at("09:00:03"), &instrument).is_err());
+        }
+        let prior = row.clone();
+        row.limit_time_in_force = None;
+        assert!(super::super::native_facts::check_native_order_terms(&row, &prior).is_err());
+        assert!(order_report(&row, account, at("09:00:03"), &instrument).is_err());
+    }
+}
+
+#[test]
 fn cancellation_replay_preserves_the_first_proven_civil_date() {
     let instrument = super::super::commands::tests::contract();
     let account = AccountId::from("CTP-TEST");
@@ -147,7 +188,7 @@ fn cancellation_replay_preserves_the_first_proven_civil_date() {
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Canceled),
         offset: Some(Offset::Open),
-        is_speculative_limit_day: true,
+        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 2,
         traded: 0,
         remaining: 2,
@@ -593,7 +634,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -648,7 +689,7 @@ fn native_query_trade_coverage_requires_exact_real_fills() {
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Filled),
         offset: Some(Offset::Open),
-        is_speculative_limit_day: true,
+        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 2,
         traded: 2,
         remaining: 0,
@@ -1208,7 +1249,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
         side: Some(CtpOrderSide::Buy),
         state: Some(OrderState::Filled),
         offset: Some(Offset::Open),
-        is_speculative_limit_day: true,
+        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day),
         quantity: 1,
         traded: 1,
         remaining: 0,

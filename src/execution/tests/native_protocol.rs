@@ -52,7 +52,7 @@ async fn native_fixture_protocol() -> Result<()> {
         let mut attempt = None;
         let code = session.dispatch_insert(NativeLimitOrder {
             instrument: facts.instrument_id, side: CtpOrderSide::Buy, offset: Offset::Open,
-            quantity: facts.quantity, price: facts.limit_price.as_decimal(),
+            quantity: facts.quantity, price: facts.limit_price.as_decimal(), time_in_force: facts.time_in_force,
         }, "rb2701", |sent| { attempt = Some(sent); Ok(()) })?;
         let attempt = attempt.context("Missing production insert handoff")?;
         assert_eq!(session.login_trading_day()?, "20261201");

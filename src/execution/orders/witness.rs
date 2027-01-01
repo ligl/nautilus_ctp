@@ -86,7 +86,7 @@ impl TerminalReceipt {
         let i = self.context.identity;
         ensure!(row.local == self.local && row.offset == Some(self.offset)
             && row.instrument == self.raw_symbol.as_str() && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
-            && row.quantity == self.native_quantity && row.is_speculative_limit_day
+            && row.quantity == self.native_quantity && row.limit_time_in_force == Some(self.context.time_in_force)
             && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.price == self.context.price.map(|p| p.as_decimal()),
             "CTP late order conflicts with terminal native terms");
@@ -110,8 +110,7 @@ impl TerminalReceipt {
                 let leaves = self.native_quantity - row.traded;
                 ensure!(quantity <= row.traded && leaves > 0
                     && (row.remaining == 0 || row.remaining == leaves) && at <= observed
-                    && native_facts::cancellation_time(&row.insert_date, &row.trading_day,
-                        &row.cancel_time, inserted, at)? == at,
+                    && native_facts::order_cancellation_time(row, inserted, at)? == at,
                     "CTP contradictory terminal cancellation");
             }
             Some(crate::ctp_api::OrderState::Filled) => {

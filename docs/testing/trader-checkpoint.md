@@ -2,6 +2,14 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E3.1：标准 Limit IOC/FOK（待验收）
+
+基线 `d4f5e8b37ceba8f1a1fee1111d71af5183fa7f2a`。独立 Day/IOC/FOK 限价单有效期贯穿标准命令、原生编码、订单及成交报告、恢复身份和物理库存冻结；列表仍仅 Day。对即时单缺失 CancelTime 的已接受终态采用已有观察截止时间，不虚构交易所时刻。Market、GTC、上游依赖、隔离发送范围和正式发送门禁不变。
+
+实际执行：使用锁定 ctp2rs revision 内官方 CTP 6.7.13 Linux SDK 头文件编译隔离 C++ trader fixture，通过；静态 diff 检查、Python 驱动语法检查通过。Rust/Cargo 未安装，Rust 编译、单测、隔离 LiveNode 运行、完整回归及严格 Clippy 均 **DEFERRED**，未连接真实或模拟交易前置。
+
+待验收：六市场原生条款编解码、非排队终态数量一致性、Day/IOC/FOK 标准开仓与日期桶 ReduceOnly 意图、有效期恢复和身份冲突、迟到成交及终态观察时间边界。隔离 LiveNode 新增 `e3-ioc-full`、`e3-ioc-partial`、`e3-ioc-empty`、`e3-fok-full`、`e3-fok-empty`、`e3-split-reducing`；检查真实成交、费用、终态、重复事实，以及 Core Reducing 下不同有效期的独立平今/平昨单，保留所有原有 Day 回归。六市场原生编码检查不代表柜台准入。
+
 ## E2.3：跨日期桶的独立标准订单规划（待验收）
 
 基线 `86fa1e308b36989d9b45570ee9e06ae85db6a2e5`。新增只读 `close::plan_position_close`，按精确逻辑仓位与对应账户级物理快照规划；复用命令预检的 Core 逻辑可平量计算。计划本身无预留、无下单、无原子保证；独立标准 ReduceOnly 单各自进入 RiskEngine，保持现有 Adapter 准入。未变更上游依赖或扩大生产发送门禁。
