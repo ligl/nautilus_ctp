@@ -2,6 +2,19 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：md-store 长区间有界历史读接口
+
+以 Adapter main `5d7bd7cb193e198364f9962915aa8331860ec958` 为基线，Nautilus 0.72.0 / `02c03cc` 与官方 SDK 绑定及 Cargo.lock 保持不变。新增 `Store::bar_batches`、`Store::ctp_bar_batches`、`Store::snapshot_batches`，按照 canonical 本地分区一次扫描，用 Arrow 批解码与临时有序归并保留旧读取的时间、精度、可用性及重复语义；完整扫描及检查期间持有共享 publication 读取锁。旧向量读取及客户端 API 不变，未改变采集、交易执行或日历路径。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| 在升级到同一 Nautilus revision 的 Capitus 依赖图以本 Adapter 路径检查（`cargo check`） | Adapter crate 通过类型检查，随后进入 Data/Strategy/Prism；Capitus 的其他测试编译问题不计为本接口通过 |
+| 从实际新增实现提取的独立 Rust 排序核心专项（逆序 2,001 行、多层归并、重复窗口拒绝、原始重数、临时输出截断） | 2/2 PASS；不是 Adapter 完整 cargo test |
+| Adapter 原生 Parquet 三项专项（迟发布窗口和标准投影、跨文件重复及可见性、相同接收时刻快照），文件遍历/游标锁释放 | 新增可运行断言，DEFERRED：避免与 Capitus 集中升级重复冷编；需后续实际执行 |
+| 默认/高精度独立 Adapter 完整测试、实际柜台接入及长区间性能 | DEFERRED；未宣称通过 |
+
+独立 Adapter `cargo check --locked --offline --features md-store --lib` 在依赖下载后因独立 lock 的 registry 版本不同触发冷编，主动停止以免阻塞 Capitus 测试，未计入通过。本批仅更改离线历史读接口，不改变生产准入；接口说明见 [存储契约](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口)。
+
 ## 2027-01-01：Nautilus 0.72.0 / 02c03cc 升级
 
 起点 `46d17fc327ad83ea2eece527f896fecfcb444239`，锁定上游 develop 经远端确认的 `02c03cc8630e66345cb778989a29cfbe3708e858`。按新版依赖最低版本约束更新统一 lock（Arrow/Parquet 60.3、DataFusion 56.1、Tokio 1.55.1 等），ctp2rs 维持原 revision。全局 Rust stable 已从 1.100.1 升至 1.101.0。首次严格 Clippy 揭示新增的可选 causation_id 与策略 OrderApi builder API，调整现有事件、命令及测试调用并保留已有因果关联。再次执行 `RUSTFLAGS='-D warnings' cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` EXIT_0；layout PASS。真实交易发送 BLOCKED。

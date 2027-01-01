@@ -1,6 +1,7 @@
 //! Local CTP recording and canonical Nautilus Catalog access.
 
 mod bar_files;
+mod batches;
 mod instrument_versions;
 mod publish;
 mod snapshot;
@@ -12,6 +13,7 @@ pub mod reconcile;
 pub mod record;
 mod tick_file;
 
+pub use batches::HistoryBatches;
 pub use history::StoreHistory;
 pub use snapshot::RecordedTick;
 pub use writer::Recording;

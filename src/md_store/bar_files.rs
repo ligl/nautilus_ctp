@@ -20,7 +20,7 @@ use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuild
 use super::Store;
 use crate::market_data::CtpBar;
 
-const STANDARD_COLUMNS: &[&str] = &[
+pub(super) const STANDARD_COLUMNS: &[&str] = &[
     "open", "high", "low", "close", "volume", "ts_event", "ts_init",
 ];
 
@@ -76,6 +76,24 @@ fn read<T>(
     columns: Option<&[&str]>,
     decode: impl Fn(&HashMap<String, String>, &RecordBatch) -> Result<Vec<T>, EncodingError>,
 ) -> Result<Vec<T>> {
+    let mut rows = Vec::new();
+    visit_file(store, file, columns, None, decode, |batch| {
+        rows.extend(batch);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+/// Decode each native Arrow batch once, retaining the physical projection
+/// and schema checks used by the existing Store readers.
+pub(super) fn visit_file<T>(
+    store: &Store,
+    file: &str,
+    columns: Option<&[&str]>,
+    batch_rows: Option<std::num::NonZeroUsize>,
+    decode: impl Fn(&HashMap<String, String>, &RecordBatch) -> Result<Vec<T>, EncodingError>,
+    mut visit: impl FnMut(Vec<T>) -> Result<()>,
+) -> Result<()> {
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(File::open(
         store.root.join("catalog").join(file),
     )?)?;
@@ -93,11 +111,13 @@ fn read<T>(
         let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
         builder = builder.with_projection(mask);
     }
-    let mut rows = Vec::new();
-    for batch in builder.build()? {
-        rows.extend(decode(&metadata, &batch?)?);
+    if let Some(batch_rows) = batch_rows {
+        builder = builder.with_batch_size(batch_rows.get());
     }
-    Ok(rows)
+    for batch in builder.build()? {
+        visit(decode(&metadata, &batch?)?)?;
+    }
+    Ok(())
 }
 
 pub(super) fn write(

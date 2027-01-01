@@ -93,6 +93,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 启用 `md-store` 即可使用 `md_store::Store`、`market_data::CtpBar`、`calendar` 和 `history_source` 的公共计划窗口函数。`history_source` 的计划功能本身不依赖 `md-store`。`StoreHistory`、`record`、`reconcile`、`aggregate` 实现需启用 `md-store`；Live/Replay 工厂为根包基本能力。官方 CTP 绑定始终编译，但历史读取及本地对账/聚合不加载 SDK 动态库，不建立原生会话。
 
 - `Store::open(root)` 接受含 `catalog/` 的数据根目录。`bars(kind, start, end, available_at)` / `ctp_bars(kind, start, end, available_at)` 按闭区间 `ts_event` 选择已提交的有效记录，并以 `ts_init <= available_at` 限定可见性；保持时间正序，拒绝同一窗口重复记录。这是读取接口，不保证覆盖，也不采用客户端 `StoreHistory` 的 4096 根响应容量限制。
+- 长区间研究使用 `Store::bar_batches(kind, start, end, available_at, batch_rows)`、`Store::ctp_bar_batches(kind, start, end, available_at, batch_rows)`，其中 `batch_rows: NonZeroUsize`；原始快照使用 `Store::snapshot_batches(instrument, start, end, batch_rows)`。返回可独立于 Store 使用的 `HistoryBatches<T>`（`Iterator<Item = anyhow::Result<Vec<T>>>`）。每批最多指定行数；Bar 仍按 `ts_event` 闭区间选择、按 `ts_init` 可见时刻过滤、按窗口正序输出且拒绝重复，标准 Bar 不读取 OI 列。快照按 `ts_init` 闭区间选择，保留原始 `(ts_init, run_id, sequence)` 排序和重数。相同时间戳可能跨输出批次，执行端需自行合并同一时点。文件遍历只读取本地 canonical 分区，按锁定 Nautilus path/filename 约定筛选，以有界 Arrow 批解码一次；晚发布/修正的旧窗口可能使物理文件顺序不同于业务顺序，采用有界磁盘有序归并，不把全量记录或文件列表放入内存。共享 publication 读取锁保持至选定快照扫描和重复检查完成；之后游标只依赖已准备的自有记录，释放锁并在 drop 清理临时文件。长区间会产生临时磁盘 I/O，调用方需要完整消费游标并传播错误，不可将失败前已读取的前缀当作完整研究历史。原客户端请求及 4096 根响应上限不变。
 - `history_source::bar_windows_for_day(exchange_calendar, futures_contract, kind, business_day)` 返回业务日计划的起止窗口；首窗可含相邻集合竞价阶段。`bar_window_ends(exchange_calendar, futures_contract, kind, start, end)` 返回闭区间内的计划结束标签；夜盘、休市间隔、缩短末窗和日线标签沿用生产分窗逻辑，而非按自然日或固定时钟步长另算。未知日历覆盖不可假装休市。
 - 计划窗口仅给出应核对的标签；不会生成行情或证明成交、持仓量、数据覆盖、交易所日终最终性。调用者须使用正确实际合约、有效定义与日历，比较返回数据、可见时点和所需窗口；研究中按观察时点选用合约定义，不能用未来元数据替代。`StoreHistory` 的客户端覆盖检查使用已记录合约的最新定义；原始 `Store` 读取与严格 as-of 研究元数据选择是不同职责。
 - `CtpBar::into_backtest_data` 生成标准 Bar 在前、扩展自定义数据在后的配对输入；若只需扩展数据，沿用消费者的显式注册及分发契约，不重复投递标准 Bar。精度要求见 [SDK 与精度](../development/ctp-binding-selection.md#nautilus-precision)。
@@ -113,6 +114,7 @@ Live 策略通过 `request_bars` 向现有 CTP DataClient 请求历史，使用 
 | `tools/ctp-md-store/src/main.rs` | `record`、`reconcile`、`aggregate` 命令及配置读取 |
 | `src/md_store/record.rs` | 独立录制宿主和 DataClient 后台写盘生命周期；两种输入各自保留队列载荷，复用刷新与收尾规则 |
 | `src/md_store/snapshot.rs` | 原始快照的 Nautilus 自定义持久化类型和 Arrow 编解码 |
+| `src/md_store/batches.rs` | 长区间有界历史批游标、精确排序及临时归并 |
 | `src/md_store/writer.rs` | 两种模式共用后台录制任务，驱动 Nautilus 底层 writer 并记录已知录制异常 |
 | `src/md_store/instrument_versions.rs` | Recorder 与 Aggregate 共用精确版本写入检查 |
 | [CTP 行情处理路径](../../src/data/projection.rs) | DataClient 在 Core 入口前的非阻塞录制投递 |
