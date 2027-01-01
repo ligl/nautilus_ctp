@@ -281,6 +281,9 @@ impl PhysicalPosition {
                 let (t, y, r) = if offset == Offset::Open {
                     (today.checked_add(quantity).context("CTP physical quantity overflow")?, *yesterday, *reserved)
                 } else {
+                    // Ordinary Close proves total consumption; mixed-date partial fills need a fresh native split.
+                    ensure!(*today == 0 || *yesterday == 0 || today.checked_add(*yesterday) == Some(quantity),
+                        "CTP mixed ordinary close requires native inventory refresh");
                     let rule = ExchangeRules::new(split_future_id(&id)?.1);
                     let consumed = rule.consume_position(offset, u32::try_from(quantity)?,
                         u64::try_from(*today)?, u64::try_from(*yesterday)?)?;
@@ -417,7 +420,7 @@ impl PhysicalInventory {
         quantity: i64) -> Result<()> {
         ensure!(quantity > 0, "CTP invalid native reservation quantity");
         if offset == Offset::Open {
-            self.position(id, opening_side(side))?;
+            split_future_id(&id)?;
             self.ensure_contract(id);
             return Ok(());
         }
@@ -952,10 +955,15 @@ mod tests {
         // First complete the covered two-lot order. Then complete the
         // separate three-lot order, crossing the remaining date boundary.
         // Each fill consumes only its own previously covered commitment.
-        book.fill(id, CtpOrderSide::Sell, Offset::Close, 2)?;
+        assert!(book.fill(id, CtpOrderSide::Sell, Offset::Close, 2).is_err());
+        assert_eq!(state(&book), PhysicalPosition::undated(3, 4, 5)?);
+        // A subsequent authoritative query explicitly observes the remaining split.
+        book.contracts.insert(id, [Some(PhysicalPosition::undated(3, 2, 3)?), Some(short)]);
         assert_eq!(state(&book), PhysicalPosition::undated(3, 2, 3)?);
         assert_eq!(state(&book).total_available()?, 2);
-        book.fill(id, CtpOrderSide::Sell, Offset::Close, 3)?;
+        assert!(book.fill(id, CtpOrderSide::Sell, Offset::Close, 3).is_err());
+        assert_eq!(state(&book), PhysicalPosition::undated(3, 2, 3)?);
+        book.contracts.insert(id, [Some(PhysicalPosition::undated(2, 0, 0)?), Some(short)]);
         assert_eq!(state(&book), PhysicalPosition::undated(2, 0, 0)?);
         assert_eq!(state(&book).total_available()?, 2);
         let prior = state(&book);
@@ -983,7 +991,8 @@ mod tests {
         assert_eq!(book.instruments().count(), 0);
         assert!(book.take_changes().is_empty());
         assert!(book.observation(id).is_err());
-        assert!(book.reserve(id, CtpOrderSide::Buy, Offset::Open, 1).is_err());
+        book.reserve(id, CtpOrderSide::Buy, Offset::Open, 1)?;
+        assert!(book.observation(id).is_err());
         assert!(book.fill(id, CtpOrderSide::Buy, Offset::Open, 1).is_err());
         Ok(())
     }
@@ -1179,7 +1188,14 @@ mod tests {
             let offset = if dated { Offset::CloseToday } else { Offset::Close };
             let available = if dated { 1 } else { 5 };
             assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available));
-            book.fill(id, CtpOrderSide::Sell, offset, 1)?;
+            if dated {
+                book.fill(id, CtpOrderSide::Sell, offset, 1)?;
+            } else {
+                assert!(book.fill(id, CtpOrderSide::Sell, offset, 1).is_err());
+                assert_eq!(book.observation(id)?[0], rows[0]);
+                // Observed post-fill quantity and freeze after an independent refresh.
+                book.contracts.insert(id, [Some(PhysicalPosition::undated(3, 3, 1)?), None]);
+            }
             assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available));
             book.release(id, CtpOrderSide::Sell, offset, 1)?;
             assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available + 1));

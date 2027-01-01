@@ -909,11 +909,15 @@ public:
                 : scope && std::strcmp(scope, "funded-flat-difference") == 0 ? 0 : 1;
             emit(fee_symbol(), THOST_FTDC_PD_Long, quantity);
         }
+        if (six_market_limit()) {
+            emit(fee_symbol(), THOST_FTDC_PD_Long, 0);
+            emit(fee_symbol(), THOST_FTDC_PD_Short, 0);
+        }
         if (scoped_mass_fixture() || scoped_submit_fixture()) emit("hc2701", THOST_FTDC_PD_Long, 1);
         if (scoped_bad_ref()) emit("rb2701", THOST_FTDC_PD_Long, 0);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2
-            && !(recovered_close_fill() && recovered_close_filled_.load())) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
+            && !(recovered_close_fill() && recovered_close_filled_.load())) emit(close_working_recovery() ? fee_symbol() : "rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
             if (multiple()) {
@@ -1335,6 +1339,10 @@ public:
         }
         if (covered_recovery()) {
             auto seed = private_order_row(false, true, "101", "     42");
+            if (close_working_recovery()) {
+                std::strcpy(seed.ExchangeID, fee_market());
+                std::strcpy(seed.InstrumentID, fee_symbol());
+            }
             spi_->OnRspQryOrder(&seed, nullptr, id, false);
             if (recovered_close_fill()) {
                 auto row = recovered_close_order(recovered_close_filled_.load());
@@ -1344,7 +1352,9 @@ public:
                     active_order_ = private_order_row(false, false, "102", "     43");
                     active_order_.SessionID = -43;
                     active_order_.Direction = THOST_FTDC_D_Sell;
-                    active_order_.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+                    active_order_.CombOffsetFlag[0] = generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseToday;
+                    std::strcpy(active_order_.ExchangeID, fee_market());
+                    std::strcpy(active_order_.InstrumentID, fee_symbol());
                     std::strcpy(active_order_.InsertTime, "09:01:00");
                 }
                 spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
@@ -1492,6 +1502,10 @@ public:
         }
         if (covered_recovery()) {
             auto seed = recovered_trade_row();
+            if (close_working_recovery()) {
+                std::strcpy(seed.ExchangeID, fee_market());
+                std::strcpy(seed.InstrumentID, fee_symbol());
+            }
             spi_->OnRspQryTrade(&seed, nullptr, id, false);
             if (recovered_close_fill() && recovered_close_filled_.load()) {
                 auto close = recovered_close_trade();
@@ -1518,6 +1532,7 @@ public:
     int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
         std::puts("Fixture Trader entered ReqOrderInsert");
         std::fflush(stdout);
+        if (six_market_limit()) return six_market_limit_insert(request, id);
         if (const char* identity_dir = std::getenv("CTP_FIXTURE_IDENTITY_DIR")) {
             std::error_code error;
             auto filename = std::string("intent.20261201.7.-42.") + request->OrderRef + ".json";
@@ -1661,6 +1676,20 @@ public:
         std::puts("Fixture Trader entered ReqOrderAction");
         std::fflush(stdout);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (six_market_limit()) {
+            if (close_count_ != 3 || id != request->RequestID || request->OrderActionRef != id ||
+                request->ActionFlag != THOST_FTDC_AF_Delete || request->FrontID != active_order_.FrontID ||
+                request->SessionID != active_order_.SessionID || std::strcmp(request->OrderRef, active_order_.OrderRef) ||
+                std::strcmp(request->OrderSysID, active_order_.OrderSysID) ||
+                std::strcmp(request->ExchangeID, fee_market()) || std::strcmp(request->InstrumentID, fee_symbol()) ||
+                active_order_.OrderStatus != THOST_FTDC_OST_NoTradeQueueing) return -98;
+            std::puts("Fixture Trader received one order action");
+            active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
+            std::strcpy(active_order_.CancelTime, "09:01:00");
+            spi_->OnRtnOrder(&active_order_);
+            spi_->OnRtnOrder(&active_order_);
+            return 0;
+        }
         if (multi_cancel_fixture()) {
             int target = -1;
             for (int i = 0; i < 3; ++i) {
@@ -1721,8 +1750,8 @@ public:
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
-            std::strcmp(request->InstrumentID, "rb2701") != 0 ||
-            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->InstrumentID, close_working_recovery() ? fee_symbol() : "rb2701") != 0 ||
+            std::strcmp(request->ExchangeID, close_working_recovery() ? fee_market() : "SHFE") != 0 ||
             std::strcmp(request->OrderRef, close_working_recovery() ? "102" : "101") != 0 ||
             std::strcmp(request->OrderSysID, close_working_recovery() ? "     43" : "     42") != 0) return -98;
         canceled_ = true; // attempted, not proof of venue cancellation
@@ -1775,6 +1804,71 @@ public:
 #include "ctp-unimplemented.inc"
 
 private:
+    static bool six_market_limit() {
+        const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && (!std::strcmp(scenario, "e4-limit-day") ||
+            !std::strcmp(scenario, "e4-limit-ioc") || !std::strcmp(scenario, "e4-limit-fok"));
+    }
+
+    int six_market_limit_insert(CThostFtdcInputOrderField* request, int id) {
+        const int index = close_count_;
+        const bool opening = index < 2;
+        const bool resting = index == 2;
+        const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        const bool immediate = !resting && std::strcmp(scenario, "e4-limit-day");
+        const auto time = immediate ? THOST_FTDC_TC_IOC : THOST_FTDC_TC_GFD;
+        const auto volume = immediate && !std::strcmp(scenario, "e4-limit-fok") ? THOST_FTDC_VC_CV : THOST_FTDC_VC_AV;
+        const auto offset = opening ? THOST_FTDC_OF_Open : generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseToday;
+        const int quantity = index == 3 ? 2 : 1;
+        if (index >= 4 || id <= insert_id_ || id != request->RequestID ||
+            std::strcmp(request->BrokerID, "0000") || std::strcmp(request->InvestorID, "investor") ||
+            std::strcmp(request->AccountID, "funds") || std::strcmp(request->ExchangeID, fee_market()) ||
+            std::strcmp(request->InstrumentID, fee_symbol()) ||
+            std::strcmp(request->OrderRef, std::to_string(101 + index).c_str()) ||
+            request->Direction != (opening ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
+            request->CombOffsetFlag[0] != offset || request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
+            request->OrderPriceType != THOST_FTDC_OPT_LimitPrice || request->TimeCondition != time ||
+            request->VolumeCondition != volume || request->VolumeTotalOriginal != quantity || request->LimitPrice != 3100)
+            return -98;
+        ++close_count_;
+        insert_id_ = id;
+        char system[21];
+        std::snprintf(system, sizeof(system), "     %d", 42 + index);
+        auto order = private_order_row(false, !resting, request->OrderRef, system);
+        std::strcpy(order.ExchangeID, request->ExchangeID);
+        std::strcpy(order.InstrumentID, request->InstrumentID);
+        order.Direction = request->Direction;
+        order.CombOffsetFlag[0] = offset;
+        order.TimeCondition = time;
+        order.VolumeCondition = volume;
+        order.VolumeTotalOriginal = quantity;
+        order.VolumeTraded = resting ? 0 : quantity;
+        order.VolumeTotal = resting ? quantity : 0;
+        if (index == 3) std::strcpy(order.InsertTime, "09:02:00");
+        std::puts("Fixture Trader received one order insert");
+        std::fflush(stdout);
+        if (resting) {
+            active_order_ = order;
+            spi_->OnRtnOrder(&active_order_);
+            return 0;
+        }
+        auto trade = private_trade_row();
+        std::strcpy(trade.ExchangeID, order.ExchangeID);
+        std::strcpy(trade.InstrumentID, order.InstrumentID);
+        std::strcpy(trade.OrderRef, order.OrderRef);
+        std::strcpy(trade.OrderSysID, order.OrderSysID);
+        std::snprintf(trade.TradeID, sizeof(trade.TradeID), "%d", 75 + index);
+        trade.Direction = order.Direction;
+        trade.OffsetFlag = offset;
+        trade.Volume = quantity;
+        if (index == 3) std::strcpy(trade.TradeTime, "09:02:01");
+        spi_->OnRtnTrade(&trade);
+        spi_->OnRtnOrder(&order);
+        spi_->OnRtnOrder(&order);
+        spi_->OnRtnTrade(&trade);
+        return 0;
+    }
+
     static const char* fee_market() {
         const auto market = std::getenv("CTP_FIXTURE_FEE_MARKET");
         return market ? market : "SHFE";

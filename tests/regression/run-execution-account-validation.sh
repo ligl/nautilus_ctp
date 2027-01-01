@@ -78,6 +78,7 @@ run "ctp-unit" cargo test --locked
 run "ctp-read-only-example" env NAUTILUS_LOG='stdout=Info;is_colored=false' \
     python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --read-only-example
 run "ctp-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp"
+run "ctp-six-market-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --six-market-limit
 for suite in dated-inventory startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
     run "ctp-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" "--$suite"
 done

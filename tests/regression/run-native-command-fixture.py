@@ -419,6 +419,8 @@ def main():
                        help="verify two native MD streams during LiveNode history requests")
     modes.add_argument("--read-only-example", action="store_true",
                        help="run the public LiveNode example using offline SDK fixtures")
+    modes.add_argument("--six-market-limit", action="store_true",
+                       help="run the six-market standard Limit lifecycle matrix")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -434,6 +436,32 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
+                   ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
+        if args.six_market_limit:
+            for market, symbol in markets:
+                for scenario in ("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working"):
+                    inserts = 0 if scenario == "r3-close-working" else 4
+                    child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
+                                     CTP_FIXTURE_FEE_MARKET=market, CTP_FIXTURE_FEE_SYMBOL=symbol)
+                    print(f"standard fixture {scenario}, market={market}", flush=True)
+                    result = subprocess.run(
+                        ["cargo", "test", "--locked", "--offline", "--lib",
+                         "execution::tests::standard_execution::native_live_node_orders", "--",
+                         "--exact", "--ignored", "--nocapture"], cwd=ROOT,
+                        env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+                    )
+                    print(result.stdout, flush=True)
+                    assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, (market, scenario)
+                    assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, (market, scenario)
+                    assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == inserts, (market, scenario)
+                    assert result.stdout.count("Fixture Trader received one order insert") == inserts, (market, scenario)
+                    assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 1, (market, scenario)
+                    assert result.stdout.count("Fixture Trader received one order action") == 1, (market, scenario)
+                    assert result.stdout.count("Fixture Trader released") == 1, (market, scenario)
+                    if scenario == "r3-close-working":
+                        assert "Strategy observed recovered reservation released exactly once" in result.stdout
+            return
         if args.dated_inventory:
             for phase, day in (("before", "20261201"), ("after", "20261202")):
                 child_env = dict(env, CTP_FIXTURE_DATED_INVENTORY=phase,
@@ -839,8 +867,6 @@ def main():
             ("r1-fill", "rates"), ("commission-empty", "rates-missing"), ("commission-empty", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates"), ("r1-partial", "unknown"),
         ))
         # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
-        markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
-                   ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
         for scenario, fee_mode, (market, symbol) in (
             (case, mode, pair) for case, mode in scenarios
             for pair in (markets if case == "public-mass" else markets[:1])

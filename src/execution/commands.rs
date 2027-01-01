@@ -19,7 +19,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, MarketDepth, supports_limit_time_in_force, supports_market_time_in_force, supports_protected_market_time_in_force}}, ctp_api::{CommandAttempt, NativeOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent, ensure_isolated_send_scope}};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, MarketDepth, supports_limit_time_in_force, supports_market_time_in_force, supports_protected_market_time_in_force}}, ctp_api::{CommandAttempt, NativeOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent}};
 use super::{native_facts::{self, order_id}, reports};
 use crate::close::logical_close_available;
 
@@ -326,12 +326,12 @@ impl SubmitIntent {
             "CTP recovered Core position index mismatch");
         // An opening order may acquire a Core position after its first fill.
         // That is not an original close target or a persisted command attribute.
-        if !init.reduce_only {
-            ensure!(position_id.is_some() == (order.filled_qty().as_decimal() > Decimal::ZERO),
+        if !init.reduce_only && order.filled_qty().as_decimal() > Decimal::ZERO {
+            ensure!(position_id.is_some(),
                 "CTP recovered opening order position assignment mismatch");
         }
         let instrument = cache.instrument(&init.instrument_id).context("Missing CTP Core contract")?;
-        let intent = Self::from_initialization(init, if init.reduce_only { position_id } else { None }, exchanges, instrument, false)?;
+        let intent = Self::from_initialization(init, if init.reduce_only || order.filled_qty().is_zero() { position_id } else { None }, exchanges, instrument, false)?;
         if let Some(protection) = intent.protection_price {
             // MarketOrder.price() reflects the later OrderUpdated protection
             // field, not the original OrderInitialized.price. Do not derive
@@ -499,7 +499,7 @@ impl SubmitIntent {
         );
         ensure!(
             match self.offset {
-                Some(Offset::Open) => self.position_id.is_none(),
+                Some(Offset::Open) => true,
                 Some(Offset::Close | Offset::CloseToday | Offset::CloseYesterday) | None => self.position_id.is_some(),
             },
             "CTP position identity and offset disagree"
@@ -528,10 +528,7 @@ fn prepare_member(
     validate_command_oms(cache, command.strategy_id)?;
     let instrument = native_facts::contract(cache, command.instrument_id)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
-    // This is the isolated native-dispatch profile, not the domain of a
-    // valid CTP intent or a standard report. Do not widen it until the
-    // market-specific physical, fee and recovery consumers are verified.
-    ensure_isolated_send_scope(intent.instrument_id)?;
+    // Market dispatch needs separate fee, quantity and lifecycle evidence.
     ensure!(intent.protection_price.is_none(),
         "CTP protected market wire and report contract not validated");
     ensure!(intent.order_type == OrderType::Limit, "CTP market native dispatch not validated");
@@ -573,10 +570,12 @@ fn prepare_member(
     // handoff index. Physical inventory and automatic allocation remain
     // independent gates; this is not general native close authorization.
     if let Some(id) = intent.position_id {
-        let position = cache.position(&id).context("Missing logical close position")?;
-        validate_logical_close_scope(&position, &intent, account)?;
-        ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
-            >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
+        let position = cache.position(&id).context("Missing logical position")?;
+        validate_logical_position_scope(&position, &intent, account)?;
+        if intent.offset != Some(Offset::Open) {
+            ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
+                >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
+        }
     }
     Ok(PreparedOrder { context, intent, instrument: instrument.clone() })
 }
@@ -595,7 +594,7 @@ pub(super) fn prepare_close_list(
         && command.order_inits.len() == command.order_list.client_order_ids.len()
         && command.order_inits.len() <= 2,
         "Unsupported CTP close order list");
-    let position = cache.position(&position_id).context("Missing logical close position")?;
+    let position = cache.position(&position_id).context("Missing logical position")?;
     let mut total = Decimal::ZERO;
     let mut prepared = Vec::with_capacity(command.order_inits.len());
     for (id, init) in command.order_list.client_order_ids.iter().zip(&command.order_inits) {
@@ -625,14 +624,15 @@ pub(super) fn prepare_close_list(
     Ok(prepared)
 }
 
-fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
-    ensure!(position.is_open() && intent.offset != Some(Offset::Open)
+fn validate_logical_position_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
+    let same_side = matches!((position.side, intent.side),
+        (PositionSide::Long, OrderSide::Buy) | (PositionSide::Short, OrderSide::Sell));
+    ensure!(position.is_open()
         && intent.position_id == Some(position.id)
         && position.account_id == account && position.trader_id == intent.trader_id
         && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
-        && matches!((position.side, intent.side),
-            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
-        "CTP close conflicts with logical position");
+        && same_side == (intent.offset == Some(Offset::Open)),
+        "CTP order conflicts with logical position direction or scope");
     Ok(())
 }
 
@@ -779,7 +779,7 @@ pub(super) fn validate_recovered_commands(
         .map(|order| order.instrument_id()));
     let mut blocked = HashSet::new();
     for instrument in instruments {
-        if !scope.includes(instrument) || ensure_isolated_send_scope(instrument).is_err()
+        if !scope.includes(instrument)
             || !exchanges.contains(&split_future_id(&instrument)?.1) {
             continue;
         }
@@ -826,9 +826,9 @@ pub(super) fn validate_recovered_commands(
                     }
                 }
                 if let Some(position_id) = intent.position_id {
-                    let position = cache.position(&position_id).context("Missing recovered logical close position")?;
-                    validate_logical_close_scope(&position, &intent, account)?;
-                    if checked_positions.insert(position_id) {
+                    let position = cache.position(&position_id).context("Missing recovered logical position")?;
+                    validate_logical_position_scope(&position, &intent, account)?;
+                    if intent.offset != Some(Offset::Open) && checked_positions.insert(position_id) {
                         logical_close_available(cache, &position, None)?;
                     }
                 }
@@ -1058,7 +1058,7 @@ pub(super) mod tests {
     #[case::open_reduce("OPEN", true, false, false)]
     #[case::close_not_reduce("CLOSE_TODAY", false, true, false)]
     #[case::close_unassigned("CLOSE_TODAY", true, false, false)]
-    #[case::open_position("OPEN", false, true, false)]
+    #[case::open_position("OPEN", false, true, true)]
     fn explicit_offset_and_position_contract(
         #[case] offset: &str, #[case] reduce: bool, #[case] position: bool, #[case] valid: bool,
     ) {
@@ -1082,7 +1082,7 @@ pub(super) mod tests {
         cmd.order_init.tags = Some(vec!["strategy-signal".into()]);
         assert_eq!(prepare(&cmd)?.offset, Some(Offset::Open));
         cmd.position_id = Some(PositionId::from("P-1"));
-        assert!(prepare(&cmd).is_err(), "opening into existing logical position is not supported");
+        assert_eq!(prepare(&cmd)?.offset, Some(Offset::Open));
         cmd.order_init.reduce_only = true;
         let automatic = prepare(&cmd)?;
         assert_eq!(automatic.offset, None, "dated close is allocated only at native admission");
@@ -1239,7 +1239,6 @@ pub(super) mod tests {
             let close = SubmitIntent::from_initialization(&bad, Some(position), &[exchange], &instrument, true)?;
             assert_eq!(close.native_order(Offset::Close)?.price, None);
             assert!(close.native_order(Offset::Open).is_err());
-            assert!(ensure_isolated_send_scope(instrument.id()).is_err());
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                 cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
                 account, UUID4::new(), at, at,
@@ -1280,7 +1279,6 @@ pub(super) mod tests {
                 assert_eq!(native.market_depth, Some(depth));
                 assert_eq!(native.price, None);
                 assert_eq!(native.time_in_force, TimeInForce::Ioc);
-                assert!(ensure_isolated_send_scope(instrument.id()).is_err());
                 let mut bad = init.clone();
                 for tags in [vec![], vec!["ctp.market_depth=0"], vec!["ctp.market_depth=2"],
                     vec!["ctp.market_depth=05"], vec![tag, tag], vec![tag, "ctp.protection_price=3100"]] {
@@ -1609,13 +1607,17 @@ pub(super) mod tests {
         close_cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
         close_cmd.position_id = Some(position_id);
         let mut intent = prepare(&close_cmd).unwrap();
-        validate_logical_close_scope(&position, &intent, account).unwrap();
-        assert!(validate_logical_close_scope(&position, &intent, AccountId::from("CTP-OTHER")).is_err());
+        validate_logical_position_scope(&position, &intent, account).unwrap();
+        assert!(validate_logical_position_scope(&position, &intent, AccountId::from("CTP-OTHER")).is_err());
         intent.strategy_id = StrategyId::from("OTHER-001");
-        assert!(validate_logical_close_scope(&position, &intent, account).is_err());
+        assert!(validate_logical_position_scope(&position, &intent, account).is_err());
         intent.strategy_id = strategy;
         intent.side = OrderSide::Buy;
-        assert!(validate_logical_close_scope(&position, &intent, account).is_err());
+        assert!(validate_logical_position_scope(&position, &intent, account).is_err());
+        intent.offset = Some(Offset::Open);
+        validate_logical_position_scope(&position, &intent, account).unwrap();
+        intent.side = OrderSide::Sell;
+        assert!(validate_logical_position_scope(&position, &intent, account).is_err());
 
         let make_order = |name: &str, quantity: u64| {
             OrderAny::Limit(LimitOrder::new(

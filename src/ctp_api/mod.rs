@@ -17,5 +17,5 @@ pub(crate) use trader::{
     LocalOrderIdentity, PositionBucket, PositionSide as CtpPositionSide, CommissionRateObservations,
     ReplyEvidence, TradeSnapshot, TraderSessionEvidence, TraderPrivateEvent, TraderSession,
     ReportBatch, ReportQuery, ReportRows, PositionSnapshot,
-    discover_instruments, query_instruments, ensure_isolated_send_scope,
+    discover_instruments, query_instruments,
 };

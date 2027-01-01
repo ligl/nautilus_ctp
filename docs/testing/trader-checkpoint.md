@@ -2,6 +2,22 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：六市场 Limit 生命周期与订单语义差距
+
+基线为累计验收提交 `b869b0d504ee1929c1402ad721f7e8eb1f9b601d`。删除此前 SHFE-only 隔离命令白名单，继续按配置交易所、标准对账 scope、会话身份、精确合约、费用事实和库存约束执行。独立新仓与现有同方向 Core PositionId 加仓均映射 Open。普通 Close 的混合今昨仓部分成交仅能确定总消耗，未经原生刷新不再按候选顺序分配物理日期桶；已确认成交仍按标准途径交付 Core。开仓预留不要求已有物理仓位；非 SHFE 缺失方向行仍不作为零仓证据。
+
+专项回归使用官方 6.7.13 头文件构建离线 Trader fixture，实际调用锁定 Nautilus LiveNode、RiskEngine、ExecutionEngine、Cache 和 Portfolio。合约为 SHFE rb2701、INE sc2701、DCE jd2701、CZCE SR701、CFFEX IF2701、GFEX si2701。每个市场 Day/IOC/FOK 的序列包含独立新仓、同 PositionId 加仓、Day ReduceOnly 工作单撤销及最终足量 ReduceOnly，验证原生请求数、身份、数量、有效期、重复回报、Core 费用及仓位。隔离夹具先在 DCE 合约选择不一致处失败，修正夹具使用实际选定符号后 18 项通过。额外恢复场景以已有 Core 订单和原生快照核对实际工作单，要求冻结释放恰好一次、原生撤单一次、无报单重发。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --six-market-limit`（官方 6.7.13 头文件） | 24 PASS（18 个 Limit 生命周期、6 个已确认活动单恢复及撤单），EXIT_0 |
+| 默认 `cargo test --locked --offline --lib execution::` | 108 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --lib ctp_api::trader::commands::` | 10 PASS、0 失败 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 108 PASS、0 失败、12 原定忽略 |
+| `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` | EXIT_0 |
+
+所有 Rust 专项使用 `RUSTFLAGS=-D warnings`，本批不重复根全量回归。真实柜台规则、全天候及生产资金/手续费证据 DEFERRED，生产发送 BLOCKED。当前六市场支持边界及 Market、OrderList、MarketToLimit 的具体未对齐原因见[运行契约六市场复审](../architecture/ctp-refactoring-implementation.md#六市场订单语义复审2027-01-01)。
+
 ## 2027-01-01：E1—E3.2d 累计离线验收
 
 交接基线 `b75f80cf278e46a51fc478d898b5c344310990dd`。Linux x86_64、Rust 1.100.1，锁定原厂 CTP 6.7.13，Debug 无调试符号及增量，`RUSTFLAGS=-D warnings`。首次默认单测编译暴露 `NativeOrder.price` 可选化后费用预检仍要求 Decimal 的类型错误；修复为仅使用已取得的限价，缺价沿用原拒绝路径。

@@ -580,15 +580,14 @@ impl ExecutionClient for CtpExecutionClient {
                     reports::ReportContext { cache: &cache, client: self.client_id, account: self.account_id() },
                     &report, self.trader_id, &self.config.exchanges, &scope)?;
                 let covered_instruments = report.order_reports().values().map(|row| row.instrument_id)
-                    .filter(|id| crate::ctp_api::ensure_isolated_send_scope(*id).is_ok()
-                        && crate::common::enums::split_future_id(id).is_ok_and(|(_, exchange)| self.config.exchanges.contains(&exchange)))
+                    .filter(|id| crate::common::enums::split_future_id(id).is_ok_and(|(_, exchange)| self.config.exchanges.contains(&exchange)))
                     .collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>();
                 // Known markets outside isolated command admission cannot
                 // invalidate the eligible native physical observation.
                 let mut physical_coverage = report_coverage.clone();
                 let physical_market = |exchange: &Result<crate::common::enums::CtpExchange, crate::common::enums::UnknownCtpExchange>| {
                     exchange.as_ref().is_err() || exchange.as_ref().is_ok_and(|market|
-                        *market == crate::common::enums::CtpExchange::Shfe && self.config.exchanges.contains(market))
+                        self.config.exchanges.contains(market))
                 };
                 physical_coverage.orders.retain(|row| physical_market(&row.exchange));
                 physical_coverage.positions.retain(|row| physical_market(&row.exchange));

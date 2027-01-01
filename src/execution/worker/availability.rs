@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{identifiers::InstrumentId, types::Quantity};
 use crate::{common::enums::{CtpExchange, UnknownCtpExchange, split_future_id},
-    ctp_api::{CtpOrderSide, InvestorRow, Offset, OrderSnapshot, TraderSession, ensure_isolated_send_scope}};
+    ctp_api::{CtpOrderSide, InvestorRow, Offset, OrderSnapshot, TraderSession}};
 use super::{NativeCommandSeed, TraderWorker};
 use super::super::inventory::closing_side;
 
@@ -44,14 +44,13 @@ impl TraderWorker {
     }
 
     pub(in crate::execution) fn physical_in_scope(&self, id: InstrumentId) -> bool {
-        ensure_isolated_send_scope(id).is_ok()
-            && split_future_id(&id).is_ok_and(|(_, exchange)| self.config.exchanges.contains(&exchange))
+        split_future_id(&id).is_ok_and(|(_, exchange)| self.config.exchanges.contains(&exchange))
             && (self.command_scope.is_empty() || self.command_scope.contains(&id))
     }
 
     pub(in crate::execution) fn physical_row_in_scope(&self, epoch: u64, raw: &str,
         exchange: &Result<CtpExchange, UnknownCtpExchange>) -> bool {
-        if exchange.as_ref().is_ok_and(|market| *market != CtpExchange::Shfe || !self.config.exchanges.contains(market)) {
+        if exchange.as_ref().is_ok_and(|market| !self.config.exchanges.contains(market)) {
             return false;
         }
         self.execution_routes.resolve_native(epoch, raw, exchange).map_or(true, |id| self.physical_in_scope(id))

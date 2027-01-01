@@ -8,7 +8,9 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
 use super::super::protocol::{put, sdk_decimal, text};
-use crate::common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, MarketDepth, supports_market_time_in_force}};
+use crate::common::{enums::split_future_id, exchange_rules::{ExchangeRules, MarketDepth, supports_market_time_in_force}};
+#[cfg(test)]
+use crate::common::enums::CtpExchange;
 /// A transient encoding input, not an additional OMS or persistent intent.
 pub(super) struct OrderRequest<'a> {
     pub instrument: InstrumentId,
@@ -45,13 +47,6 @@ fn reference(local: &LocalOrderIdentity) -> Result<()> {
         && local.order_ref.bytes().all(|byte| byte.is_ascii_digit())
         && local.order_ref.parse::<u64>().is_ok_and(|value| value > 0),
         "Invalid CTP command local order identity");
-    Ok(())
-}
-
-// Temporary native-send fixture boundary, not an exchange domain rule.
-pub(crate) fn ensure_isolated_send_scope(instrument: InstrumentId) -> Result<()> {
-    ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe,
-        "CTP native send outside validated isolated fixture scope");
     Ok(())
 }
 
@@ -408,7 +403,6 @@ impl super::TraderSession {
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt) -> Result<()>,
     ) -> Result<i32> {
-        ensure_isolated_send_scope(order.instrument)?;
         ensure!(order.price.is_some() && order.market_depth.is_none(), "CTP market native dispatch not validated");
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
         let order_ref = allocator.allocate()?;
@@ -434,7 +428,6 @@ impl super::TraderSession {
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt),
     ) -> Result<i32> {
-        ensure_isolated_send_scope(instrument)?;
         let exchange = split_future_id(&instrument)?.1;
         let (login, binding) = self.query_identity()?;
         observation.validate(login, binding)?;
@@ -570,7 +563,6 @@ mod tests {
             assert_eq!(echo.exchange, market.as_str());
             assert_eq!(echo.instrument, raw);
             assert_eq!(echo.system_id, "   42");
-            assert_eq!(ensure_isolated_send_scope(instrument).is_ok(), market == CtpExchange::Shfe);
         }
     }
 
