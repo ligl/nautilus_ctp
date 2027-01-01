@@ -280,13 +280,34 @@ fn known_cffex_market_reports_compare_original_depth_not_generic_market() -> Res
         cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue, account, UUID4::new(), at, at, false,
     )))?;
     let mut cache = Cache::default();
-    cache.add_instrument(instrument)?;
+    cache.add_instrument(instrument.clone())?;
     // Unknown external venue identity can be projected without an invented tag.
     super::orders::check_cached_market_depth(&cache, venue, &row)?;
     cache.add_order(order, None, Some(client), false)?;
     cache.build_index();
     super::orders::check_cached_market_depth(&cache, venue, &row)?;
+    assert_eq!(expected_market_depth(&cache, venue)?, Some(MarketDepth::One));
+    let working = OrderSnapshot { state: Some(OrderState::Resting), order_status: b'3' as i8,
+        remaining: row.quantity, cancel_time: String::new(), ..row.clone() };
+    let report = order_report(&working, account, at, &instrument)?;
+    let mut mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
+    mass.add_order_reports(vec![report]);
+    let routes = super::super::routing::ExecutionRoutes::default();
+    routes.activate(
+        crate::execution::routing::RouteActivation {
+            generation: 1,
+            current: &std::sync::atomic::AtomicU64::new(1),
+            evidence: &crate::ctp_api::TraderSessionEvidence::for_test(),
+        }, &cache, &mass,
+        &[InvestorRow::order_for_test(working.clone(), "test", "investor", "funds", "42")],
+        &[], true,
+    )?;
+    assert!(routes.query_cancellations(1, [&working], None, at)?.is_empty());
+    let changed = OrderSnapshot { market_depth: Some(MarketDepth::Five), ..working };
+    assert!(routes.query_cancellations(1, [&changed], None, at).is_err());
     row.market_depth = Some(MarketDepth::Five);
+    assert!(super::orders::check_cached_market_depth(&cache, venue, &row).is_err());
+    row.market_depth = None;
     assert!(super::orders::check_cached_market_depth(&cache, venue, &row).is_err());
     Ok(())
 }
@@ -392,7 +413,7 @@ fn cancellation_replay_preserves_the_first_proven_civil_date() {
             std::slice::from_ref(row),
             times,
             later,
-        )
+        ).map(|(report, _)| report)
     };
     assert!(targeted(&row, &CancelTimes::new()).is_err());
     assert_eq!(targeted(&row, &times).unwrap().ts_last, first.ts_last);

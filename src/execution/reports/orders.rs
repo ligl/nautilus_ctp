@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use super::{CancelTimes, ReportContext};
 use crate::{
-    common::enums::split_future_id,
+    common::{enums::{CtpExchange, split_future_id}, exchange_rules::MarketDepth},
     ctp_api::{InvestorRow, Offset, OrderSnapshot, OrderState},
     execution::native_facts::{
         order_cancellation_time, checked_price, contract, event_time, matches_native, nautilus_side,
@@ -163,10 +163,12 @@ pub(super) fn correlate_cached_order(
 /// Compare the one native term omitted by the standard report, using only
 /// a proven venue index and the original local initialization. An external
 /// order materialized by reconciliation has no original depth tag to compare.
-pub(super) fn check_cached_market_depth(cache: &Cache, venue: VenueOrderId, row: &OrderSnapshot) -> Result<()> {
-    let Some(depth) = row.market_depth else { return Ok(()); };
-    let Some(id) = cache.client_order_id(&venue) else { return Ok(()); };
+pub(in crate::execution) fn expected_market_depth(cache: &Cache, venue: VenueOrderId) -> Result<Option<MarketDepth>> {
+    let Some(id) = cache.client_order_id(&venue) else { return Ok(None); };
     let order = cache.order(id).context("Missing CTP order for depth comparison")?;
+    if order.order_type() != OrderType::Market || split_future_id(&order.instrument_id())?.1 != CtpExchange::Cffex {
+        return Ok(None);
+    }
     let events = order.events();
     let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
         anyhow::bail!("Missing CTP Core initialization for depth comparison");
@@ -175,7 +177,14 @@ pub(super) fn check_cached_market_depth(cache: &Cache, venue: VenueOrderId, row:
         let (_, _, expected) = super::super::commands::order_terms_from_tags(
             init.tags.iter().flatten().map(|tag| tag.as_str()),
         )?;
-        ensure!(expected == Some(depth), "CTP report depth conflicts with original Core intent");
+        return Ok(Some(expected.context("CTP recovered CFFEX Market lacks original depth")?));
+    }
+    Ok(None)
+}
+
+pub(super) fn check_cached_market_depth(cache: &Cache, venue: VenueOrderId, row: &OrderSnapshot) -> Result<()> {
+    if let Some(depth) = expected_market_depth(cache, venue)? {
+        ensure!(row.market_depth == Some(depth), "CTP report depth conflicts with original Core intent");
     }
     Ok(())
 }
@@ -282,7 +291,7 @@ pub(in crate::execution) fn targeted_order_report(
         current_instrument == instrument && current_venue == venue,
         "CTP query identity changed"
     );
-    let mut report = project_targeted_report(
+    let (mut report, row) = project_targeted_report(
         account,
         contract(cache, instrument)?,
         venue,
@@ -292,11 +301,7 @@ pub(in crate::execution) fn targeted_order_report(
         get_atomic_clock_realtime().get_time_ns(),
     )?;
     correlate_cached_order(cache, client, &mut report)?;
-    for row in rows.iter().filter(|row| row.market_depth.is_some() && !row.system_id.is_empty()) {
-        if order_id(instrument, &row.trading_day, &row.system_id)? == venue {
-            check_cached_market_depth(cache, venue, row)?;
-        }
-    }
+    check_cached_market_depth(cache, venue, row)?;
     ensure!(
         cmd.client_order_id
             .is_none_or(|id| report.client_order_id == Some(id)),
@@ -307,15 +312,15 @@ pub(in crate::execution) fn targeted_order_report(
 
 /// Project one exact native venue identity using an owned contract definition.
 /// No Cache access or inference of client ownership in a worker.
-pub(in crate::execution) fn project_targeted_report(
+pub(in crate::execution) fn project_targeted_report<'a>(
     account: AccountId,
     definition: &InstrumentAny,
     venue: VenueOrderId,
     day: &str,
-    rows: &[OrderSnapshot],
+    rows: &'a [OrderSnapshot],
     cancellations: &CancelTimes,
     observed: UnixNanos,
-) -> Result<OrderStatusReport> {
+) -> Result<(OrderStatusReport, &'a OrderSnapshot)> {
     let instrument = definition.id();
     let mut found = None;
     for row in rows {
@@ -341,7 +346,7 @@ pub(in crate::execution) fn project_targeted_report(
             venue,
             cancellations.get(&venue).copied(),
         )?;
-        found = Some(report);
+        found = Some((report, row));
     }
     // No historical completeness proof for CTP. Absence is not evidence of
     // rejection, cancellation or non-submission.

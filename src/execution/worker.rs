@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{account::{self, AccountProjection}, commands::{self, CancelIntent, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reports};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
-    common::reconnect::{FrontStatus, front_backoff},
+    common::{exchange_rules::MarketDepth, reconnect::{FrontStatus, front_backoff}},
     config::CtpExecutionClientConfig,
     ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, ReportRows, TraderSessionEvidence, TraderSession},
 };
@@ -107,6 +107,7 @@ pub(super) enum WorkerRequest {
         venue: VenueOrderId,
         trading_day: String,
         context: OrderContext,
+        expected_depth: Option<MarketDepth>,
         command_id: nautilus_core::UUID4,
     },
     QueryAccount {
@@ -695,7 +696,7 @@ impl TraderWorker {
                                 && (!had_native_coverage || self.ready()), "CTP pending query lost native session");
                             continue;
                         },
-                        WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
+                        WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, expected_depth, command_id } => {
                             let had_native_coverage = self.ready();
                             let result: Result<nautilus_model::reports::OrderStatusReport> = read_until_stop!(async {
                                 ensure!(generation == epoch
@@ -708,10 +709,12 @@ impl TraderWorker {
                                     definition.raw_symbol().as_str(), &trading_day).await?;
                                 ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 let observation = self.scoped_orders(epoch, venue, rows)?;
-                                let mut report = reports::project_targeted_report(
+                                let (mut report, row) = reports::project_targeted_report(
                                     self.emitter.account_id(), &definition, venue, &trading_day, &observation.value,
                                     &observation.cancellations, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
                                 reports::check_report_terms(&context, &report)?;
+                                ensure!(expected_depth.is_none_or(|depth| row.market_depth == Some(depth)),
+                                    "CTP report depth conflicts with original Core intent");
                                 report.client_order_id = Some(context.identity.client_order_id);
                                 ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 Ok(report)

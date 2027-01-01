@@ -11,6 +11,10 @@
 - 使用锁定头文件编译本地 Trader fixture，执行实际 LiveNode 的 `e2-split-reducing`、`e3-split-reducing`、`e3-ioc-full/partial/empty`、`e3-fok-full/empty`、`r1-fill`、`r2-availability`、`r4-rollover`，10 项 PASS。此处为专项 Rust 断言，完整 Python 驱动及其原生调用计数仍待总回归。
 - 完整离线回归、双精度运行和独立存储验收暂为 DEFERRED；真实柜台、保护价原生转换及 Market 发送仍未验收，生产发送 BLOCKED。未连接交易前置。
 
+累计回归在提交 `b28a9e0a48fc1f9e10b76595e5364ae0c54602ca` 启动一次，`bash test.sh --full` 收到 SIGTERM，实际退出 143，外层 `layout`/`ab-verifier`、执行子驱动的 verifier、默认 Cargo 测试、只读 LiveNode 均 EXIT_0；native-commands 留下 76 个单项测试成功（其中 53 个标准 LiveNode 场景 PASS），在 GFEX public-mass 途中中断，根和子驱动均无完整通过标记。证据 `test_data/local/evidence/validation/project.hju51A`。后续只补测未执行项及变更相关路径，不重复启动根全量驱动。
+
+复审补齐 E3.2c 运行期 `QueryOrder` 的原始档位比对及已知原生见证的活动查询档位校验。标准查询复用精确命中的原生行。针对报告测试 15 PASS、路由测试 13 PASS / 1 原定忽略，严格 workspace 全目标全 feature Clippy EXIT_0。原厂库本地 `--sdk-smoke` EXIT_0，两库哈希匹配 SDK profile，实际版本均为 `v6.7.13_20260225 14:16:30.12079`，回环 Create/RegisterSpi/Init/Release 成功；无需柜台协议回复、登录、交易或结算确认。独立原厂运行库证明与 SDK fixture 分别记录。
+
 ## E3.2d：广期所即时市价语义（待验收）
 
 基线 `3d70097b75042dc7f58dfc3c8d00ef0d52c479ff`。GFEX 期货独立 Market IOC/FOK 复用已有通用 AnyPrice/IOC/AV 或 CV 转换和规范报告、成交校验、原始初始化恢复，LimitPrice=0 是协议占位而非真实委托价。不开辟交易所专属转换路径、无新增标签/状态/持久化、无 Core 修改，保持非零 AnyPrice、深度/保护价标签、Market Day/GTC 及转限价拒绝；Market 发送门禁仍关闭。

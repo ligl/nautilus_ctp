@@ -30,11 +30,13 @@ impl ExecutionRoutes {
         let Some(routes) = active.as_ref() else { return Ok(times); };
         ensure!(routes.generation == generation && routes.fault.is_none(), "CTP order query route expired");
         for row in rows {
-            if row.state != Some(OrderState::Canceled) || row.system_id.is_empty() { continue; }
+            if row.system_id.is_empty() { continue; }
             let Ok(exchange) = row.exchange.as_ref() else { continue; };
             let Some(definition) = routes.definition(*exchange, &row.instrument) else { continue; };
             let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let Some(prior) = routes.native_orders.get(&venue) else { continue; };
+            ensure!(row.market_depth == prior.native.market_depth, "CTP conflicting native market depth");
+            if row.state != Some(OrderState::Canceled) { continue; }
             let (canceled, latest_fill_at) = match prior.route {
                 OrderRoute::Local(id) => {
                     let Some(local_orders) = local_orders else { continue; };
