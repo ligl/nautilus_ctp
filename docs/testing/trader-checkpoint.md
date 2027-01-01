@@ -2,6 +2,15 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：E1—E3.2d 累计离线验收（专项）
+
+交接基线 `b75f80cf278e46a51fc478d898b5c344310990dd`。Linux x86_64、Rust 1.100.1，锁定原厂 CTP 6.7.13，Debug 无调试符号及增量，`RUSTFLAGS=-D warnings`。首次默认单测编译暴露 `NativeOrder.price` 可选化后费用预检仍要求 Decimal 的类型错误；修复为仅使用已取得的限价，缺价沿用原拒绝路径。
+
+- 默认 `cargo test --locked --offline -p nautilus-ctp --lib` PASS，588 通过、0 失败、21 原定忽略。
+- `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` PASS，退出 0。
+- 使用锁定头文件编译本地 Trader fixture，执行实际 LiveNode 的 `e2-split-reducing`、`e3-split-reducing`、`e3-ioc-full/partial/empty`、`e3-fok-full/empty`、`r1-fill`、`r2-availability`、`r4-rollover`，10 项 PASS。此处为专项 Rust 断言，完整 Python 驱动及其原生调用计数仍待总回归。
+- 完整离线回归、双精度运行和独立存储验收暂为 DEFERRED；真实柜台、保护价原生转换及 Market 发送仍未验收，生产发送 BLOCKED。未连接交易前置。
+
 ## E3.2d：广期所即时市价语义（待验收）
 
 基线 `3d70097b75042dc7f58dfc3c8d00ef0d52c479ff`。GFEX 期货独立 Market IOC/FOK 复用已有通用 AnyPrice/IOC/AV 或 CV 转换和规范报告、成交校验、原始初始化恢复，LimitPrice=0 是协议占位而非真实委托价。不开辟交易所专属转换路径、无新增标签/状态/持久化、无 Core 修改，保持非零 AnyPrice、深度/保护价标签、Market Day/GTC 及转限价拒绝；Market 发送门禁仍关闭。

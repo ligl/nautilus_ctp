@@ -140,7 +140,8 @@ impl TraderWorker {
             let applicable = self.rates.as_deref().context("Missing CTP rate observations")
                 .and_then(|rates| rates.estimate_commission(native.instrument,
                     session.login_trading_day()?,
-                    offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
+                    offset, native.price.context("CTP opening commission requires a validated limit price")?,
+                    instrument.multiplier().as_decimal(), native.quantity as u32));
             if applicable.is_err() {
                 return deny_submit(&self.emitter, &context, "CTP opening commission rate unavailable");
             }
