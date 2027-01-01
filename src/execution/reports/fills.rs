@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
     events::{OrderEventAny, OrderFilled},
     identifiers::{AccountId, InstrumentId, VenueOrderId},
     orders::Order,
@@ -160,7 +160,7 @@ pub(in crate::execution) fn independent_fill_reports(
                 (!order.is_closed() || recovers_canceled || queries_canceled)
                     && *quantity <= order.leaves_qty().as_decimal()
                     && !order.trade_ids().contains(&&trade_id)
-                    && order.price().is_some_and(|limit| match side {
+                    && order.price().map_or_else(|| order.order_type() == OrderType::Market, |limit| match side {
                         OrderSide::Buy => price <= limit,
                         OrderSide::Sell => price >= limit,
                     }),

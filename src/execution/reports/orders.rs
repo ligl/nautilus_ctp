@@ -353,7 +353,8 @@ pub(in crate::execution) fn order_report_for_venue(
     );
     let offset = row.offset.context("Unsupported CTP order offset")?;
     let side = row.side.context("Unknown CTP order direction")?;
-    let time_in_force = row.limit_time_in_force.context("Unsupported CTP order conditions")?;
+    let order_type = row.order_type.context("Unsupported CTP order type")?;
+    let time_in_force = row.time_in_force.context("Unsupported CTP order conditions")?;
     ensure!(
         row.quantity > 0
             && row.traded >= 0
@@ -408,7 +409,7 @@ pub(in crate::execution) fn order_report_for_venue(
         None,
         venue,
         Some(nautilus_side(side)),
-        OrderType::Limit,
+        order_type,
         time_in_force,
         status,
         Quantity::from(row.quantity as u64),
@@ -417,8 +418,12 @@ pub(in crate::execution) fn order_report_for_venue(
         last,
         observed,
         None,
-    )
-    .with_price(checked_price(row.price, instrument)?);
+    );
+    match order_type {
+        OrderType::Limit => report = report.with_price(checked_price(row.price, instrument)?),
+        OrderType::Market => ensure!(row.price.is_none(), "CTP unprotected market has unexpected limit price"),
+        _ => anyhow::bail!("Unsupported CTP order type"),
+    }
     report.reduce_only = offset != Offset::Open;
     Ok(report)
 }

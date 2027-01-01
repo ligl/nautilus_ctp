@@ -4,9 +4,9 @@ use anyhow::{Result, ensure};
 
 use ctp2rs::v1alpha1::*;
 use rust_decimal::Decimal;
-use nautilus_model::enums::TimeInForce;
+use nautilus_model::enums::{OrderType, TimeInForce};
 
-use crate::common::enums::{CtpExchange, UnknownCtpExchange};
+use crate::common::{enums::{CtpExchange, UnknownCtpExchange}, exchange_rules::supports_market_time_in_force};
 
 use super::{InvestorRow, TraderSessionEvidence};
 use super::super::protocol::{sdk_decimal, text};
@@ -119,8 +119,9 @@ pub(crate) struct OrderSnapshot {
     pub side: Option<OrderSide>,
     pub state: Option<OrderState>,
     pub offset: Option<Offset>,
-    /// Supported immediate speculative limit order terms, or unknown/unsupported.
-    pub limit_time_in_force: Option<TimeInForce>,
+    /// Supported single-leg speculative order terms, or unknown/unsupported.
+    pub order_type: Option<OrderType>,
+    pub time_in_force: Option<TimeInForce>,
     pub quantity: i32,
     pub traded: i32,
     pub remaining: i32,
@@ -252,9 +253,8 @@ fn order_state(row: &CThostFtdcOrderField, exchange: Option<&CtpExchange>,
 
 /// Reject unsupported order conditions without guessing a standard TIF.
 #[allow(non_upper_case_globals, reason = "The patterns use the vendor protocol names")]
-fn limit_time_in_force(row: &CThostFtdcOrderField) -> Option<TimeInForce> {
-    if !(row.OrderPriceType as u8 == THOST_FTDC_OPT_LimitPrice
-                && row.ContingentCondition as u8 == THOST_FTDC_CC_Immediately
+fn order_terms(row: &CThostFtdcOrderField, exchange: Option<CtpExchange>) -> Option<(OrderType, TimeInForce)> {
+    if !(row.ContingentCondition as u8 == THOST_FTDC_CC_Immediately
                 && row.ForceCloseReason as u8 == THOST_FTDC_FCC_NotForceClose
                 && row.IsAutoSuspend == 0
                 && row.UserForceClose == 0
@@ -262,19 +262,28 @@ fn limit_time_in_force(row: &CThostFtdcOrderField) -> Option<TimeInForce> {
                 && row.CombHedgeFlag[0] as u8 == THOST_FTDC_HF_Speculation
                 && row.CombOffsetFlag[1..].iter().all(|flag| *flag == 0)
                 && row.CombHedgeFlag[1..].iter().all(|flag| *flag == 0)) { return None; }
-    match (row.TimeCondition as u8, row.VolumeCondition as u8) {
+    let tif = match (row.TimeCondition as u8, row.VolumeCondition as u8) {
         (THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV) => Some(TimeInForce::Day),
         (THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV) => Some(TimeInForce::Ioc),
         (THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV) => Some(TimeInForce::Fok),
+        _ => None,
+    }?;
+    match row.OrderPriceType as u8 {
+        THOST_FTDC_OPT_LimitPrice => Some((OrderType::Limit, tif)),
+        THOST_FTDC_OPT_AnyPrice if row.LimitPrice == 0.0
+            && exchange.is_some_and(|market| supports_market_time_in_force(market, tif)) =>
+            Some((OrderType::Market, tif)),
         _ => None,
     }
 }
 
 impl From<&CThostFtdcOrderField> for OrderSnapshot {
     fn from(row: &CThostFtdcOrderField) -> Self {
-        let exchange = text(&row.ExchangeID).parse();
-        let limit_time_in_force = limit_time_in_force(row);
-        let state = order_state(row, exchange.as_ref().ok(), limit_time_in_force);
+        let exchange: Result<CtpExchange, UnknownCtpExchange> = text(&row.ExchangeID).parse();
+        let terms = order_terms(row, exchange.as_ref().ok().copied());
+        let order_type = terms.map(|(kind, _)| kind);
+        let time_in_force = terms.map(|(_, tif)| tif);
+        let state = order_state(row, exchange.as_ref().ok(), time_in_force);
         Self {
             local: LocalOrderIdentity {
                 front_id: row.FrontID,
@@ -289,11 +298,12 @@ impl From<&CThostFtdcOrderField> for OrderSnapshot {
             side: order_side(row.Direction),
             state,
             offset: offset(row.CombOffsetFlag[0]),
-            limit_time_in_force,
+            order_type,
+            time_in_force,
             quantity: row.VolumeTotalOriginal,
             traded: row.VolumeTraded,
             remaining: row.VolumeTotal,
-            price: sdk_decimal(row.LimitPrice),
+            price: if order_type == Some(OrderType::Market) { None } else { sdk_decimal(row.LimitPrice) },
             insert_date: text(&row.InsertDate),
             insert_time: text(&row.InsertTime),
             cancel_time: text(&row.CancelTime),

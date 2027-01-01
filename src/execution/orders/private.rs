@@ -272,7 +272,8 @@ impl TraderWorker {
                 let venue = identity.map(|(_, venue, _)| venue);
                 let order = self.local_orders.orders.get_mut(&id).expect("registered order");
                 let i = order.context.identity;
-                ensure!(instrument == i.instrument_id && row.limit_time_in_force == Some(order.context.time_in_force)
+                ensure!(instrument == i.instrument_id && row.order_type == Some(order.context.identity.order_type)
+                    && row.time_in_force == Some(order.context.time_in_force)
                     && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
                     && row.offset == Some(order.offset) && row.quantity == order.native_quantity
                     && row.price == order.context.price.map(|p| p.as_decimal()),

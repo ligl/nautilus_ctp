@@ -8,16 +8,16 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
 use super::super::protocol::{put, sdk_decimal, text};
-use crate::common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules};
+use crate::common::{enums::{CtpExchange, split_future_id}, exchange_rules::{ExchangeRules, supports_market_time_in_force}};
 /// A transient encoding input, not an additional OMS or persistent intent.
-pub(super) struct LimitOrder<'a> {
+pub(super) struct OrderRequest<'a> {
     pub instrument: InstrumentId,
     pub raw_symbol: &'a str,
     pub local: &'a LocalOrderIdentity,
     pub side: OrderSide,
     pub offset: Offset,
     pub quantity: i32,
-    pub price: Decimal,
+    pub price: Option<Decimal>,
     pub time_in_force: TimeInForce,
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn ensure_isolated_send_scope(instrument: InstrumentId) -> Result<()>
 /// Validate the decimal to SDK double conversion at the wire boundary.
 /// Tick/grid, position ownership, funds and durable intent belong upstream.
 pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
-    order: &LimitOrder<'_>, request_id: i32,
+    order: &OrderRequest<'_>, request_id: i32,
 ) -> Result<CThostFtdcInputOrderField> {
     scope(login, binding)?;
     let exchange = split_future_id(&order.instrument)?.1;
@@ -66,10 +66,18 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
     reference(order.local)?;
     ensure!(order.local.front_id == login.front_id && order.local.session_id == login.session_id,
         "CTP submit identity is not from the current native session");
-    ensure!(request_id > 0 && order.quantity > 0 && order.price > Decimal::ZERO,
+    ensure!(request_id > 0 && order.quantity > 0,
         "Invalid CTP submit request values");
-    let price = order.price.to_f64().context("CTP price cannot be encoded")?;
-    ensure!(sdk_decimal(price) == Some(order.price), "CTP price loses precision at the SDK boundary");
+    let (price_type, price) = if let Some(decimal) = order.price {
+        ensure!(decimal > Decimal::ZERO, "Invalid CTP limit price");
+        let price = decimal.to_f64().context("CTP price cannot be encoded")?;
+        ensure!(sdk_decimal(price) == Some(decimal), "CTP price loses precision at the SDK boundary");
+        (THOST_FTDC_OPT_LimitPrice, price)
+    } else {
+        ensure!(supports_market_time_in_force(exchange, order.time_in_force),
+            "Unsupported CTP unprotected market order terms");
+        (THOST_FTDC_OPT_AnyPrice, 0.0)
+    };
     let offset = match order.offset {
         Offset::Open => THOST_FTDC_OF_Open,
         Offset::CloseToday => THOST_FTDC_OF_CloseToday,
@@ -90,7 +98,7 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
         OrderSide::Buy => THOST_FTDC_D_Buy as i8,
         OrderSide::Sell => THOST_FTDC_D_Sell as i8,
     };
-    row.OrderPriceType = THOST_FTDC_OPT_LimitPrice as i8;
+    row.OrderPriceType = price_type as i8;
     row.CombOffsetFlag[0] = offset as i8;
     row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation as i8;
     row.LimitPrice = price;
@@ -99,7 +107,7 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
         TimeInForce::Day => (THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV),
         TimeInForce::Ioc => (THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV),
         TimeInForce::Fok => (THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV),
-        _ => anyhow::bail!("Unsupported CTP limit time in force"),
+        _ => anyhow::bail!("Unsupported CTP time in force"),
     };
     row.TimeCondition = time as i8;
     row.VolumeCondition = volume as i8;
@@ -355,13 +363,13 @@ impl CommandAttempt {
 
 }
 
-/// Wire terms for one CTP limit order. The session assigns protocol identity.
-pub(crate) struct NativeLimitOrder {
+/// Wire terms for one CTP limit or unprotected market order. The session assigns protocol identity.
+pub(crate) struct NativeOrder {
     pub instrument: InstrumentId,
     pub side: OrderSide,
     pub offset: Offset,
     pub quantity: i32,
-    pub price: Decimal,
+    pub price: Option<Decimal>,
     pub time_in_force: TimeInForce,
 }
 
@@ -386,17 +394,18 @@ impl super::TraderSession {
     /// SDK return codes after handoff are dispatch evidence and never trigger retry.
     pub(crate) fn dispatch_insert(
         &mut self,
-        order: NativeLimitOrder,
+        order: NativeOrder,
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt) -> Result<()>,
     ) -> Result<i32> {
         ensure_isolated_send_scope(order.instrument)?;
+        ensure!(order.price.is_some(), "CTP market native dispatch not validated");
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
         let order_ref = allocator.allocate()?;
         let id = self.requests.reserve_id()?;
         let (login, binding) = self.query_identity()?;
         let local = login.local_order_identity(order_ref);
-        let mut request = insert_request(login, binding, &LimitOrder {
+        let mut request = insert_request(login, binding, &OrderRequest {
             instrument: order.instrument, raw_symbol, local: &local, side: order.side, offset: order.offset,
             quantity: order.quantity, price: order.price, time_in_force: order.time_in_force,
         }, id)?;
@@ -478,8 +487,8 @@ mod tests {
         let local = local();
         for side in [OrderSide::Buy, OrderSide::Sell] {
             for (offset, code) in [(Offset::Open, b'0'), (Offset::CloseToday, b'3'), (Offset::CloseYesterday, b'4')] {
-                let order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
-                    side, offset, quantity: 2, price: Decimal::new(31005, 1), time_in_force: TimeInForce::Day };
+                let order = OrderRequest { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
+                    side, offset, quantity: 2, price: Some(Decimal::new(31005, 1)), time_in_force: TimeInForce::Day };
                 let row = insert_request(&login(), &binding(), &order, 71).unwrap();
                 let echo = InsertEcho::from(&row);
                 assert_eq!(echo.broker, "0000");
@@ -497,7 +506,7 @@ mod tests {
                 assert_eq!(echo.hedges[0] as u8, b'1');
                 assert!(echo.hedges[1..].iter().all(|byte| *byte == 0));
                 assert_eq!(echo.quantity, 2);
-                assert_eq!(echo.price, Some(order.price));
+                assert_eq!(echo.price, order.price);
                 assert_eq!(echo.price_type as u8, b'2');
                 assert_eq!(echo.time_condition as u8, b'3');
                 assert_eq!(echo.volume_condition as u8, b'1');
@@ -530,9 +539,9 @@ mod tests {
                     (Offset::Open, b'0', true), (Offset::Close, b'1', !dated),
                     (Offset::CloseToday, b'3', dated), (Offset::CloseYesterday, b'4', dated),
                 ] {
-                    let request = insert_request(&login(), &binding(), &LimitOrder {
+                    let request = insert_request(&login(), &binding(), &OrderRequest {
                         instrument, raw_symbol: raw, local: &local, side, offset,
-                        quantity: 2, price: Decimal::from(3100), time_in_force: TimeInForce::Day,
+                        quantity: 2, price: Some(Decimal::from(3100)), time_in_force: TimeInForce::Day,
                     }, 71);
                     assert_eq!(request.is_ok(), valid, "{market:?}/{offset:?}");
                     if let Ok(request) = request {
@@ -569,9 +578,9 @@ mod tests {
                 (TimeInForce::Ioc, b'1', b'1'),
                 (TimeInForce::Fok, b'1', b'3'),
             ] {
-                let mut order = LimitOrder { instrument: id.parse().unwrap(), raw_symbol: raw,
+                let mut order = OrderRequest { instrument: id.parse().unwrap(), raw_symbol: raw,
                     local: &local, side: OrderSide::Buy, offset: Offset::Open,
-                    quantity: 2, price: Decimal::from(3100), time_in_force: tif };
+                    quantity: 2, price: Some(Decimal::from(3100)), time_in_force: tif };
                 let request = insert_request(&login(), &binding(), &order, 71).unwrap();
                 assert_eq!((request.TimeCondition as u8, request.VolumeCondition as u8), (time, volume));
                 let mut row = CThostFtdcOrderField {
@@ -580,9 +589,9 @@ mod tests {
                     ForceCloseReason: request.ForceCloseReason, CombHedgeFlag: request.CombHedgeFlag,
                     CombOffsetFlag: request.CombOffsetFlag, ..Default::default()
                 };
-                assert_eq!(OrderSnapshot::from(&row).limit_time_in_force, Some(tif));
+                assert_eq!(OrderSnapshot::from(&row).time_in_force, Some(tif));
                 row.VolumeCondition = THOST_FTDC_VC_MV as i8;
-                assert_eq!(OrderSnapshot::from(&row).limit_time_in_force, None);
+                assert_eq!(OrderSnapshot::from(&row).time_in_force, None);
                 order.time_in_force = TimeInForce::Gtc;
                 assert!(insert_request(&login(), &binding(), &order, 71).is_err());
             }
@@ -590,10 +599,80 @@ mod tests {
     }
 
     #[test]
+    fn market_wire_roundtrip_is_restricted_to_evidenced_immediate_terms() {
+        use nautilus_model::enums::OrderType;
+        use super::super::snapshot::OrderSnapshot;
+        let local = local();
+        for (market, id, raw) in [
+            (CtpExchange::Shfe, "rb2701-XSGE.CTP", "rb2701"),
+            (CtpExchange::Ine, "sc2701-XINE.CTP", "sc2701"),
+            (CtpExchange::Dce, "m2701-XDCE.CTP", "m2701"),
+            (CtpExchange::Czce, "MA2701-XZCE.CTP", "MA701"),
+            (CtpExchange::Cffex, "IF2701-CCFX.CTP", "IF2701"),
+            (CtpExchange::Gfex, "si2701-GFEX.CTP", "si2701"),
+        ] {
+            for tif in [TimeInForce::Day, TimeInForce::Gtc, TimeInForce::Ioc, TimeInForce::Fok] {
+                let expected = matches!((market, tif),
+                    (CtpExchange::Dce, TimeInForce::Ioc | TimeInForce::Fok)
+                    | (CtpExchange::Czce, TimeInForce::Ioc));
+                for side in [OrderSide::Buy, OrderSide::Sell] {
+                    for offset in [Offset::Open, Offset::Close] {
+                        let request = insert_request(&login(), &binding(), &OrderRequest {
+                            instrument: id.parse().unwrap(), raw_symbol: raw, local: &local, side, offset,
+                            quantity: 2, price: None, time_in_force: tif,
+                        }, 71);
+                        assert_eq!(request.is_ok(), expected, "{market:?}/{tif:?}/{offset:?}");
+                        if let Ok(request) = request {
+                            assert_eq!(request.OrderPriceType as u8, THOST_FTDC_OPT_AnyPrice);
+                            assert_eq!(request.LimitPrice, 0.0);
+                            assert_eq!(request.TimeCondition as u8, THOST_FTDC_TC_IOC);
+                            assert_eq!(request.VolumeCondition as u8, if tif == TimeInForce::Fok {
+                                THOST_FTDC_VC_CV
+                            } else { THOST_FTDC_VC_AV });
+                            let mut row = CThostFtdcOrderField {
+                                ExchangeID: request.ExchangeID, OrderPriceType: request.OrderPriceType,
+                                TimeCondition: request.TimeCondition, VolumeCondition: request.VolumeCondition,
+                                ContingentCondition: request.ContingentCondition, ForceCloseReason: request.ForceCloseReason,
+                                CombHedgeFlag: request.CombHedgeFlag, CombOffsetFlag: request.CombOffsetFlag,
+                                LimitPrice: request.LimitPrice, ..Default::default()
+                            };
+                            let snapshot = OrderSnapshot::from(&row);
+                            assert_eq!(snapshot.order_type, Some(OrderType::Market));
+                            assert_eq!(snapshot.time_in_force, Some(tif));
+                            assert_eq!(snapshot.price, None);
+                            row.LimitPrice = 3100.0;
+                            assert_eq!(OrderSnapshot::from(&row).order_type, None);
+                            row.LimitPrice = 0.0;
+                            row.TimeCondition = THOST_FTDC_TC_GFD as i8;
+                            assert_eq!(OrderSnapshot::from(&row).order_type, None);
+                        }
+                    }
+                }
+                // The decoder must independently reject unsupported markets,
+                // even when a row has the otherwise expected native fields.
+                let mut row = CThostFtdcOrderField {
+                    OrderPriceType: THOST_FTDC_OPT_AnyPrice as i8,
+                    TimeCondition: if tif == TimeInForce::Day { THOST_FTDC_TC_GFD as i8 }
+                        else if tif == TimeInForce::Gtc { THOST_FTDC_TC_GTC as i8 }
+                        else { THOST_FTDC_TC_IOC as i8 },
+                    VolumeCondition: if tif == TimeInForce::Fok { THOST_FTDC_VC_CV as i8 }
+                        else { THOST_FTDC_VC_AV as i8 },
+                    ContingentCondition: THOST_FTDC_CC_Immediately as i8,
+                    ForceCloseReason: THOST_FTDC_FCC_NotForceClose as i8,
+                    ..Default::default()
+                };
+                put(&mut row.ExchangeID, market.as_str(), "ExchangeID").unwrap();
+                row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation as i8;
+                assert_eq!(OrderSnapshot::from(&row).order_type, expected.then_some(OrderType::Market));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_wire_values_are_rejected_before_any_send() {
         let local = local();
-        let mut order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
-            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::ONE, time_in_force: TimeInForce::Day };
+        let mut order = OrderRequest { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
+            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Some(Decimal::ONE), time_in_force: TimeInForce::Day };
         assert!(insert_request(&login(), &binding(), &order, 1).is_ok());
         assert!(insert_request(&login(), &binding(), &order, 0).is_err());
         order.raw_symbol = "";
@@ -605,11 +684,11 @@ mod tests {
         order.quantity = 0;
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
         order.quantity = 1;
-        order.price = Decimal::ZERO;
+        order.price = Some(Decimal::ZERO);
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
-        order.price = Decimal::from(9_007_199_254_740_993_i64);
+        order.price = Some(Decimal::from(9_007_199_254_740_993_i64));
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
-        order.price = Decimal::ONE;
+        order.price = Some(Decimal::ONE);
         order.instrument = "rb2701.XSGE".parse().unwrap();
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
         order.instrument = "rb2701-XSGE.CTP".parse().unwrap();
@@ -621,8 +700,8 @@ mod tests {
     #[test]
     fn insert_reply_requires_exact_payload_and_separate_api_identity() {
         let local = local();
-        let order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
-            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100), time_in_force: TimeInForce::Day };
+        let order = OrderRequest { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
+            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Some(Decimal::from(3100)), time_in_force: TimeInForce::Day };
         let request = insert_request(&login(), &binding(), &order, 71).unwrap();
         // Explicitly distinct IDs, as observed in the historical SDK probe.
         let mut reply = CommandObservation {

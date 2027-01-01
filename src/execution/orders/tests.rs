@@ -136,7 +136,7 @@ fn bound_local_order_rejects_changed_insert_time_from_spi_and_query() -> Result<
             local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
             side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-            limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+            order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
@@ -199,7 +199,7 @@ fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -288,7 +288,7 @@ fn recovered_trade_cannot_bypass_a_pending_trade_identity(
         local: local.clone(), order_status: b'5' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
-        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: "09:02:00".into(), trading_day: day.into(),
     };
@@ -460,7 +460,7 @@ fn pending_local_fill_respects_native_cancel_time(
         local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: 0, remaining: quantity,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity, traded: 0, remaining: quantity,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -645,7 +645,7 @@ fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<(
         local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };
@@ -727,7 +727,7 @@ fn report_fee_failure_keeps_private_route_available_for_replay() -> Result<()> {
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
         exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
         side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        limit_time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
+        order_type: Some(nautilus_model::enums::OrderType::Limit), time_in_force: Some(nautilus_model::enums::TimeInForce::Day), quantity: 1, traded: 0, remaining: 1,
         price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
         cancel_time: String::new(), trading_day: day.into(),
     };

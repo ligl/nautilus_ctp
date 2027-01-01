@@ -225,7 +225,7 @@ pub(super) fn cancellation_time(
 pub(super) fn order_cancellation_time(
     row: &OrderSnapshot, inserted: UnixNanos, cutoff: UnixNanos,
 ) -> Result<UnixNanos> {
-    if matches!(row.limit_time_in_force, Some(nautilus_model::enums::TimeInForce::Ioc
+    if matches!(row.time_in_force, Some(nautilus_model::enums::TimeInForce::Ioc
         | nautilus_model::enums::TimeInForce::Fok)) && row.cancel_time.is_empty() {
         ensure!(row.report_state() == Some(crate::ctp_api::OrderState::Canceled)
             && trading_date(&row.insert_date)? <= trading_date(&row.trading_day)?
@@ -259,7 +259,7 @@ impl ValidatedTrade<'_> {
         let row = self.row;
         ensure!(instrument.id() == self.instrument
             && matches_native(instrument, &order.instrument, &order.exchange)?
-            && order.limit_time_in_force.is_some()
+            && order.time_in_force.is_some() && order.order_type.is_some()
             && row.side == order.side && row.offset == order.offset
             && row.quantity <= order.quantity
             && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
@@ -268,10 +268,17 @@ impl ValidatedTrade<'_> {
             // Equal native components imply equal canonical venue IDs.
             && row.system_id == order.system_id,
             "CTP trade facts conflict with associated native order");
-        let limit = checked_price(order.price, instrument)?;
-        match row.side.context("Missing CTP trade direction")? {
-            CtpOrderSide::Buy => ensure!(self.price <= limit, "CTP buy exceeds limit"),
-            CtpOrderSide::Sell => ensure!(self.price >= limit, "CTP sell below limit"),
+        match order.order_type {
+            Some(nautilus_model::enums::OrderType::Limit) => {
+                let limit = checked_price(order.price, instrument)?;
+                match row.side.context("Missing CTP trade direction")? {
+                    CtpOrderSide::Buy => ensure!(self.price <= limit, "CTP buy exceeds limit"),
+                    CtpOrderSide::Sell => ensure!(self.price >= limit, "CTP sell below limit"),
+                }
+            }
+            Some(nautilus_model::enums::OrderType::Market) => ensure!(order.price.is_none(),
+                "CTP unprotected market has unexpected limit price"),
+            _ => anyhow::bail!("Unsupported CTP order type"),
         }
         let accepted = event_time(&order.insert_date, &order.insert_time)?;
         ensure!(accepted <= self.at, "CTP trade timestamp outside native order/observation");
@@ -286,7 +293,7 @@ pub(super) fn check_native_order_terms(row: &OrderSnapshot, prior: &OrderSnapsho
         && row.instrument == prior.instrument && row.trading_day == prior.trading_day
         && row.system_id == prior.system_id && row.side == prior.side && row.offset == prior.offset
         && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
-        && row.limit_time_in_force == prior.limit_time_in_force
+        && row.order_type == prior.order_type && row.time_in_force == prior.time_in_force
         && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
     Ok(())
 }

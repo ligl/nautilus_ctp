@@ -13,7 +13,7 @@ pub(crate) use md::{MdEvent, MdRecoveryAction, MdSession};
 pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
 pub(crate) use trader::{
     AccountSnapshot, CommandAttempt, ExecutionCoverage, InstrumentDefinition, InvestorRow,
-    NativeLimitOrder, Offset, OrderSide as CtpOrderSide, OrderSnapshot, OrderState,
+    NativeOrder, Offset, OrderSide as CtpOrderSide, OrderSnapshot, OrderState,
     LocalOrderIdentity, PositionBucket, PositionSide as CtpPositionSide, CommissionRateObservations,
     ReplyEvidence, TradeSnapshot, TraderSessionEvidence, TraderPrivateEvent, TraderSession,
     ReportBatch, ReportQuery, ReportRows, PositionSnapshot,

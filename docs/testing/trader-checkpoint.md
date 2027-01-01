@@ -2,6 +2,24 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E3.2a：即时市价单结构和报告（待验收）
+
+基线 `157d05a193af6f145f77d4566dce9798c62920e7`。以锁定 [MarketOrder](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/model/src/orders/market.rs)、[OrderContext](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/execution/context.rs) 与标准 ExecutionClient/ExecutionEngine 为目标：Market 初始化价格 None，模型虽有 protection_price，但它由后续 OrderUpdated 设置，不作为该标准提交初始化字段。本次只实现已有明确 wire 证据的原生无保护即时市价结构、报告和恢复，保持原生发送拒绝，无上游修改。
+
+| 交易所 | 当前结构适配与剩余边界 |
+| --- | --- |
+| DCE | AnyPrice/IOC/AV 或 CV；DCE 的普通市价剩余可转限价，不等同即时 Market，不适配普通市价。 |
+| CZCE | AnyPrice/IOC/AV；不推断期货 FOK 支持，不将 GFD 冒充 IOC。 |
+| SHFE / INE | 2026-07-06 起支持新市价指令，必须给出交易所保护价；未附加即时属性还可能转限价。不得将任意涨跌停价用作保护价。需要标准命令可持久化的保护价来源、当日价格界限证据、原生 6.7.13 回报与数量约束实证。 |
+| CFFEX | 现有一档/五档市价属于深度限定选择，需明确调用者选择和当前协议/品种证据，不能隐式扩大或缩小普通 Market 的成交范围。 |
+| GFEX | 交易管理办法有市价及 FAK/FOK 语义；当前未取得足够的精确 CTP 6.7.13 编码及回报证据，不外推 DCE 编码。 |
+
+证据：[CTP 客户端开发指南 §4.7.3](https://www.eastmoneyfutures.com/software/9809db08-c8cb-4cc4-b631-8a16f0c2dfb9/0f757a06-10a5-48c2-817e-362b42202b51/f3ec4355-a448-45d7-bd51-3124d046092a/CTPcdg_ch.pdf)、[CTP 市场指令对照](https://forum.shinnytech.com/blog/ctp-insert-order-field/)、[上期所交易指令问答](https://np-newsimg.dfcfw.com/download/A2_cms_f_20260618184034207692?abc12.pdf=&direct=1)、[上期所上线说明](https://edu.shfe.com.cn/IndustrialService/DeepPlowProgram/lists/800.html)、[广期所交易管理办法转载](https://www.hongtaqh.com/tzzjy/zcfg/zlgz/202511/20251117_11203.html)。历史协议材料仅用于明确的结构翻译，不是当前柜台准入证明。
+
+新增待验收：六市场、四种 TIF、双方向及开/平的正负 wire 矩阵；使用实际 Core MarketOrder 初始化、无价恢复、独立 ReduceOnly 结构、外部 Market 报告及成交与原有 Limit 价格边界冲突，拒绝非零占位、转限价和未支持组合。活动冻结仍保持已验 Limit 范围、实际 Market 发送保持关闭。下一阶段先研究 SHFE/INE 保护价的标准可持久化来源与当前 6.7.13 原生证据，不能用无价命令自动覆盖风险选择。
+
+实际执行：静态 diff 检查、已核对的 6.7.13 SDK C++ 常量断言、原生 trader fixture 编译及 Python 驱动语法检查通过。当前环境无 Rust/Cargo，Rust 编译/单测、LiveNode、完整离线回归及严格 Clippy 均 **DEFERRED**；Market 未被发送，未连接真实/模拟交易前置。
+
 ## E3.1：标准 Limit IOC/FOK（待验收）
 
 基线 `d4f5e8b37ceba8f1a1fee1111d71af5183fa7f2a`。独立 Day/IOC/FOK 限价单有效期贯穿标准命令、原生编码、订单及成交报告、恢复身份和物理库存冻结；列表仍仅 Day。对即时单缺失 CancelTime 的已接受终态采用已有观察截止时间，不虚构交易所时刻。Market、GTC、上游依赖、隔离发送范围和正式发送门禁不变。

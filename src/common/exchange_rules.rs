@@ -18,6 +18,15 @@ pub(crate) fn supports_limit_time_in_force(value: TimeInForce) -> bool {
     matches!(value, TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
 }
 
+/// Unprotected single-leg futures Market with an explicit immediate TIF.
+/// Do not translate day/market-to-limit, protected or depth-limited orders.
+/// CTP wire evidence is not venue admission evidence.
+pub(crate) fn supports_market_time_in_force(exchange: CtpExchange, value: TimeInForce) -> bool {
+    matches!((exchange, value),
+        (CtpExchange::Dce, TimeInForce::Ioc | TimeInForce::Fok)
+        | (CtpExchange::Czce, TimeInForce::Ioc))
+}
+
 fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
     value.map(|amount| amount.to_string()).serialize(serializer)
 }
