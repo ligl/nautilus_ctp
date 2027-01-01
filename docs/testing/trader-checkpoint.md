@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：订单语义与 md-store 分支合并验收
+
+合并父提交为本地 `7e8c2f7e1be712b55c3fe8a5d3e0a77b3876a3c3` 与远端 `3d832614371aebdcceb480b0bef7ae6b4e0568d5`，唯一文档冲突保留双方完整验证记录。合并工作树未更改依赖或发送门禁，实际严格离线复验如下。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| 默认及 `--features md-store,high-precision` 的 `cargo test --locked --offline --lib execution::` | 各 110 PASS、12 原定忽略 |
+| `cargo test --locked --offline --features md-store --lib md_store::` 及 `--features md-store,high-precision` 同专项 | 各 13 PASS，含新增有界游标的六项测试 |
+| `cargo test --locked --offline -p ctp-md-store` | 10 PASS、2 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+| 默认、md-store、md-store 高精度及独立 history 测试二进制动态链接检查 | 未链接 CTP 厂商库，离线专项读取成功 |
+
+本次未重跑根全量测试或连接实际交易前置；长区间 Release 性能仍 DEFERRED。
+
 ## 2027-01-01：六市场 Hedging / Netting 生命周期
 
 基线 `96c08ed`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按实际 Core OMS 与仓位关联选择原生单腿 Open/Close 意图，允许反向非 ReduceOnly 完整减仓、已关闭仓位重开。Netting 从 Core Cache 的唯一策略/合约仓位确认目标，拒绝跨零仓、冻结重叠和无法唯一归属的订单。标准报告保留已确认本地订单原始 ReduceOnly，实际原生 offset 独立用于费用、成交、恢复和 gross 覆盖。未引入经济账本或更改 Core。
@@ -33,6 +47,19 @@
 | 严格 workspace 全目标、全 feature Clippy | EXIT_0 |
 
 首次新增无行情拒绝场景的断言使用自然语言查找原因而失败，Core 实际已返回 `MARKET_PRICE_UNAVAILABLE` 且无 native send；改为精确比较锁定版 `OrderDeniedReason::MarketPriceUnavailable` 后专项通过。列表拒绝、部分/空成交、真实 Core 仓位和费用、重复回报、独立身份及原生调用计数均保留强断言。本批使用 `RUSTFLAGS=-D warnings`，不重复根全量回归。MarketToLimit、SHFE/INE 原生保护价、CZCE/CFFEX FOK 与联动列表仍 DEFERRED/BLOCKED；生产实际资金、保证金、柜台准入及发送门禁未开放。详见[六市场运行契约](../architecture/ctp-refactoring-implementation.md#六市场订单语义复审2027-01-01)。
+
+## 2027-01-01：md-store 长区间有界历史读接口
+
+以 Adapter main `5d7bd7cb193e198364f9962915aa8331860ec958` 为基线，Nautilus 0.72.0 / `02c03cc` 与官方 SDK 绑定及 Cargo.lock 保持不变。新增 `Store::bar_batches`、`Store::ctp_bar_batches`、`Store::snapshot_batches`，按照 canonical 本地分区一次扫描，用 Arrow 批解码与临时有序归并保留旧读取的时间、精度、可用性及重复语义；完整扫描及检查期间持有共享 publication 读取锁。旧向量读取及客户端 API 不变，未改变采集、交易执行或日历路径。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| 在升级到同一 Nautilus revision 的 Capitus 依赖图以本 Adapter 路径检查（`cargo check`） | Adapter crate 通过类型检查，随后进入 Data/Strategy/Prism；Capitus 的其他测试编译问题不计为本接口通过 |
+| 从实际新增实现提取的独立 Rust 排序核心专项（逆序 2,001 行、多层归并、重复窗口拒绝、原始重数、临时输出截断） | 2/2 PASS；不是 Adapter 完整 cargo test |
+| Adapter 原生 Parquet 三项专项（迟发布窗口和标准投影、跨文件重复及可见性、相同接收时刻快照），文件遍历/游标锁释放 | 新增可运行断言，DEFERRED：避免与 Capitus 集中升级重复冷编；需后续实际执行 |
+| 默认/高精度独立 Adapter 完整测试、实际柜台接入及长区间性能 | DEFERRED；未宣称通过 |
+
+独立 Adapter `cargo check --locked --offline --features md-store --lib` 在依赖下载后因独立 lock 的 registry 版本不同触发冷编，主动停止以免阻塞 Capitus 测试，未计入通过。本批仅更改离线历史读接口，不改变生产准入；接口说明见 [存储契约](../design/ctp-md-store.md#无-sdk-历史读取与计划窗口)。
 
 ## 2027-01-01：Nautilus 0.72.0 / 02c03cc 升级
 

@@ -32,7 +32,7 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 独立 [`ctp-md-store` 工具](tools/ctp-md-store/README.md)负责有界录制、Tick 对账与聚合入库。策略宿主也可启用受控随录；回测和实时预热读取同一 Catalog。第三方 Tick 补齐需要可核验的原生锚点及事实，结算最终性不由盘中收线推断。
 
-仅做历史研究的 Rust 消费者启用 `features = ["md-store"]`，读取 `Store::bars` / `Store::ctp_bars`，用 `history_source::bar_window_ends` 核对计划窗口。依赖始终编译官方 CTP 绑定；这些离线接口不加载 SDK 动态库、不连接柜台。读取成功不等于交易窗口完整。详见[存储契约](docs/design/ctp-md-store.md#4-live-预热和-backtest)。
+仅做历史研究的 Rust 消费者启用 `features = ["md-store"]`，短区间可读取 `Store::bars` / `Store::ctp_bars`，长区间采用有界 `Store::bar_batches` / `Store::ctp_bar_batches`；原始快照使用 `Store::snapshot_batches`。用 `history_source::bar_window_ends` 核对计划窗口。依赖始终编译官方 CTP 绑定；这些离线接口不加载 SDK 动态库、不连接柜台。读取成功不等于交易窗口完整。详见[存储契约](docs/design/ctp-md-store.md#4-live-预热和-backtest)。
 
 ### Trader / Execution
 
