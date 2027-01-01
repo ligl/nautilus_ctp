@@ -27,6 +27,13 @@ pub(crate) fn supports_market_time_in_force(exchange: CtpExchange, value: TimeIn
         | (CtpExchange::Czce, TimeInForce::Ioc))
 }
 
+/// Protected single-leg futures market intent. This is an exchange-domain
+/// shape, not an assertion that current CTP wire or reporting is verified.
+pub(crate) fn supports_protected_market_time_in_force(exchange: CtpExchange, value: TimeInForce) -> bool {
+    matches!(exchange, CtpExchange::Shfe | CtpExchange::Ine)
+        && matches!(value, TimeInForce::Ioc | TimeInForce::Fok)
+}
+
 fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
     value.map(|amount| amount.to_string()).serialize(serializer)
 }

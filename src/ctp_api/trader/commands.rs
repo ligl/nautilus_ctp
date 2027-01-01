@@ -669,6 +669,32 @@ mod tests {
     }
 
     #[test]
+    fn protected_market_native_rows_remain_unclassified_without_protocol_evidence() {
+        use super::super::snapshot::OrderSnapshot;
+        for exchange in ["SHFE", "INE"] {
+            for volume in [THOST_FTDC_VC_AV, THOST_FTDC_VC_CV] {
+                let mut row = CThostFtdcOrderField {
+                    OrderPriceType: THOST_FTDC_OPT_AnyPrice as i8,
+                    TimeCondition: THOST_FTDC_TC_IOC as i8,
+                    VolumeCondition: volume as i8,
+                    ContingentCondition: THOST_FTDC_CC_Immediately as i8,
+                    ForceCloseReason: THOST_FTDC_FCC_NotForceClose as i8,
+                    LimitPrice: 3100.0,
+                    ..Default::default()
+                };
+                put(&mut row.ExchangeID, exchange, "ExchangeID").unwrap();
+                row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation as i8;
+                let snapshot = OrderSnapshot::from(&row);
+                assert_eq!(snapshot.order_type, None);
+                assert_eq!(snapshot.time_in_force, None);
+                // Keep the observed raw value, but never reinterpret it as
+                // either a confirmed limit or a verified protection price.
+                assert_eq!(snapshot.price, Some(Decimal::from(3100)));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_wire_values_are_rejected_before_any_send() {
         let local = local();
         let mut order = OrderRequest { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,

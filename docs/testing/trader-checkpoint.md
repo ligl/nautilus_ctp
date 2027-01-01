@@ -2,6 +2,16 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E3.2b：保护价意图与恢复（待验收）
+
+基线 `43cdc33b2510d1a225a9b36bbd59737b27fd1ce4`。仅实现 SHFE/INE 独立 Market IOC/FOK 的可持久化原始保护价意图：标准 MarketOrder tags 中明确 `ctp.protection_price=3100`（示例价格，不是默认值），原生限价字段仍为空。严格拒绝缺失、重复、非正数、非法小数、非最小变动价位、其他市场/订单类型，以及 Market 初始化 price 冒充保护价；保留既有 ctp.offset 和未知 ctp.* 拒绝规则。恢复重读原始初始化标签、匹配 Core tags 和后续所有保护价更新见证，不使用当前行情重选。原始意图可解析不等同 native_order 可转换；发送、活动恢复和保护价报告仍拒绝，不修改依赖及其他市场。
+
+**锁定 Core 证据：** [MarketOrder](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/model/src/orders/market.rs#L551-L582) 的 TryFrom 初始化不使用 event.price 构建保护价，而 [OrderUpdated](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/model/src/events/order/updated.rs) 有独立 protection_price；[OrderInitialized](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/model/src/events/order/initialized.rs) 有持久化 tags。[外部报告物化](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/execution/manager.rs#L5868-L5922) 通过 report.price 初始化，标准 OrderStatusReport 没有独立 protection_price；不能用同名 price 或合成标签隐式恢复外部保护价。已知本地订单的后续真实原生保护价应经标准 OrderUpdated 表达；不能在原生证据之前提前生成。无上游修改或影子订单账本。
+
+**交易所与 SDK 边界：** [上期所交易指令问答](https://np-newsimg.dfcfw.com/download/A2_cms_f_20260618184034207692?abc12.pdf=&direct=1) 确认保护价必须在当日价格界限内、位于价格网格，IOC/FOK 终止剩余而普通市价可转限价；期货一般市价最大 60 手，品种/合约可调整，不作为固定通用常量。原厂 6.7.13 头文件有 OrderPriceType、LimitPrice 和行情 Upper/LowerLimitPrice；仅字段存在不证明保护价实际填充、回报/查询保持或变更规则。[交易所 API 2.0 文档](https://www.shfe.com.cn/services/technology/technical_download/202509/P020250912633421697476.pdf) 与 CTP 柜台 API 不是同一接口；[社区 issue](https://github.com/vnpy/vnpy/issues/3825) 提供 AnyPrice + LimitPrice 线索但不是原厂 6.7.13 已验报单/回报。当前 CtpTick 保留上下限观测，Execution 尚无同合约、同交易日、可证明新鲜度的原生价格界限消费契约；不能用 Core FuturesContract 的静态 min/max 替代动态涨跌停，也不能用过期快照或涨跌停价填充原始保护意图。
+
+待验收：双市场、双方向、IOC/FOK 的真实 Core MarketOrder 初始化与事件重放恢复；精确价格格点和同 tag 更新/冲突检测、无标签及非法组合拒绝、ReduceOnly 日期桶结构、原生转换和非零 AnyPrice 回报明确拒绝。下一步须补充原厂 6.7.13 控制环境中有效保护价、越界/非网格、数量不同边界、终态和查询一致性证据（联网/报撤须另行授权），并建立可证实时价格界限消费及外部标准对账方案。当前实际执行静态 diff 检查、原有 SDK 常量断言与 C++ trader fixture 编译、Python 驱动语法检查通过；环境无 Rust/Cargo，Rust 编译、单测、LiveNode、全量离线回归及 Clippy 均 **DEFERRED**。未连接真实/模拟交易前置。
+
 ## E3.2a：即时市价单结构和报告（待验收）
 
 基线 `157d05a193af6f145f77d4566dce9798c62920e7`。以锁定 [MarketOrder](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/model/src/orders/market.rs)、[OrderContext](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/execution/context.rs) 与标准 ExecutionClient/ExecutionEngine 为目标：Market 初始化价格 None，模型虽有 protection_price，但它由后续 OrderUpdated 设置，不作为该标准提交初始化字段。本次只实现已有明确 wire 证据的原生无保护即时市价结构、报告和恢复，保持原生发送拒绝，无上游修改。
