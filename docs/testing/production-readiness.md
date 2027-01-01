@@ -15,7 +15,7 @@
 
 ## Nautilus 0.72.0 升级复验（2027-01-01，02c03cc）
 
-升级提交 `5d7bd7cb193e198364f9962915aa8331860ec958` 的完整离线回归 EXIT_0，默认/高精度及可选存储、独立 md-store、六市场隔离 Limit 及 Core 标准恢复通过。新版 Core 同 Venue 混合合约 OrderList 与 Netting 多报告比较需分别审查；MarketToLimit 纯价格漂移恢复及原生未确认提交身份缺口保留。实际目标柜台、生产经济事实与发送授权仍 BLOCKED / DEFERRED。详见[本次验收](trader-checkpoint.md#2027-01-01nautilus-0720--02c03cc-升级)。
+升级提交 `5d7bd7cb193e198364f9962915aa8331860ec958` 的完整离线回归 EXIT_0，默认/高精度及可选存储、独立 md-store、六市场隔离 Limit 及 Core 标准恢复通过。同 Venue 混合合约独立 OrderList、六市场 Netting/Hedging 单方向生命周期与已确认工作单恢复已获隔离证据；Netting 双向多报告启动比较待专项审查；MarketToLimit 纯价格漂移恢复及原生未确认提交身份缺口保留。实际目标柜台、生产经济事实与发送授权仍 BLOCKED / DEFERRED。详见[本次验收](trader-checkpoint.md#2027-01-01nautilus-0720--02c03cc-升级)。
 
 ## Execution 生产就绪复审（2026-12-26，Nautilus a9acb694）
 

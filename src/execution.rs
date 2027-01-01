@@ -800,7 +800,7 @@ impl ExecutionClient for CtpExecutionClient {
                     response: None, command_id: command.command_id })?;
             return Ok(());
         }
-        let (definition, venue, trading_day, context, expected_depth) = {
+        let (definition, venue, trading_day, context, expected_depth, expected_offset) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (instrument, venue, day) =
                 reports::resolve_query_identity(&cache, self.client_id, self.account_id(), &query)?;
@@ -809,13 +809,14 @@ impl ExecutionClient for CtpExecutionClient {
                 "CTP order query strategy or trader mismatch");
             (native_facts::contract(&cache, instrument)?.clone(), venue, day,
                 nautilus_live::execution::context::OrderContext::from(&*order),
-                reports::expected_market_depth(&cache, venue)?)
+                reports::expected_market_depth(&cache, venue)?,
+                commands::recovered_offset_constraint(&cache, &order)?)
         };
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(generation != 0 && self.is_connected(), "CTP order query requires a connected session");
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::QueryOrder {
-                generation, definition, venue, trading_day, context, expected_depth, command_id: command.command_id,
+                generation, definition, venue, trading_day, context, expected_depth, expected_offset, command_id: command.command_id,
             })?;
         Ok(())
     }

@@ -2,6 +2,22 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：六市场 Hedging / Netting 生命周期
+
+基线 `96c08ed`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按实际 Core OMS 与仓位关联选择原生单腿 Open/Close 意图，允许反向非 ReduceOnly 完整减仓、已关闭仓位重开。Netting 从 Core Cache 的唯一策略/合约仓位确认目标，拒绝跨零仓、冻结重叠和无法唯一归属的订单。标准报告保留已确认本地订单原始 ReduceOnly，实际原生 offset 独立用于费用、成交、恢复和 gross 覆盖。未引入经济账本或更改 Core。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --position-lifecycle` | 24 PASS、EXIT_0，六市场各有 Hedging、Netting 的完整生命周期及已确认工作单恢复各一例。 |
+| `run-native-command-fixture.py --working-recovery` | 7 PASS、EXIT_0，既有工作单、恢复成交、offset 冲突、跨日观察及物理刷新。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 110 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --lib close::` | 12 PASS、0 失败 |
+| `cargo test --locked --offline --lib common::exchange_rules::` | 13 PASS、0 失败 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 110 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标、全 feature Clippy | EXIT_0 |
+
+首次 Netting 夹具在实际成交成功后错误地要求独立订单仓位索引；锁定 Core 更新可仅在订单事件中保留 PositionId，改为检查实际订单身份并检查存在的索引，Hedging 的原有索引强断言不变。旧 offset 冲突用例首先暴露报告与柜台命令准入被混淆；已恢复标准状态报告的可读性，原生精确 offset 与成交校验继续适用。新增单测核对平仓报告原始非 ReduceOnly 标记、实际成交对 gross 的影响和空仓未决反向开仓拒绝。Rust 均使用 `RUSTFLAGS=-D warnings`；本批未重复根全量回归。跨零仓、Netting 跨策略双向启动、实际柜台生产发送仍按各自 DEFERRED/BLOCKED 范围处理。
+
 ## 2027-01-01：已证即时 Market 与独立 OrderList
 
 基线 `f6cff35687bd7d7c66923fa4a98951cbce9c8dc4`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 和官方 CTP 6.7.13。已有 AnyPrice/BestPrice/FiveLevelPrice 原生转换与报告经相同订单执行机制进入隔离发送路径。市场开仓手续费准入验证当日已绑定的非负两项费率，无需构造虚假委托价；实际价和量来自原生成交。根据原生类型分别比较观察到的 Limit/Market 数量边界。独立列表复用单订单预检和实际成员身份，累计减仓不得超过已知逻辑可平量；同 Venue 跨合约共享 PositionId 拒绝。无原子报单承诺、隐式拆单、重复发送或 Core 修改。

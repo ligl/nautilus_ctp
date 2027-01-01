@@ -19,7 +19,7 @@ use crate::{common::enums::split_future_id, ctp_api::{
 }};
 use super::{native_order_report, now};
 use super::super::{commission::{self, CommissionObservation}, inventory::PhysicalAvailability,
-    native_facts::{self, order_id}, routing::{ExecutionRoutes, TradeCoverage}};
+    native_facts::{self, order_id}, reports, routing::{ExecutionRoutes, TradeCoverage}};
 
 const MAX_TRADES_PER_ORDER: usize = 4096;
 
@@ -202,6 +202,7 @@ impl Tracked {
         if self.acceptance_report_pending {
             let (_, observation) = self.venue.as_ref().context("Missing query-proven venue selector")?;
             let mut report = native_order_report(observation.order(), emitter.account_id(), observed, &self.instrument, self.canceled)?;
+            reports::project_known_order_terms(&self.context, &mut report)?;
             report.client_order_id = Some(self.context.identity.client_order_id);
             emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
             self.acceptance_report_pending = false;

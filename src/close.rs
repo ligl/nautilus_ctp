@@ -248,8 +248,8 @@ pub fn plan_position_close(
     priority: Option<ClosePriority>,
 ) -> Result<Vec<(Offset, Quantity)>> {
     let position = cache.position(&position_id).context("Missing Core close position")?;
-    ensure!(cache.resolve_oms_type_with_fallback(position.strategy_id, || OmsType::Hedging)
-        == OmsType::Hedging, "CTP close plan requires Hedging OMS");
+    ensure!(matches!(cache.oms_type(&position.id), Some(OmsType::Hedging | OmsType::Netting)),
+        "CTP close plan requires a known Core OMS");
     let logical = logical_close_available(cache, &position, None)?;
     ensure!(logical.fract().is_zero(), "CTP logical close availability must be whole lots");
     let logical = Quantity::from_decimal_dp(logical, 0)?;
@@ -281,7 +281,12 @@ pub(crate) fn logical_close_available(cache: &Cache, position: &Position,
     excluding: Option<ClientOrderId>) -> Result<Decimal> {
     ensure!(position.is_open(), "CTP close requires an open logical position");
     let mut available = position.quantity.as_decimal();
-    for order in cache.orders_for_position(&position.id) {
+    let orders = if cache.oms_type(&position.id) == Some(OmsType::Netting) {
+        cache.orders_refs(None, Some(&position.instrument_id), Some(&position.strategy_id), None, None)
+    } else {
+        cache.orders_for_position(&position.id)
+    };
+    for order in orders {
         let id = order.client_order_id();
         if Some(id) == excluding || order.is_closed()
             || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
@@ -291,7 +296,8 @@ pub(crate) fn logical_close_available(cache: &Cache, position: &Position,
             && order.trader_id() == position.trader_id
             && order.strategy_id() == position.strategy_id
             && order.account_id().is_none_or(|account| account == position.account_id)
-            && order.position_id().is_none_or(|id| id == position.id),
+            && order.position_id().is_none_or(|id| id == position.id)
+            && cache.position_id(&id).is_none_or(|id| *id == position.id),
             "CTP logical close order scope mismatch");
         let reduces = matches!((position.side, order.order_side()),
             (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy));
@@ -299,7 +305,6 @@ pub(crate) fn logical_close_available(cache: &Cache, position: &Position,
             ensure!(!order.is_reduce_only(), "CTP linked reduce-only order has incompatible direction");
             continue;
         }
-        ensure!(order.is_reduce_only(), "CTP linked opposing order is not reduce-only");
         available = available.checked_sub(order.leaves_qty().as_decimal())
             .context("CTP logical close quantity overflow")?;
     }

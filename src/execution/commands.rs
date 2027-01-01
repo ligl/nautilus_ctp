@@ -241,16 +241,140 @@ pub(super) fn order_terms_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>)
     Ok((offset, protection, depth))
 }
 
-/// The CTP client declares Hedging. Core strategy overrides still take
-/// precedence; netting orders cannot be translated to CTP offsets by this
-/// single-position contract. The fallback is the actual client OMS, not
-/// a guessed position direction or a separate adapter OMS.
-fn validate_command_oms(cache: &Cache, strategy: StrategyId) -> Result<()> {
-    ensure!(
-        cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging) == OmsType::Hedging,
-        "CTP command requires Hedging OMS"
-    );
-    Ok(())
+/// Core strategy overrides take precedence over the client's Hedging setting.
+fn command_oms(cache: &Cache, strategy: StrategyId) -> Result<OmsType> {
+    let oms = cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging);
+    ensure!(matches!(oms, OmsType::Hedging | OmsType::Netting), "CTP command requires a known Core OMS");
+    Ok(oms)
+}
+
+fn netting_position(cache: &Cache, init: &OrderInitialized, account: AccountId) -> Result<Option<PositionId>> {
+    let positions = cache.positions_refs(None, Some(&init.instrument_id), Some(&init.strategy_id), None, None);
+    ensure!(positions.len() <= 1, "CTP Core netting position is ambiguous");
+    let Some(position) = positions.first() else { return Ok(None); };
+    ensure!(position.account_id == account && position.trader_id == init.trader_id
+        && cache.oms_type(&position.id) == Some(OmsType::Netting), "CTP Core netting position scope mismatch");
+    Ok(Some(position.id))
+}
+
+fn outstanding(cache: &Cache, order: &impl Order) -> bool {
+    !order.is_closed() && (order.is_open() || order.is_inflight()
+        || cache.is_order_dispatched(&order.client_order_id()))
+}
+
+fn logical_intent(cache: &Cache, command: &SubmitOrder, account: AccountId) -> Result<(Option<PositionId>, bool)> {
+    let init = &command.order_init;
+    let oms = command_oms(cache, init.strategy_id)?;
+    let mut target = command.position_id;
+    if oms == OmsType::Netting {
+        let existing = netting_position(cache, init, account)?;
+        ensure!(target.is_none() || existing.is_none() || target == existing,
+            "CTP supplied netting position conflicts with Core position");
+        target = target.or(existing);
+    }
+    let position = target.and_then(|id| cache.position(&id));
+    if let Some(position) = &position {
+        ensure!(position.account_id == account && position.trader_id == init.trader_id
+            && position.strategy_id == init.strategy_id && position.instrument_id == init.instrument_id
+            && cache.oms_type(&position.id) == Some(oms) && !position.is_settled(),
+            "CTP logical position scope or OMS mismatch");
+        if position.is_open() {
+            let closes = position.is_opposite_side(init.order_side);
+            ensure!(!init.reduce_only || closes, "CTP reduce-only order cannot open or increase a position");
+            return Ok((target, closes));
+        }
+    }
+    ensure!(!init.reduce_only, "CTP reduce-only order requires an open logical position");
+    // A closed or absent logical position cannot absorb outstanding opposing
+    // executions safely. Core owns the pending orders, including dispatch.
+    let pending = if oms == OmsType::Netting {
+        cache.orders_refs(None, Some(&init.instrument_id), Some(&init.strategy_id), None, None)
+    } else if let Some(id) = target {
+        cache.orders_for_position(&id)
+    } else {
+        Vec::new()
+    };
+    for order in pending {
+        if order.client_order_id() == init.client_order_id || !outstanding(cache, &*order) { continue; }
+        ensure!(position.is_none() && order.order_side() == init.order_side && !order.is_reduce_only()
+            && order.account_id().is_none_or(|id| id == account)
+            && order.trader_id() == init.trader_id && order.strategy_id() == init.strategy_id
+            && order.instrument_id() == init.instrument_id
+            && cache.client_id(&order.client_order_id()) == cache.client_id(&init.client_order_id)
+            && order_terms_from_tags(order.tags().into_iter().flatten().map(|tag| tag.as_str()))?.0
+                .is_none_or(|offset| offset == Offset::Open),
+            "CTP pending logical orders conflict with opening a flat position");
+    }
+    Ok((target, false))
+}
+
+/// Constraints from retained original Core terms, never today's position
+/// direction or a synthetic offset stored against the order.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NativeOffsetConstraint {
+    Exact(Offset),
+    Close,
+    Either,
+}
+
+impl NativeOffsetConstraint {
+    pub(super) fn accepts(self, offset: Offset) -> bool {
+        match self {
+            Self::Exact(expected) => offset == expected,
+            Self::Close => offset != Offset::Open,
+            Self::Either => true,
+        }
+    }
+
+    /// Standard status reports have no close date-bucket field. Exact
+    /// bucket conflicts remain inputs to native admission and fill checks.
+    pub(super) fn accepts_report(self, offset: Offset) -> bool {
+        self.accepts(offset) || (offset != Offset::Open && !self.accepts(Offset::Open))
+    }
+
+    fn exact(self) -> Option<Offset> {
+        match self { Self::Exact(offset) => Some(offset), _ => None }
+    }
+}
+
+pub(super) fn recovered_offset_constraint(cache: &Cache, order: &nautilus_model::orders::OrderAny) -> Result<NativeOffsetConstraint> {
+    let events = order.events();
+    let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
+        bail!("Missing CTP Core initialization");
+    };
+    let (mut expected, _, _) = order_terms_from_tags(init.tags.iter().flatten().map(|tag| tag.as_str()))?;
+    for event in events {
+        if let OrderEventAny::Filled(fill) = event
+            && let Some(value) = fill.info.as_ref().and_then(|info| info.iter()
+                .find(|(key, _)| key.as_str() == "ctp.offset").map(|(_, value)| value.as_str()))
+        {
+            let actual = match value {
+                "Open" => Offset::Open,
+                "Close" => Offset::Close,
+                "CloseToday" => Offset::CloseToday,
+                "CloseYesterday" => Offset::CloseYesterday,
+                _ => bail!("Invalid retained CTP fill offset"),
+            };
+            ensure!(expected.is_none_or(|offset| offset == actual), "CTP retained native offset conflict");
+            expected = Some(actual);
+        }
+    }
+    let constraint = if init.reduce_only {
+        NativeOffsetConstraint::Close
+    } else if init.reconciliation
+        || (cache.position_id(&order.client_order_id()).is_none()
+            && command_oms(cache, init.strategy_id)? != OmsType::Netting)
+    {
+        NativeOffsetConstraint::Exact(Offset::Open)
+    } else {
+        NativeOffsetConstraint::Either
+    };
+    if let Some(offset) = expected {
+        ensure!(constraint.accepts(offset), "CTP original native offset contradicts Core order terms");
+        Ok(NativeOffsetConstraint::Exact(offset))
+    } else {
+        Ok(constraint)
+    }
 }
 
 impl SubmitIntent {
@@ -261,7 +385,9 @@ impl SubmitIntent {
         exchanges: &[CtpExchange],
         instrument: &InstrumentAny,
         list_id: Option<OrderListId>,
+        placement: (Option<PositionId>, bool),
     ) -> Result<Self> {
+        let (position_id, closes) = placement;
         let init = &command.order_init;
         ensure!(init.order_list_id == list_id, "CTP order list membership mismatch");
         ensure!(
@@ -274,7 +400,7 @@ impl SubmitIntent {
         );
         ensure!(command.exec_algorithm_id.is_none() && command.params.is_none(),
             "Unsupported CTP command attributes");
-        Self::from_initialization(init, command.position_id, exchanges, instrument, true)
+        Self::from_native_intent(init, position_id, exchanges, instrument, true, closes)
     }
 
     /// Recover original command attributes from a retained Core order.
@@ -288,6 +414,7 @@ impl SubmitIntent {
         client: ClientId,
         account: AccountId,
         exchanges: &[CtpExchange],
+        native_offset: Option<Offset>,
     ) -> Result<Self> {
         let order = cache.order(&client_order_id).context("Missing CTP Core order")?;
         ensure!(
@@ -296,7 +423,7 @@ impl SubmitIntent {
                 && !order.strategy_id().is_external(),
             "CTP recovered Core identity or route mismatch"
         );
-        validate_command_oms(cache, order.strategy_id())?;
+        let oms = command_oms(cache, order.strategy_id())?;
         match order.status() {
             OrderStatus::Submitted =>
                 ensure!(order.venue_order_id().is_none() && cache.venue_order_id(&client_order_id).is_none()
@@ -320,9 +447,14 @@ impl SubmitIntent {
             && init.order_type == order.order_type() && init.tags.as_deref() == order.tags()
             && init.time_in_force == order.time_in_force() && init.reduce_only == order.is_reduce_only(),
             "CTP recovered Core attributes differ from initialization");
-        let position_id = cache.position_id(&client_order_id).copied();
-        ensure!(order.position_id().is_none_or(|id| Some(id) == position_id),
+        let indexed_position = cache.position_id(&client_order_id).copied();
+        let order_position = order.position_id();
+        ensure!(indexed_position.zip(order_position).is_none_or(|(indexed, actual)| indexed == actual)
+            && (oms == OmsType::Netting || order_position.is_none_or(|id| Some(id) == indexed_position)),
             "CTP recovered Core position index mismatch");
+        // The Core NETTING update path can retain PositionId on the order
+        // without a separate order-to-position index entry.
+        let position_id = indexed_position.or(order_position);
         // An opening order may acquire a Core position after its first fill.
         // That is not an original close target or a persisted command attribute.
         if !init.reduce_only && order.filled_qty().as_decimal() > Decimal::ZERO {
@@ -330,7 +462,22 @@ impl SubmitIntent {
                 "CTP recovered opening order position assignment mismatch");
         }
         let instrument = cache.instrument(&init.instrument_id).context("Missing CTP Core contract")?;
-        let intent = Self::from_initialization(init, if init.reduce_only || order.filled_qty().is_zero() { position_id } else { None }, exchanges, instrument, false)?;
+        let expected = recovered_offset_constraint(cache, &order)?;
+        if let Some(offset) = native_offset {
+            ensure!(expected.accepts(offset), "CTP recovered native offset conflicts with original Core facts");
+        }
+        let selected = native_offset.or(expected.exact());
+        let closes = selected.map_or(init.reduce_only, |offset| offset != Offset::Open);
+        let target = if closes || order.filled_qty().is_zero() {
+            if position_id.is_none() && oms == OmsType::Netting {
+                netting_position(cache, init, account)?
+            } else { position_id }
+        } else { None };
+        let mut intent = Self::from_native_intent(init, target, exchanges, instrument, false, closes)?;
+        if let Some(offset) = selected {
+            ensure!(intent.matches_native_offset(offset), "CTP recovered native offset conflicts with intent");
+            intent.offset = Some(offset);
+        }
         if let Some(protection) = intent.protection_price {
             // MarketOrder.price() reflects the later OrderUpdated protection
             // field, not the original OrderInitialized.price. Do not derive
@@ -349,6 +496,7 @@ impl SubmitIntent {
         Ok(intent)
     }
 
+    #[cfg(test)]
     fn from_initialization(
         init: &OrderInitialized,
         position_id: Option<PositionId>,
@@ -356,6 +504,18 @@ impl SubmitIntent {
         instrument: &InstrumentAny,
         check_current_quantity_limits: bool,
     ) -> Result<Self> {
+        Self::from_native_intent(init, position_id, exchanges, instrument, check_current_quantity_limits, init.reduce_only)
+    }
+
+    fn from_native_intent(
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+        exchanges: &[CtpExchange],
+        instrument: &InstrumentAny,
+        check_current_quantity_limits: bool,
+        closes: bool,
+    ) -> Result<Self> {
+        ensure!(!init.reduce_only || closes, "CTP reduce-only order cannot open");
         let InstrumentAny::FuturesContract(contract) = instrument else {
             bail!("CTP command requires a futures contract");
         };
@@ -388,7 +548,7 @@ impl SubmitIntent {
             "Unsupported CTP command attributes"
         );
         let offset = ExchangeRules::new(exchange).resolve_order_offset(
-            init.reduce_only,
+            closes,
             explicit_offset,
         )?;
         let quantity = init.quantity.as_decimal();
@@ -524,9 +684,10 @@ fn prepare_member(
     cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
     account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
 ) -> Result<PreparedOrder> {
-    validate_command_oms(cache, command.strategy_id)?;
     let instrument = native_facts::contract(cache, command.instrument_id)?;
-    let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
+    let (position_id, closes) = logical_intent(cache, command, account)?;
+    let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id,
+        (position_id, closes))?;
     ensure!(intent.protection_price.is_none(),
         "CTP protected market wire and report contract not validated");
     // Preserve the original conservative precheck of the isolated profile;
@@ -570,13 +731,12 @@ fn prepare_member(
     // R2 logical-side admission uses Core's actual position and order
     // handoff index. Physical inventory and automatic allocation remain
     // independent gates; this is not general native close authorization.
-    if let Some(id) = intent.position_id {
-        let position = cache.position(&id).context("Missing logical position")?;
+    if closes {
+        let id = intent.position_id.context("Missing logical close position identity")?;
+        let position = cache.position(&id).context("Missing logical close position")?;
         validate_logical_position_scope(&position, &intent, account)?;
-        if intent.offset != Some(Offset::Open) {
-            ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
-                >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
-        }
+        ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
+            >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
     }
     Ok(PreparedOrder { context, intent, instrument: instrument.clone() })
 }
@@ -596,7 +756,9 @@ pub(super) fn prepare_order_list(
         && command.order_inits.first().is_some_and(|init| init.instrument_id == command.instrument_id)
         && (command.position_id.is_none() || command.order_inits.iter().all(|init| init.instrument_id == command.instrument_id)),
         "Unsupported CTP order list");
-    let mut total_close = Decimal::ZERO;
+    let mut total_close = HashMap::<PositionId, Decimal>::new();
+    let mut opening_sides = HashMap::new();
+    let oms = command_oms(cache, command.strategy_id)?;
     let mut prepared = Vec::with_capacity(command.order_inits.len());
     for (id, init) in command.order_list.client_order_ids.iter().zip(&command.order_inits) {
         ensure!(*id == init.client_order_id && init.instrument_id.venue == command.instrument_id.venue
@@ -610,16 +772,21 @@ pub(super) fn prepare_order_list(
         let leg = prepare_member(cache, &member, trader, client, account, exchanges,
             Some(command.order_list.id))?;
         if leg.intent.offset != Some(Offset::Open) {
-            total_close = total_close.checked_add(leg.context.quantity.as_decimal())
+            let id = leg.intent.position_id.context("Missing CTP close list logical position")?;
+            let total = total_close.entry(id).or_default();
+            *total = total.checked_add(leg.context.quantity.as_decimal())
                 .context("CTP close list quantity overflow")?;
+        } else if oms == OmsType::Netting || leg.intent.position_id.is_some() {
+            let key = (leg.intent.instrument_id, leg.intent.position_id);
+            ensure!(opening_sides.insert(key, leg.intent.side).is_none_or(|side| side == leg.intent.side),
+                "CTP opposing open orders in one logical position list require separate intent");
         }
         prepared.push(leg);
     }
-    if total_close > Decimal::ZERO {
-        let position_id = command.position_id.context("CTP close list requires a logical position")?;
+    for (position_id, quantity) in total_close {
         let position = cache.position(&position_id).context("Missing logical position")?;
         let available = logical_close_available(cache, &position, None)?;
-        ensure!(total_close <= available, "CTP close list exceeds logical close availability");
+        ensure!(quantity <= available, "CTP close list exceeds logical close availability");
     }
     Ok(prepared)
 }
@@ -627,11 +794,11 @@ pub(super) fn prepare_order_list(
 fn validate_logical_position_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
     let same_side = matches!((position.side, intent.side),
         (PositionSide::Long, OrderSide::Buy) | (PositionSide::Short, OrderSide::Sell));
-    ensure!(position.is_open()
+    ensure!(!position.is_settled()
+        && (if position.is_open() { same_side == (intent.offset == Some(Offset::Open)) } else { intent.offset == Some(Offset::Open) })
         && intent.position_id == Some(position.id)
         && position.account_id == account && position.trader_id == intent.trader_id
-        && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
-        && same_side == (intent.offset == Some(Offset::Open)),
+        && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id,
         "CTP order conflicts with logical position direction or scope");
     Ok(())
 }
@@ -796,8 +963,8 @@ pub(super) fn validate_recovered_commands(
                     continue;
                 }
                 let owner = report.client_order_id.context("Missing local Core order identity")?;
-                let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
                 let offset = row.offset.context("Missing recovered CTP native offset")?;
+                let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges, Some(offset))?;
                 ensure!(intent.protection_price.is_none(), "CTP protected market native recovery not validated");
                 ensure!(intent.instrument_id == id && intent.matches_native_offset(offset)
                     && cache.venue_order_id(&owner) == Some(&venue)
@@ -807,27 +974,15 @@ pub(super) fn validate_recovered_commands(
                     && row.time_in_force == Some(intent.time_in_force)
                     && row.market_depth == intent.market_depth,
                     "CTP active recovery native terms conflict with Core intent");
-                // A Core initialization without an offset retains no chosen
-                // bucket. The confirmed native order is authoritative, and
-                // retained typed fills must corroborate it when present.
-                // Do not use current inventory, priority, or re-send logic.
-                if intent.offset.is_none() {
-                    let order = cache.order(&owner).context("Missing recovered CTP Core order")?;
-                    let expected = format!("{offset:?}");
-                    for event in order.events() {
-                        if let OrderEventAny::Filled(fill) = event {
-                            ensure!(fill.info.as_ref().map_or(fill.reconciliation, |info|
-                                info.iter().any(|(key, value)| key.as_str() == "ctp.offset"
-                                    && value.as_str() == expected)),
-                                "CTP recovered automatic close conflicts with retained fill offset");
-                        }
-                    }
-                }
                 if let Some(position_id) = intent.position_id {
-                    let position = cache.position(&position_id).context("Missing recovered logical position")?;
-                    validate_logical_position_scope(&position, &intent, account)?;
-                    if intent.offset != Some(Offset::Open) && checked_positions.insert(position_id) {
-                        logical_close_available(cache, &position, None)?;
+                    if let Some(position) = cache.position(&position_id) {
+                        validate_logical_position_scope(&position, &intent, account)?;
+                        if intent.offset != Some(Offset::Open) && checked_positions.insert(position_id) {
+                            logical_close_available(cache, &position, None)?;
+                        }
+                    } else {
+                        ensure!(intent.offset == Some(Offset::Open) && row.traded == 0,
+                            "Missing recovered CTP logical position");
                     }
                 }
             }
@@ -854,7 +1009,8 @@ pub(super) mod tests {
             exchanges: &[CtpExchange],
             instrument: &InstrumentAny,
         ) -> Result<Self> {
-            Self::from_list_member(command, trader, client, exchanges, instrument, None)
+            Self::from_list_member(command, trader, client, exchanges, instrument, None,
+                (command.position_id, command.order_init.reduce_only))
         }
     }
 
@@ -897,6 +1053,31 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn netting_flat_pending_orders_cannot_cross_zero() -> Result<()> {
+        let mut pending = command();
+        pending.order_init.tags = None;
+        let mut cache = Cache::default();
+        cache.set_strategy_oms_type(pending.strategy_id, OmsType::Netting);
+        cache.add_order(
+            OrderAny::from_events(vec![OrderEventAny::Initialized(pending.order_init.clone())])?,
+            None, pending.client_id, false,
+        )?;
+        cache.mark_orders_dispatched([pending.client_order_id]);
+        let mut next = pending.clone();
+        next.client_order_id = ClientOrderId::from("O-NEXT");
+        next.order_init.client_order_id = next.client_order_id;
+        let account = AccountId::from("CTP-TEST");
+        cache.add_order(
+            OrderAny::from_events(vec![OrderEventAny::Initialized(next.order_init.clone())])?,
+            None, next.client_id, false,
+        )?;
+        assert_eq!(logical_intent(&cache, &next, account)?, (None, false));
+        next.order_init.order_side = OrderSide::Sell;
+        assert!(logical_intent(&cache, &next, account).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1186,11 +1367,11 @@ pub(super) mod tests {
 
         let mut cache = Cache::default();
         let strategy = cmd.strategy_id;
-        validate_command_oms(&cache, strategy)?;
+        assert_eq!(command_oms(&cache, strategy)?, OmsType::Hedging);
         cache.set_strategy_oms_type(strategy, OmsType::Netting);
-        assert!(validate_command_oms(&cache, strategy).is_err());
+        assert_eq!(command_oms(&cache, strategy)?, OmsType::Netting);
         cache.set_strategy_oms_type(strategy, OmsType::Hedging);
-        validate_command_oms(&cache, strategy)?;
+        assert_eq!(command_oms(&cache, strategy)?, OmsType::Hedging);
         Ok(())
     }
 
@@ -1235,7 +1416,7 @@ pub(super) mod tests {
         cache.add_position(&position, OmsType::Hedging)?;
         cache.build_index();
         let recovered = SubmitIntent::from_recovered_order(
-            &cache, cmd.client_order_id, cmd.trader_id, client, account, &[CtpExchange::Shfe],
+            &cache, cmd.client_order_id, cmd.trader_id, client, account, &[CtpExchange::Shfe], None,
         )?;
         assert_eq!(recovered.offset, Some(Offset::Open));
         assert_eq!(recovered.quantity, 2);
@@ -1243,7 +1424,7 @@ pub(super) mod tests {
         assert_eq!(recovered.position_id, None);
         assert!(SubmitIntent::from_recovered_order(
             &cache, cmd.client_order_id, cmd.trader_id, client, AccountId::from("CTP-OTHER"),
-            &[CtpExchange::Shfe],
+            &[CtpExchange::Shfe], None,
         ).is_err());
         Ok(())
     }
@@ -1339,7 +1520,7 @@ pub(super) mod tests {
             cache.add_order(order, None, Some(client), false)?;
             cache.build_index();
             let recovered = SubmitIntent::from_recovered_order(
-                &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange], None,
             )?;
             assert_eq!(recovered, intent);
         }
@@ -1412,7 +1593,7 @@ pub(super) mod tests {
                 cache.add_order(replayed, None, Some(client), false)?;
                 cache.build_index();
                 assert_eq!(SubmitIntent::from_recovered_order(
-                    &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                    &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange], None,
                 )?, intent);
             }
         }
@@ -1484,7 +1665,7 @@ pub(super) mod tests {
                     submitted.add_order(order.clone(), None, Some(client), false)?;
                     submitted.build_index();
                     assert_eq!(SubmitIntent::from_recovered_order(
-                        &submitted, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                        &submitted, cmd.client_order_id, cmd.trader_id, client, account, &[exchange], None,
                     )?, intent);
                     let venue = VenueOrderId::from("V-PROTECTED");
                     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
@@ -1504,7 +1685,7 @@ pub(super) mod tests {
                     cache.add_order(replayed, None, Some(client), false)?;
                     cache.build_index();
                     assert_eq!(SubmitIntent::from_recovered_order(
-                        &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                        &cache, cmd.client_order_id, cmd.trader_id, client, account, &[exchange], None,
                     )?, intent);
                     // A later contradictory price cannot replace the original tag,
                     // even if another update changes it back afterwards.
@@ -1515,7 +1696,7 @@ pub(super) mod tests {
                     conflicting.add_order(order, None, Some(client), false)?;
                     conflicting.build_index();
                     assert!(SubmitIntent::from_recovered_order(
-                        &conflicting, cmd.client_order_id, cmd.trader_id, client, account, &[exchange],
+                        &conflicting, cmd.client_order_id, cmd.trader_id, client, account, &[exchange], None,
                     ).is_err());
                 }
             }

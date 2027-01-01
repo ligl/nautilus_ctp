@@ -11,7 +11,7 @@ use nautilus_model::{
 };
 use crate::ctp_api::{Offset, ReplyEvidence, TraderPrivateEvent};
 use super::{native_order_report, now, witness::FillObservation};
-use super::super::{commission, commands::CommandKind, native_facts,
+use super::super::{commission, commands::CommandKind, native_facts, reports,
     routing::{OrderRoute, TradeCoverage, PrivateDelivery, ReceivedTrade, RecoveredOrder}, worker::TraderWorker};
 
 const MAX_HELD_TRADES: usize = 256;
@@ -305,6 +305,7 @@ impl TraderWorker {
                     order.observe_cancel(physical, row.traded, report.ts_last)?;
                     if order.query_binding {
                         let mut report = report;
+                        reports::project_known_order_terms(&order.context, &mut report)?;
                         report.client_order_id = Some(id);
                         order.cancel_report = Some(report);
                     }

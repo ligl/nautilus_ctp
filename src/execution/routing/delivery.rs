@@ -257,7 +257,9 @@ impl ExecutionRoutes {
             "CTP unconfirmed local order prevents external identity classification");
         if let Some(context) = owner {
             ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
-                && context.is_reduce_only == (offset != Offset::Open) && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
+                && (if native_order.is_some() { !context.is_reduce_only || offset != Offset::Open }
+                    else { context.is_reduce_only == (offset != Offset::Open) })
+                && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
                 && context.price.is_none_or(|limit| match side {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP private trade conflicts with registered order terms");
@@ -342,7 +344,11 @@ impl ActiveExecutionRoutes {
             || prior.and_then(|order| order.latest_fill_at).is_none_or(|fill_at| fill_at <= report.ts_last),
             "CTP cancellation timestamp precedes retained fill");
         if let Some(context) = self.core_attributions.get(&report.venue_order_id) {
-            reports::check_report_terms(context, &report)?;
+            if prior.is_some() {
+                reports::project_known_order_terms(context, &mut report)?;
+            } else {
+                reports::check_report_terms(context, &report)?;
+            }
             report.client_order_id = Some(context.identity.client_order_id);
         } else {
             ensure!(!self.unresolved_instruments.contains(&definition.id()),

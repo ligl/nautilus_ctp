@@ -120,7 +120,7 @@ pub(in crate::execution) fn independent_fill_reports(
             ensure!(
                 order.account_id() == Some(account)
                     && order.instrument_id() == id
-                    && order.is_reduce_only() == (offset != Offset::Open)
+                    && super::super::commands::recovered_offset_constraint(cache, &order)?.accepts(offset)
                     && order.order_side() == side
                     && order.venue_order_id() == Some(venue)
                     && cache.venue_order_id(&owner) == Some(&venue)

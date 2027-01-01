@@ -104,7 +104,7 @@ pub(in crate::execution) fn independent_order_reports(
             venue,
             cancellations.get(&venue).copied(),
         )?;
-        correlate_cached_order(cache, client, &mut report)?;
+        correlate_cached_order(cache, client, &mut report, row.offset.context("Missing native order offset")?)?;
         check_cached_market_depth(cache, venue, row)?;
         reports.push(report);
     }
@@ -132,6 +132,7 @@ pub(super) fn correlate_cached_order(
     cache: &Cache,
     client: ClientId,
     report: &mut OrderStatusReport,
+    offset: Offset,
 ) -> Result<()> {
     let Some(&id) = cache.client_order_id(&report.venue_order_id) else {
         // Core owns external-order discovery. An unconfirmed local submit
@@ -155,7 +156,10 @@ pub(super) fn correlate_cached_order(
             && cache.client_id(&id).is_none_or(|owner| *owner == client),
         "CTP report conflicts with Core order identity or route"
     );
-    check_report_terms(&context, report)?;
+    let constraint = super::super::commands::recovered_offset_constraint(cache, &order)?;
+    ensure!(constraint.accepts_report(offset),
+        "CTP native order offset conflicts with retained Core terms");
+    project_known_order_terms(&context, report)?;
     report.client_order_id = Some(id);
     Ok(())
 }
@@ -204,6 +208,16 @@ pub(in crate::execution) fn check_report_terms(
         "CTP report conflicts with Core order terms"
     );
     Ok(())
+}
+
+/// A proven native close can execute an ordinary Core order. Preserve the
+/// original Core ReduceOnly attribute after validating native offset evidence.
+pub(in crate::execution) fn project_known_order_terms(
+    context: &OrderContext, report: &mut OrderStatusReport,
+) -> Result<()> {
+    ensure!(!context.is_reduce_only || report.reduce_only, "CTP reduce-only order reported native Open");
+    report.reduce_only = context.is_reduce_only;
+    check_report_terms(context, report)
 }
 
 /// Resolve only a confirmed venue identity, never guess a native ID from terms.
@@ -300,7 +314,7 @@ pub(in crate::execution) fn targeted_order_report(
         cancellations,
         get_atomic_clock_realtime().get_time_ns(),
     )?;
-    correlate_cached_order(cache, client, &mut report)?;
+    correlate_cached_order(cache, client, &mut report, row.offset.context("Missing native order offset")?)?;
     check_cached_market_depth(cache, venue, row)?;
     ensure!(
         cmd.client_order_id

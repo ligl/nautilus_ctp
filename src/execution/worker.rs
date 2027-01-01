@@ -108,6 +108,7 @@ pub(super) enum WorkerRequest {
         trading_day: String,
         context: OrderContext,
         expected_depth: Option<MarketDepth>,
+        expected_offset: commands::NativeOffsetConstraint,
         command_id: nautilus_core::UUID4,
     },
     QueryAccount {
@@ -696,7 +697,7 @@ impl TraderWorker {
                                 && (!had_native_coverage || self.ready()), "CTP pending query lost native session");
                             continue;
                         },
-                        WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, expected_depth, command_id } => {
+                        WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, expected_depth, expected_offset, command_id } => {
                             let had_native_coverage = self.ready();
                             let result: Result<nautilus_model::reports::OrderStatusReport> = read_until_stop!(async {
                                 ensure!(generation == epoch
@@ -712,7 +713,9 @@ impl TraderWorker {
                                 let (mut report, row) = reports::project_targeted_report(
                                     self.emitter.account_id(), &definition, venue, &trading_day, &observation.value,
                                     &observation.cancellations, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
-                                reports::check_report_terms(&context, &report)?;
+                                ensure!(expected_offset.accepts_report(row.offset.context("Missing native query offset")?),
+                                    "CTP query offset conflicts with retained Core terms");
+                                reports::project_known_order_terms(&context, &mut report)?;
                                 ensure!(expected_depth.is_none_or(|depth| row.market_depth == Some(depth)),
                                     "CTP report depth conflicts with original Core intent");
                                 report.client_order_id = Some(context.identity.client_order_id);

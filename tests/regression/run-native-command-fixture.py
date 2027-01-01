@@ -423,6 +423,8 @@ def main():
                        help="run the six-market standard Limit lifecycle matrix")
     modes.add_argument("--market-and-list", action="store_true",
                        help="run supported Market and independent OrderList lifecycle cases")
+    modes.add_argument("--position-lifecycle", action="store_true",
+                       help="run six-market Hedging and Netting position semantics and recovery")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -440,7 +442,7 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit or args.market_and_list:
+        if args.six_market_limit or args.market_and_list or args.position_lifecycle:
             market_cases = {
                 "SHFE": ("e5-list-reject", "e5-list-mixed"),
                 "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
@@ -449,13 +451,18 @@ def main():
                 "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
             }
             for market, symbol in markets:
-                cases = (("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working")
-                         if args.six_market_limit else ("e5-list", "e5-list-open", *market_cases.get(market, ())))
+                if args.position_lifecycle:
+                    cases = ("e6-hedging", "e6-netting", "e6-hedging-recovery", "e6-netting-recovery")
+                else:
+                    cases = (("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working")
+                             if args.six_market_limit else ("e5-list", "e5-list-open", *market_cases.get(market, ())))
                 for scenario in cases:
                     single = scenario.endswith(("-partial", "-empty"))
                     no_quote = scenario == "e5-market-ioc-no-quote"
                     open_list = scenario in ("e5-list-open", "e5-list-reject", "e5-list-mixed")
-                    inserts = 0 if scenario == "r3-close-working" or no_quote else 1 if single else 2 if open_list else 4
+                    recovery = scenario == "r3-close-working" or scenario.endswith("-recovery")
+                    inserts = (0 if recovery or no_quote else 1 if single else 2 if open_list
+                               else 6 if args.position_lifecycle else 4)
                     actions = 0 if single or open_list or no_quote else 1
                     child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                      CTP_FIXTURE_FEE_MARKET=market, CTP_FIXTURE_FEE_SYMBOL=symbol)
@@ -474,7 +481,7 @@ def main():
                     assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, (market, scenario)
                     assert result.stdout.count("Fixture Trader received one order action") == actions, (market, scenario)
                     assert result.stdout.count("Fixture Trader released") == 1, (market, scenario)
-                    if scenario == "r3-close-working":
+                    if recovery:
                         assert "Strategy observed recovered reservation released exactly once" in result.stdout
             return
         if args.dated_inventory:

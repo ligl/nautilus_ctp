@@ -524,7 +524,7 @@ fn account_cache_checks_include_other_markets_but_not_other_accounts() {
         .unwrap();
     cache.build_index();
     let empty = ExecutionMassStatus::new(client, account, Venue::from("CTP"), 0.into(), None);
-    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_ok());
+    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default(), &std::collections::HashMap::new()).is_ok());
     cache
         .add_order(make_order("OWN", account), None, Some(client), false)
         .unwrap();
@@ -535,7 +535,7 @@ fn account_cache_checks_include_other_markets_but_not_other_accounts() {
             .len(),
         1
     );
-    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_err());
+    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default(), &std::collections::HashMap::new()).is_err());
 }
 
 #[test]
@@ -610,9 +610,9 @@ fn confirmed_prior_day_omission_is_not_command_coverage() {
     cache.add_order(order, None, Some(client), false).unwrap();
     cache.build_index();
     let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
-    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default()).is_ok());
-    assert!(ensure_cache_covered(&cache, &empty, "20261201", &MassScope::default()).is_err());
-    assert!(ensure_cache_covered(&cache, &empty, "20261130", &MassScope::default()).is_err());
+    assert!(ensure_cache_covered(&cache, &empty, "20261202", &MassScope::default(), &std::collections::HashMap::new()).is_ok());
+    assert!(ensure_cache_covered(&cache, &empty, "20261201", &MassScope::default(), &std::collections::HashMap::new()).is_err());
+    assert!(ensure_cache_covered(&cache, &empty, "20261130", &MassScope::default(), &std::collections::HashMap::new()).is_err());
     assert!(ensure_active_order_coverage(&cache, &empty, None, &MassScope::default()).is_err());
     assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Accepted);
 }
@@ -713,22 +713,22 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
     };
 
     let mut known = report();
-    correlate_cached_order(&cache, client, &mut known).unwrap();
+    correlate_cached_order(&cache, client, &mut known, Offset::Open).unwrap();
     assert_eq!(known.client_order_id, Some(id));
 
     let mut external = report();
     external.venue_order_id = order_id(instrument, "20261210", "124").unwrap();
-    correlate_cached_order(&cache, client, &mut external).unwrap();
+    correlate_cached_order(&cache, client, &mut external, Offset::Open).unwrap();
     assert_eq!(external.client_order_id, None);
 
     let mut foreign = report();
     foreign.account_id = AccountId::from("CTP-OTHER");
-    assert!(correlate_cached_order(&cache, client, &mut foreign).is_err());
-    assert!(correlate_cached_order(&cache, ClientId::from("OTHER"), &mut report()).is_err());
+    assert!(correlate_cached_order(&cache, client, &mut foreign, Offset::Open).is_err());
+    assert!(correlate_cached_order(&cache, ClientId::from("OTHER"), &mut report(), Offset::Open).is_err());
 
     let mut mismatch = report();
     mismatch.quantity = Quantity::from(2);
-    assert!(correlate_cached_order(&cache, client, &mut mismatch).is_err());
+    assert!(correlate_cached_order(&cache, client, &mut mismatch, Offset::Open).is_err());
     assert_eq!(mismatch.client_order_id, None);
 
     let mut unresolved_cache = Cache::default();
@@ -739,10 +739,10 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
     // A new session/process has the persisted Core submission, but
     // neither a native local selector nor a confirmed venue index.
     // The same account, contract and economic terms do not prove identity.
-    assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
+    assert!(correlate_cached_order(&unresolved_cache, client, &mut report(), Offset::Open).is_err());
     let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
     assert!(
-        ensure_cache_covered(&unresolved_cache, &empty, "20261211", &MassScope::default()).is_ok()
+        ensure_cache_covered(&unresolved_cache, &empty, "20261211", &MassScope::default(), &std::collections::HashMap::new()).is_ok()
     );
     assert!(ensure_active_order_coverage(&unresolved_cache, &empty, None, &MassScope::default()).is_err());
     let cmd = GenerateOrderStatusReport::new(
@@ -761,7 +761,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
     assert_eq!(pending.filled_qty(), Quantity::from(0));
     let mut unrelated_account = report();
     unrelated_account.account_id = AccountId::from("CTP-OTHER");
-    correlate_cached_order(&unresolved_cache, client, &mut unrelated_account).unwrap();
+    correlate_cached_order(&unresolved_cache, client, &mut unrelated_account, Offset::Open).unwrap();
 
     // A later private callback must observe the same ownership restriction
     // as the startup query, including when the initial report was empty.
@@ -971,7 +971,7 @@ fn position_report_does_not_net_or_invent_venue_identity() {
         ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
     mass.add_position_reports(reports);
     assert!(
-        ensure_cache_covered(&Cache::default(), &mass, "20261202", &MassScope::default()).is_ok()
+        ensure_cache_covered(&Cache::default(), &mass, "20261202", &MassScope::default(), &std::collections::HashMap::new()).is_ok()
     );
 }
 
@@ -1367,7 +1367,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
     gross_mass.add_position_reports(vec![nautilus_model::reports::PositionStatusReport::new(
         account, id, PositionSide::Long, Quantity::from(1), at, at, None, None, None,
     )]);
-    assert!(ensure_cache_covered(&gross_cache, &gross_mass, "20261201", &MassScope::default()).is_err());
+    assert!(ensure_cache_covered(&gross_cache, &gross_mass, "20261201", &MassScope::default(), &std::collections::HashMap::new()).is_err());
 
     let mut cache = Cache::default();
     cache.add_instrument(instrument).unwrap();
@@ -1461,6 +1461,61 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
     };
     let rate = CommissionRateObservations::for_fee_test(accepted.as_u64());
     let late = CommissionRateObservations::for_fee_test(at.as_u64() + 1);
+    // An attributed non-ReduceOnly order can be a native close. Recovery
+    // must preserve the original Core flag and use the actual offset for
+    // gross coverage of the missing execution.
+    {
+        let close_id = ClientOrderId::from("O-REVERSE-CLOSE");
+        let close_venue = order_id(id, "20261201", "43").unwrap();
+        let original = cache.order(&client_order).unwrap();
+        let OrderEventAny::Initialized(init) = original.events()[0] else { panic!("missing initialization"); };
+        let mut init = init.clone();
+        init.client_order_id = close_id;
+        init.order_side = OrderSide::Sell;
+        init.event_id = UUID4::new();
+        let mut close_order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+        close_order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, id, close_id, account, UUID4::new(), accepted, accepted, None,
+        ))).unwrap();
+        close_order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, id, close_id, close_venue, account, UUID4::new(), accepted, accepted, false, None,
+        ))).unwrap();
+        let mut closing_cache = Cache::default();
+        closing_cache.add_instrument(cache.instrument(&id).unwrap().clone()).unwrap();
+        closing_cache.add_position_without_order(&position, OmsType::Hedging).unwrap();
+        closing_cache.add_order(close_order, Some(position_id), Some(client), false).unwrap();
+        closing_cache.build_index();
+        let mut native_close = coverage.orders[0].order().clone();
+        native_close.local.order_ref = "102".into();
+        native_close.system_id = "43".into();
+        native_close.side = Some(CtpOrderSide::Sell);
+        native_close.offset = Some(Offset::CloseToday);
+        let mut native_trade = coverage.trades[0].trade().clone();
+        native_trade.order_ref = "102".into();
+        native_trade.system_id = "43".into();
+        native_trade.trade_id = "76".into();
+        native_trade.side = Some(CtpOrderSide::Sell);
+        native_trade.offset = Some(Offset::CloseToday);
+        let mut positions = coverage.positions.clone();
+        positions[0].quantity = 0;
+        positions[0].today = 0;
+        let closing = ExecutionCoverage::for_test(
+            "20261201".into(), positions, vec![native_close], vec![native_trade],
+            TraderSessionEvidence::for_test(),
+        );
+        let mass = project_mass_status(
+            &closing, &closing_cache, client, account, ctp_venue(),
+            Some(&rate), &MassScope::default(),
+        ).unwrap();
+        let reports = mass.order_reports();
+        assert_eq!(reports[&close_venue].client_order_id, Some(close_id));
+        assert!(!reports[&close_venue].reduce_only);
+        let fills = mass.fill_reports();
+        assert_eq!(fills[&close_venue].len(), 1);
+        assert_eq!(fills[&close_venue][0].last_qty, Quantity::from(1));
+        assert_eq!(closing_cache.position(&position_id).unwrap().quantity, Quantity::from(1));
+        assert_eq!(closing_cache.order(&close_id).unwrap().filled_qty(), Quantity::zero(0));
+    }
     // Mixed startup: both previously booked and external history
     // use one report owner. Both fees retain their original evidence.
     {

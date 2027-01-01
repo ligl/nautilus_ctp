@@ -1814,7 +1814,8 @@ private:
             !std::strcmp(scenario, "e4-limit-ioc") || !std::strcmp(scenario, "e4-limit-fok") ||
             std::strncmp(scenario, "e5-market-", 10) == 0 ||
             !std::strcmp(scenario, "e5-list") || !std::strcmp(scenario, "e5-list-open") ||
-            !std::strcmp(scenario, "e5-list-reject") || !std::strcmp(scenario, "e5-list-mixed"));
+            !std::strcmp(scenario, "e5-list-reject") || !std::strcmp(scenario, "e5-list-mixed") ||
+            !std::strcmp(scenario, "e6-hedging") || !std::strcmp(scenario, "e6-netting"));
     }
 
     int lifecycle_insert(CThostFtdcInputOrderField* request, int id) {
@@ -1826,14 +1827,16 @@ private:
         const bool partial = std::strstr(scenario, "-partial") != nullptr;
         const bool empty = std::strstr(scenario, "-empty") != nullptr;
         const bool single = partial || empty;
-        const bool opening = index < 2;
+        const bool position_lifecycle = std::strncmp(scenario, "e6-", 3) == 0;
+        const bool opening = index < 2 || (position_lifecycle && index == 4);
+        const bool buying = index < 2 || (position_lifecycle && index == 5);
         const bool resting = !single && !list_open && index == 2;
         const bool market = !resting && std::strncmp(scenario, "e5-market-", 10) == 0;
         const auto price_type = !market ? THOST_FTDC_OPT_LimitPrice
             : std::strncmp(scenario, "e5-market-one", 13) == 0 ? THOST_FTDC_OPT_BestPrice
             : std::strncmp(scenario, "e5-market-five", 14) == 0 ? THOST_FTDC_OPT_FiveLevelPrice
             : THOST_FTDC_OPT_AnyPrice;
-        const bool immediate = !resting && std::strcmp(scenario, "e4-limit-day");
+        const bool immediate = !resting && !position_lifecycle && std::strcmp(scenario, "e4-limit-day");
         const auto time = immediate ? THOST_FTDC_TC_IOC : THOST_FTDC_TC_GFD;
         const bool fok = !std::strcmp(scenario, "e4-limit-fok") ||
             std::strncmp(scenario, "e5-market-fok", 13) == 0 || (list_open && index == 1);
@@ -1843,12 +1846,12 @@ private:
         const int traded = resting || empty ? 0 : partial ? 1 : quantity;
         const auto market_id = list_mixed && index == 1 ? "DCE" : fee_market();
         const auto symbol = list_mixed && index == 1 ? "m2701" : fee_symbol();
-        if (index >= (single ? 1 : list_open ? 2 : 4) || id <= insert_id_ || id != request->RequestID ||
+        if (index >= (single ? 1 : list_open ? 2 : position_lifecycle ? 6 : 4) || id <= insert_id_ || id != request->RequestID ||
             std::strcmp(request->BrokerID, "0000") || std::strcmp(request->InvestorID, "investor") ||
             std::strcmp(request->AccountID, "funds") || std::strcmp(request->ExchangeID, market_id) ||
             std::strcmp(request->InstrumentID, symbol) ||
             std::strcmp(request->OrderRef, std::to_string(101 + index).c_str()) ||
-            request->Direction != (opening ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
+            request->Direction != (buying ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
             request->CombOffsetFlag[0] != offset || request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
             request->OrderPriceType != price_type || request->TimeCondition != time ||
             request->VolumeCondition != volume || request->VolumeTotalOriginal != quantity || request->LimitPrice != (market ? 0 : 3100))
@@ -1871,7 +1874,8 @@ private:
         order.VolumeTotal = resting ? quantity : 0;
         if (single) order.OrderStatus = partial ? THOST_FTDC_OST_PartTradedNotQueueing
             : THOST_FTDC_OST_NoTradeNotQueueing;
-        if (index == 3) std::strcpy(order.InsertTime, "09:02:00");
+        const char* insert_times[] = {"09:02:00", "09:03:00", "09:04:00"};
+        if (index >= 3) std::strcpy(order.InsertTime, insert_times[index - 3]);
         std::puts("Fixture Trader received one order insert");
         std::fflush(stdout);
         if (list_reject && index == 1) {
@@ -1899,7 +1903,8 @@ private:
         trade.Direction = order.Direction;
         trade.OffsetFlag = offset;
         trade.Volume = traded;
-        if (index == 3) std::strcpy(trade.TradeTime, "09:02:01");
+        const char* trade_times[] = {"09:02:01", "09:03:01", "09:04:01"};
+        if (index >= 3) std::strcpy(trade.TradeTime, trade_times[index - 3]);
         spi_->OnRtnTrade(&trade);
         spi_->OnRtnOrder(&order);
         spi_->OnRtnOrder(&order);
@@ -2044,6 +2049,8 @@ private:
     static bool close_working_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return recovered_close_fill() || (scenario && (std::strcmp(scenario, "r3-close-working") == 0 ||
+                            std::strcmp(scenario, "e6-hedging-recovery") == 0 ||
+                            std::strcmp(scenario, "e6-netting-recovery") == 0 ||
                             std::strcmp(scenario, "r3-close-offset-conflict") == 0));
     }
 

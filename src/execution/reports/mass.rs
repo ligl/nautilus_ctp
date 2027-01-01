@@ -6,7 +6,7 @@ use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, PositionSide},
     events::OrderEventAny,
-    identifiers::{AccountId, ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{ExecutionMassStatus, OrderStatusReport},
@@ -23,7 +23,7 @@ use super::{
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
-        CommissionRateObservations, ExecutionCoverage, InvestorRow, OrderSnapshot,
+        CommissionRateObservations, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
         PositionSnapshot, ReportBatch, ReportRows, TradeSnapshot,
     },
     execution::{
@@ -241,8 +241,11 @@ pub(super) fn compose_mass_rows(
         cancellations,
     )?;
     let mut canceled_fill_deltas = HashMap::new();
-    for report in &mut orders {
-        correlate_cached_order(cache, client, report)?;
+    let mut native_offsets = HashMap::with_capacity(orders.len());
+    for (report, row) in orders.iter_mut().zip(native_orders) {
+        let offset = row.offset.context("Missing mass order native offset")?;
+        native_offsets.insert(report.venue_order_id, offset);
+        correlate_cached_order(cache, client, report, offset)?;
         if let Some(id) = report.client_order_id {
             let order = cache.order(&id).context("Missing confirmed CTP order")?;
             // Core can apply late fills while preserving an unfilled
@@ -337,7 +340,7 @@ pub(super) fn compose_mass_rows(
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);
-    ensure_cache_covered(cache, &mass, day, scope)?;
+    ensure_cache_covered(cache, &mass, day, scope, &native_offsets)?;
     Ok(mass)
 }
 
@@ -382,9 +385,10 @@ pub(super) fn ensure_cache_covered(
     report: &ExecutionMassStatus,
     day: &str,
     scope: &MassScope<'_>,
+    native_offsets: &HashMap<VenueOrderId, Offset>,
 ) -> Result<()> {
     ensure_order_ownership(cache, report.account_id, report.client_id, scope)?;
-    ensure_position_report_coverage(cache, report, scope)?;
+    ensure_position_report_coverage(cache, report, scope, native_offsets)?;
     ensure_active_order_coverage(cache, report, Some(day), scope)
 }
 
@@ -462,6 +466,7 @@ fn ensure_position_report_coverage(
     cache: &Cache,
     report: &ExecutionMassStatus,
     scope: &MassScope<'_>,
+    native_offsets: &HashMap<VenueOrderId, Offset>,
 ) -> Result<()> {
     let account = Some(&report.account_id);
     let mut gross = HashMap::<(InstrumentId, PositionSide), Decimal>::new();
@@ -490,7 +495,8 @@ fn ensure_position_report_coverage(
         {
             continue;
         }
-        let long = (fill.order_side == OrderSide::Buy) != order.reduce_only;
+        let closes = *native_offsets.get(&fill.venue_order_id).context("Missing native offset for gross check")? != Offset::Open;
+        let long = (fill.order_side == OrderSide::Buy) != closes;
         let side = if long {
             PositionSide::Long
         } else {
@@ -499,7 +505,7 @@ fn ensure_position_report_coverage(
         let delta = fill.last_qty.as_decimal();
         let value = gross.entry((fill.instrument_id, side)).or_default();
         *value = value
-            .checked_add(if order.reduce_only { -delta } else { delta })
+            .checked_add(if closes { -delta } else { delta })
             .context("CTP fill gross overflow")?;
     }
     for row in report.position_reports().values().flatten() {

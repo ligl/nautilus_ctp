@@ -36,6 +36,7 @@ impl ExecutionRoutes {
             let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let Some(prior) = routes.native_orders.get(&venue) else { continue; };
             ensure!(row.market_depth == prior.native.market_depth, "CTP conflicting native market depth");
+            ensure!(row.offset == prior.native.offset, "CTP conflicting native order offset");
             if row.state != Some(OrderState::Canceled) { continue; }
             let (canceled, latest_fill_at) = match prior.route {
                 OrderRoute::Local(id) => {
@@ -76,6 +77,8 @@ impl ExecutionRoutes {
         let Some(routes) = active.as_ref() else { return Ok(None); };
         ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
             "CTP fill query route expired or wrong account");
+        ensure!(routes.native_orders.get(&venue).is_none_or(|order| order.native.offset == row.offset),
+            "CTP queried trade offset conflicts with retained native order");
         let retained = routes.trades.get(&trade).map(|prior|
             (prior.native.trade() == row && prior.venue == venue, prior.commission));
         match retained {

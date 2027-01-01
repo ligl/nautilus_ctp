@@ -43,8 +43,8 @@ impl LocalOrders {
             let row = observation.order();
             let (venue, prior) = order.venue.as_ref().context("CTP unbound local order during physical rebase")?;
             native_facts::check_native_order_terms(row, prior.order())?;
-            let report = native_order_report(row, account, observed, &order.instrument, order.canceled)?;
-            reports::check_report_terms(&order.context, &report)?;
+            let mut report = native_order_report(row, account, observed, &order.instrument, order.canceled)?;
+            reports::project_known_order_terms(&order.context, &mut report)?;
             ensure!(row.trading_day == day && row.offset == Some(order.offset)
                 && report.venue_order_id == *venue && prior.raw_system_id() == observation.raw_system_id()
                 && i64::from(row.traded) == order.filled
@@ -88,7 +88,7 @@ impl TraderWorker {
         ensure!(row.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
             "CTP pending query has no reportable venue identity");
         let mut report = native_order_report(row.order(), self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
-        reports::check_report_terms(context, &report)?;
+        reports::project_known_order_terms(context, &mut report)?;
         ensure!(i64::from(row.traded) >= order.filled && order.canceled.is_none_or(|(qty, at)|
             report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
             "CTP pending query conflicts with delivered native facts");
@@ -175,6 +175,7 @@ impl TraderWorker {
                     order.observe_cancel(physical, row.traded, report.ts_last)?;
                     if order.query_binding {
                         let mut report = report;
+                        reports::project_known_order_terms(&order.context, &mut report)?;
                         report.client_order_id = Some(id);
                         order.cancel_report = Some(report);
                     }

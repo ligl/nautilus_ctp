@@ -208,15 +208,15 @@ impl ExchangeRules {
 
     /// Resolve a fixed native offset, or leave a dated reduce-only order
     /// unresolved for the worker's current inventory. No native admission is
-    /// implied. Hedging OMS and logical position checks belong to the caller.
-    pub(crate) fn resolve_order_offset(self, reduce_only: bool, explicit: Option<Offset>) -> Result<Option<Offset>> {
+    /// implied. Core OMS, position direction and logical availability belong to the caller.
+    pub(crate) fn resolve_order_offset(self, closes: bool, explicit: Option<Offset>) -> Result<Option<Offset>> {
         let offset = match explicit {
             Some(offset) => offset,
-            None if !reduce_only => Offset::Open,
+            None if !closes => Offset::Open,
             None if !self.dated() => Offset::Close,
             None => return Ok(None),
         };
-        ensure!(reduce_only == (offset != Offset::Open), "CTP offset conflicts with reduce_only");
+        ensure!(closes == (offset != Offset::Open), "CTP offset conflicts with logical open/close intent");
         ensure!(self.accepts_order_offset(offset), "Invalid CTP order intent or market offset");
         Ok(Some(offset))
     }
