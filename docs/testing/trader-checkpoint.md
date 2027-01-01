@@ -2,6 +2,14 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## E3.2d：广期所即时市价语义（待验收）
+
+基线 `3d70097b75042dc7f58dfc3c8d00ef0d52c479ff`。GFEX 期货独立 Market IOC/FOK 复用已有通用 AnyPrice/IOC/AV 或 CV 转换和规范报告、成交校验、原始初始化恢复，LimitPrice=0 是协议占位而非真实委托价。不开辟交易所专属转换路径、无新增标签/状态/持久化、无 Core 修改，保持非零 AnyPrice、深度/保护价标签、Market Day/GTC 及转限价拒绝；Market 发送门禁仍关闭。
+
+**规则与接口证据：** [广期所交易管理办法（2025 年转载）](https://www.hongtaqh.com/tzzjy/zcfg/zlgz/202511/20251117_11203.html) 定义市价按方向涨跌停价参与撮合，第四十五条允许附加 FAK/FOK；[无限易交易术语](https://infinitrader.quantdo.com.cn/docs/explanation.html) 区分 GFEX 的市价 FAK/FOK 及剩余转限价；[CTP 6.7.11 ReqOrderInsert 文档](https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERAPI/REQORDERINSERT.html) 和 [CTP 开发指南 §4.7.3](https://www.eastmoneyfutures.com/software/9809db08-c8cb-4cc4-b631-8a16f0c2dfb9/0f757a06-10a5-48c2-817e-362b42202b51/f3ec4355-a448-45d7-bd51-3124d046092a/CTPcdg_ch.pdf) 支持通用原生字段解释。上述资料合在一起支持结构映射，但不是原厂 6.7.13 GFEX 实盘字段/回报实证；只解析符合明确字段条件的已观察订单，不推断非零价格或剩余转限价。产品准入和实际回报一致性仍需独立验收。
+
+验收增量：既有六市场、四 TIF、双方向和开平 wire 矩阵覆盖 GFEX IOC/FOK（含零/部分/全部真实成交及非法组合拒绝）；Core Market 初始化、减仓、恢复及实际成交/撤销报告测试扩充 GFEX。FOK 异常但已确认的部分成交仍不得丢弃。实际执行：静态 diff 检查通过，官方 CTP 6.7.13 头文件的 AnyPrice、IOC、AV/CV 常量及请求/回报结构字段针对性编译和执行断言通过；Rust/Cargo 不可用，Rust 编译、单测、全量离线回归及严格 Clippy 均 **DEFERRED**。按阶段集中验收，不重复构建未变更 C++ fixture，不连接真实/模拟柜台。
+
 ## E3.2c：中金所深度市价语义（待验收）
 
 基线 `ffee7271a5755498ca7752b4adcd27cb21f6dad3`。在标准 Market IOC 的原始初始化 tags 接受唯一的 `ctp.market_depth=1` 或 `ctp.market_depth=5`，仅限 CFFEX。分别转换 BestPrice/IOC/AV 与 FiveLevelPrice/IOC/AV；零 LimitPrice 为协议占位。保留无保护 Market、SHFE/INE 保护价与 Limit 原有边界；无默认档位、行情模拟、转限价或 FOK 替代。

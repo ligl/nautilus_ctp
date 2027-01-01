@@ -623,7 +623,7 @@ mod tests {
         ] {
             for tif in [TimeInForce::Day, TimeInForce::Gtc, TimeInForce::Ioc, TimeInForce::Fok] {
                 let expected = matches!((market, tif),
-                    (CtpExchange::Dce, TimeInForce::Ioc | TimeInForce::Fok)
+                    (CtpExchange::Dce | CtpExchange::Gfex, TimeInForce::Ioc | TimeInForce::Fok)
                     | (CtpExchange::Czce, TimeInForce::Ioc));
                 for side in [OrderSide::Buy, OrderSide::Sell] {
                     for offset in [Offset::Open, Offset::Close] {
@@ -650,6 +650,27 @@ mod tests {
                             assert_eq!(snapshot.order_type, Some(OrderType::Market));
                             assert_eq!(snapshot.time_in_force, Some(tif));
                             assert_eq!(snapshot.price, None);
+                            assert_eq!(snapshot.market_depth, None);
+                            if market == CtpExchange::Gfex {
+                                use super::super::snapshot::OrderState;
+                                row.OrderSubmitStatus = THOST_FTDC_OSS_Accepted as i8;
+                                row.VolumeTotalOriginal = 2;
+                                for (status, traded, expected) in [
+                                    (THOST_FTDC_OST_NoTradeNotQueueing, 0, OrderState::Canceled),
+                                    (THOST_FTDC_OST_PartTradedNotQueueing, 1, OrderState::Canceled),
+                                    (THOST_FTDC_OST_AllTraded, 2, OrderState::Filled),
+                                ] {
+                                    // A confirmed partial fill remains an economic fact
+                                    // even if the FOK venue rule was violated.
+                                    row.OrderStatus = status as i8;
+                                    row.VolumeTraded = traded;
+                                    row.VolumeTotal = 0;
+                                    let terminal = OrderSnapshot::from(&row);
+                                    assert_eq!(terminal.state, Some(expected));
+                                    assert_eq!(terminal.traded, traded);
+                                    assert_eq!(terminal.time_in_force, Some(tif));
+                                }
+                            }
                             row.LimitPrice = 3100.0;
                             assert_eq!(OrderSnapshot::from(&row).order_type, None);
                             row.LimitPrice = 0.0;

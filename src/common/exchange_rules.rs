@@ -23,7 +23,7 @@ pub(crate) fn supports_limit_time_in_force(value: TimeInForce) -> bool {
 /// CTP wire evidence is not venue admission evidence.
 pub(crate) fn supports_market_time_in_force(exchange: CtpExchange, value: TimeInForce) -> bool {
     matches!((exchange, value),
-        (CtpExchange::Dce, TimeInForce::Ioc | TimeInForce::Fok)
+        (CtpExchange::Dce | CtpExchange::Gfex, TimeInForce::Ioc | TimeInForce::Fok)
         | (CtpExchange::Czce, TimeInForce::Ioc))
 }
 

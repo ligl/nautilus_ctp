@@ -1213,7 +1213,8 @@ pub(super) mod tests {
         let cmd = command();
         let at = UnixNanos::default();
         for (exchange, tif) in [(CtpExchange::Dce, TimeInForce::Ioc),
-            (CtpExchange::Dce, TimeInForce::Fok), (CtpExchange::Czce, TimeInForce::Ioc)] {
+            (CtpExchange::Dce, TimeInForce::Fok), (CtpExchange::Czce, TimeInForce::Ioc),
+            (CtpExchange::Gfex, TimeInForce::Ioc), (CtpExchange::Gfex, TimeInForce::Fok)] {
             let instrument = market_contract(exchange);
             let mut order = OrderAny::Market(MarketOrder::new(
                 cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,

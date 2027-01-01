@@ -178,6 +178,8 @@ fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
         (CtpExchange::Dce, TimeInForce::Ioc, "m2701", None),
         (CtpExchange::Dce, TimeInForce::Fok, "m2701", None),
         (CtpExchange::Czce, TimeInForce::Ioc, "MA701", None),
+        (CtpExchange::Gfex, TimeInForce::Ioc, "si2701", None),
+        (CtpExchange::Gfex, TimeInForce::Fok, "si2701", None),
         (CtpExchange::Cffex, TimeInForce::Ioc, "IF2701", Some(MarketDepth::One)),
         (CtpExchange::Cffex, TimeInForce::Ioc, "IF2701", Some(MarketDepth::Five)),
     ] {
@@ -206,6 +208,8 @@ fn market_report_and_trade_do_not_invent_a_limit_price() -> Result<()> {
             // Both types project the same economic facts to Core; the native
             // witness, not the standard report, distinguishes them.
             assert_eq!(order_report(&other, account, at("09:00:03"), &instrument)?.order_type, OrderType::Market);
+        }
+        if depth.is_some() || exchange == CtpExchange::Gfex {
             let mut partial = row.clone();
             partial.state = Some(OrderState::Canceled);
             partial.traded = 1;
