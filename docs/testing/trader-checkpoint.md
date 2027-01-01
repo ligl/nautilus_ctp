@@ -2,18 +2,38 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
-## 2027-01-01：E1—E3.2d 累计离线验收（专项）
+## 2027-01-01：E1—E3.2d 累计离线验收
 
 交接基线 `b75f80cf278e46a51fc478d898b5c344310990dd`。Linux x86_64、Rust 1.100.1，锁定原厂 CTP 6.7.13，Debug 无调试符号及增量，`RUSTFLAGS=-D warnings`。首次默认单测编译暴露 `NativeOrder.price` 可选化后费用预检仍要求 Decimal 的类型错误；修复为仅使用已取得的限价，缺价沿用原拒绝路径。
 
 - 默认 `cargo test --locked --offline -p nautilus-ctp --lib` PASS，588 通过、0 失败、21 原定忽略。
 - `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` PASS，退出 0。
 - 使用锁定头文件编译本地 Trader fixture，执行实际 LiveNode 的 `e2-split-reducing`、`e3-split-reducing`、`e3-ioc-full/partial/empty`、`e3-fok-full/empty`、`r1-fill`、`r2-availability`、`r4-rollover`，10 项 PASS。此处为专项 Rust 断言，完整 Python 驱动及其原生调用计数仍待总回归。
-- 完整离线回归、双精度运行和独立存储验收暂为 DEFERRED；真实柜台、保护价原生转换及 Market 发送仍未验收，生产发送 BLOCKED。未连接交易前置。
+- 真实柜台、保护价原生转换及 Market 发送仍未验收，生产发送 BLOCKED。未连接交易前置。
 
 累计回归在提交 `b28a9e0a48fc1f9e10b76595e5364ae0c54602ca` 启动一次，`bash test.sh --full` 收到 SIGTERM，实际退出 143，外层 `layout`/`ab-verifier`、执行子驱动的 verifier、默认 Cargo 测试、只读 LiveNode 均 EXIT_0；native-commands 留下 76 个单项测试成功（其中 53 个标准 LiveNode 场景 PASS），在 GFEX public-mass 途中中断，根和子驱动均无完整通过标记。证据 `test_data/local/evidence/validation/project.hju51A`。后续只补测未执行项及变更相关路径，不重复启动根全量驱动。
 
 复审补齐 E3.2c 运行期 `QueryOrder` 的原始档位比对及已知原生见证的活动查询档位校验。标准查询复用精确命中的原生行。针对报告测试 15 PASS、路由测试 13 PASS / 1 原定忽略，严格 workspace 全目标全 feature Clippy EXIT_0。原厂库本地 `--sdk-smoke` EXIT_0，两库哈希匹配 SDK profile，实际版本均为 `v6.7.13_20260225 14:16:30.12079`，回环 Create/RegisterSpi/Init/Release 成功；无需柜台协议回复、登录、交易或结算确认。独立原厂运行库证明与 SDK fixture 分别记录。
+
+在查询修复提交 `472a729f185dc1661657f5177238850854bb7ff3` 上补测，避免重复全量运行。下表为实际调用及结果，分项恢复覆盖与同一 SHA 的完整根驱动结果分别记录。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `cargo test --locked --offline --features md-store,high-precision --lib` | 600 PASS、0 失败、22 原定忽略 |
+| `cargo test --locked --offline -p ctp-md-store` | 10 PASS、0 失败、2 原定忽略 |
+| `cargo test --locked --offline --features md-store --lib md_store::` | 7 PASS、0 失败 |
+| `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` | EXIT_0 |
+| 中断的标准 LiveNode 场景及受查询修复影响的场景 | GFEX public-mass、commission-bootstrap-empty、unknown fee r1-partial 补测 3 PASS；r1-query、r1-query-canceled、r3-close-working 复测 3 PASS。合并中断前 53 个标准场景，56 个原驱动场景均取得用例级成功证据。 |
+| `run-native-command-fixture.py` 剩余隔离模式 | dated-inventory 2、startup-scope 7、canceled-fill-recovery 5、runtime-canceled-fill 8、periodic-canceled-fill 1、periodic-gross-position 1、periodic-zero-position 1、persistence 12 个单项测试成功，八个驱动均 EXIT_0。 |
+| 默认构建及原生 fixture | node_data_tester、instrument_provider_fixture 构建通过；Trader empty/rates/rates-wrong-scope/nonempty-rejected、MD login-timeout/projection-recovery、Provider lifecycle/discovery、MD history overlap 全部 EXIT_0。 |
+| `run-data-closeout.sh` | EXIT_0，外层 3 项通过、5 项 DEFERRED；Data 子驱动 22 项通过、10 项 DEFERRED（含 Arrow 独立 feature 的 Catalog roundtrip PASS）；Release 性能、真实行情、独立端及原始样本等延期按各自状态保留。 |
+| 锁定依赖及离线访问 | `cargo tree` 确认唯一 ctp2rs `c116be68` 及 `v1alpha1/ctp_v6_7_13/dynlib/union`；默认、md-store 高精度、独立 md-store 历史测试的 Linux 动态链接列表均无 CTP 厂商库，离线 Catalog 查询测试成功。Cargo.toml、Cargo.lock 未改变。 |
+
+**判定：** E1—E3.2d 的已实现离线语义和对应 fixture 范围 PASS。根驱动实际 EXIT_143，后续剩余执行项分组补验成功，完整根驱动单次退出 0 仍为 DEFERRED。P0 实际身份、费用、冻结、重启日切、结算及首发准入仍未取得目标柜台证据。分项日志保存在 `test_data/local/evidence/validation/order-semantics.PV3FZg`，Data 日志保存在 `data-closeout.Y619xO`。旧阶段记录保留其当时的验证状态，当前结论以本节为准。
+
+## E3.3：MarketToLimit（DEFERRED，2027-01-01）
+
+独立核查锁定 Core 的 MarketToLimit 初始化、价格更新、实际撮合、报告对账及外部物化路径。`OrderUpdated.price` 可更新 MarketToLimit 的价格，但 `should_reconciliation_update` 对纯价格漂移未包含该类型；外部 `MarketToLimitOrder::try_from(OrderInitialized)` 也不消费初始化 price。即使已知本地订单有真实原生转价，直接 typed 更新无法覆盖标准启动和外部恢复。交易所转价规则与 Core 首笔成交价语义有可判别差异。具体依据见[契约研究](../architecture/nautilus-adapter-contract-study.md#market-to-limit-审查2027-01-01)。当前未发现安全、完整的标准契约路径，代码不扩展 E3.3。市场转价及原生回报待独立证据；生产发送 BLOCKED。
 
 ## E3.2d：广期所即时市价语义（待验收）
 

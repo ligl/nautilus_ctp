@@ -28,9 +28,27 @@
 
 第一项已完成离线实施和标准 Core 验证。第二项已完成报告与隔离发送的范围解耦，真实首发市场、物理覆盖及费用准入仍需柜台证据。第三项已收敛费用失败时的交付行为，实际原始费用来源及本地未决恢复仍需柜台证据。第四、五项涉及生产恢复和结算契约。双向启动 gross 无 native position ID 的限制仍保留；首发限定范围须由账户实际状态证明满足。
 
+## 2027-01-01 交接复审与 P0 顺序
+
+E1—E3.2d 已取得对应离线语义、独立库/feature 和 SDK/LiveNode 夹具证据；根完整驱动在首次运行被 SIGTERM 中断，剩余组件逐项补验通过，实际提交及计数见[检查点](trader-checkpoint.md#2027-01-01e1e32d-累计离线验收)。E3.3 保持 DEFERRED，参见[锁定 Core 复核](../architecture/nautilus-adapter-contract-study.md#market-to-limit-审查2027-01-01)。生产发送 BLOCKED。
+
+仅对已有本机私有采集运行 `inventory-ctp-6713-evidence.py`、`extract-ctp-6713-evidence.py --m3-only` 和 `verify-ctp-6713-commission.py --settlement-readiness`。126 个 run 中 90 INVENTORIED、17 INCOMPLETE_OR_CONFLICT、19 MISSING_EVENTS；90 个哈希复核通过。86 个额度恢复候选和 4 个双轮本地稳定观察均缺远端交易日覆盖、私有查询交接证明。90 份原生约束聚合均未证明快照原子性与开平数量作用域。48 个只读结算候选 run，仅四次结算观察，两次正文为空，两次正文 7473 字节因 `NATIVE_SEQUENCE_UNPROVEN` 保持 BLOCKED；无一组符合当前完整作用域匹配门槛，账户关联和费率生效时间仍未证明。原始数据留本机，摘要归档于 `test_data/local/evidence/validation/order-semantics.PV3FZg`。
+
+| P0 项 | 当前边界与下一验收 |
+| --- | --- |
+| 真实身份 | 当前 `VenueOrderId`/`TradeId` 使用已知合约、交易日、原生 ID；实际全局唯一性、原始字节/作用域及 TradeId 36 字节上限须由目标柜台证据验证。先核对同账户、同合约、订单/成交及重复回报；有效原生事实与可表达身份独立判断。 |
+| 未决提交、断线重启、日切 | 复用 Core Cache 持久化、RetainUnresolved 与标准对账；同代次可查询原生选择器，跨代未确认订单缺少标准持久化选择器。隔离恢复用例已补验；真实覆盖仍 DEFERRED。首发宿主须演练停发、重启、原生查询覆盖及人工处置，保持未决结果待核实。 |
+| 资金、费用、保证金及结算 | 账户消耗实际 Available 和冻结/占用事实，估算费用须有适用条件，逐笔实收仍需同账户结算及身份证明。先取得完整适用范围账单和确认状态；依据现有原生证据及 Core reported account 路径确定最小准入，不以账户残差确定逐笔佣金。结算确认独立授权。 |
+| 物理库存及工作单冻结 | 六市场物理结构和 SHFE 隔离命令路径已有离线覆盖；目标柜台混仓、方向、活动单、部分成交/迟到成交及真实日切的重复快照须验。保留账户作用域、原生有效覆盖以及合约级命令准入边界。 |
+| 首发范围 | 需操作者明确目标账户、实际合约、允许的标准订单类型及 offset、初始仓位/活动委托和恢复范围；按上述真实事实建立最小 native admission，当前保持非测试发送门禁关闭。条件单由 Capitus 实际需求决定。 |
+
+下一项实施以首发范围和有判别力的证据为前提。缺少事实的部分为 DEFERRED 或 BLOCKED，并行推进可独立完成的标准契约验证。
+
 ## 宿主运行边界
 
 CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: false`、`filter_position_reports: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved` 和有限的启动对账超时；若启用运行期 open check，不指定 lookback。多 Adapter 共用宿主时须评估全局合成订单策略。若启用周期持仓检查，启动延迟至少覆盖 `position_check_lookback_mins * 60` 秒；窗口超出当前会话时保留未完成状态及告警。详见[宿主配置与依据](system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
+
+Capitus 本机 `develop` 的 `e2edd653` 已锁定相同 Nautilus revision，但 Adapter 锁在 `8977c9f`，Node 常驻宿主仍是明确未实现占位，Kyber 为已确认需求、尚未实现。联调 **BLOCKED** 于实际宿主及控制接口。锁定 Core 提供 `Controller::start_strategy/stop_strategy`、`RiskEngine::set_trading_state` 和标准风险事件；`Reducing` 单笔提交要求准确开放仓位及 ReduceOnly，拒绝列表提交，已由 CTP 的独立日期桶用例验证。Node 负责真实生命周期与风险限制应用，Kyber 消费标准订单、成交、持仓、账户和风险状态并监督控制结果。账户、策略、合约等交叉作用域应由宿主依标准机制验证；Core 的全局 TradingState 不能自动表达所有作用域。重启须恢复生效的人工限制后再启动策略。Capitus 的 [Node](https://github.com/ligl/capitus/blob/e2edd653/crates/node/README.md) 和 [Kyber](https://github.com/ligl/capitus/blob/e2edd653/docs/architecture/kyber/kyber.md) 提供职责依据。后续依实际宿主完成独立锁定版本接入验证。
 
 ## 怎样解读回归门禁
 

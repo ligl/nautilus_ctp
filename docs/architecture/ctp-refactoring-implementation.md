@@ -40,9 +40,25 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 - **CFFEX 深度市价（E3.2c，结构及报告）。** 独立标准 Market IOC 必须通过原始 Core 初始化 tags 明确选择 `ctp.market_depth=1` 或 `ctp.market_depth=5`；分别映射 BestPrice/IOC/AV、FiveLevelPrice/IOC/AV，LimitPrice=0 仅为占位。不接受缺省/重复/其他档位、Limit 附带档位、保护价混用、其他交易所使用档位、FOK/Day/GTC 或转限价。原生快照及现有有界订单见证保留档位；本地恢复重读初始化，已证明身份的查询/对账核对原始档位，重复原生事实不允许档位改变。标准 OrderStatusReport 只能表达 Market IOC 的状态、成交量及无限价属性，不能独立恢复外部原始档位；不伪造初始化 tag，外部对账物化的订单不要求原本不存在的 tag。无行情替代、无额外持久化、无 Core 修改。柜台/合约准入及原生发送保持未验证、门禁不变；转限价另行处理。见[当前验证记录](../testing/trader-checkpoint.md#e32c中金所深度市价语义待验收)。
 - **GFEX 即时市价（E3.2d，结构及报告）。** GFEX 期货的市价 FAK/FOK 复用已有无用户保护价的独立 Market IOC/FOK 路径：AnyPrice/IOC/AV 或 CV，LimitPrice=0 为协议占位；交易所按方向的涨跌停板参与撮合，不由 Adapter 读取当前行情生成伪限价。订单报告保留 Market、原始 TIF 及真实成交事实；未知组合、非零占位、深度/保护价标签、Market Day/GTC、剩余转限价仍拒绝。规则及通用 CTP 结构有证据，当前 6.7.13 GFEX 实际柜台请求、回报及合约准入仍未实证，不扩大隔离发送范围；详见[验证记录](../testing/trader-checkpoint.md#e32d广期所即时市价语义待验收)。
 - **查询一致性补验。** 已确认的本地 CFFEX Market 的运行期 `QueryOrder` 与标准查询均从 Core 原始初始化读取预期档位，核对实际匹配的原生行；已有同代次原生见证的活动及终态查询均校验档位不变。外部物化订单仍使用实际标准报告，不需虚构原始档位标签。
+- **MarketToLimit（E3.3，DEFERRED）。** 当前不开放原生转换、活动恢复或标准报告映射。锁定 Core 的价格更新事件能够表达转限价，但纯价格漂移对账与外部初始化仍有缺口；六所转价及原始指令语义亦须分别核实。详见[契约研究](nautilus-adapter-contract-study.md#market-to-limit-审查2027-01-01)。
 - **逻辑与物理可平量。** Core 拥有策略逻辑仓位；Adapter 只以独立的柜台持仓、工作委托与适用今昨规则判断原生约束。一侧证据失效并不作废无关标准报告；不得把账户总体可用量当作每个策略都可重复使用的额度。[交易所规则](../design/ctp-exchange-rules-design.md)限定 offset、费用与已知证据。
 - **隔离命令范围。** 启动 MassStatus 与重复报告使用标准请求范围；完整原生快照保留会话 OrderRef 分配证据。隔离发送确认选定合约及 SHFE 规则，恢复活动单的身份、条款及逻辑平仓冲突按合约限制命令。范围外已识别市场的事实继续走报告路线；原生引用分配失败关闭本代次发送并保留有效报告。物理持仓/冻结投影仍按选定可发送范围维护，无法确认的身份及无效物理覆盖保持保守限制，共享资金涉及未知费用时继续限制开仓。
 - **费用和资金。** CTP 原生成交行不能直接提供逐笔实收手续费；可表达的首次成交费用、账户报告和历史恢复使用各自的证据，不以资金残差反推未知手续费，不用当前费率为历史成交重定价。标准成交/报告、估算与最终结算不能混为一谈。 缺费用的私有标准成交不交付、不消费已交付去重键，继续接受有效重放/标准对账；隔离命令限制受影响合约及新增资金暴露。缺费用的本地 typed 成交停止当前代次，Core 保留未决订单，须由宿主重建会话和标准对账。原生 CTP 成交回调和查询均缺逐笔实收费用，恢复来源需独立证明。
 - **断线与恢复。** 未决发送、原生会话失效或缺少经济事实时不宣告交易就绪。重新建立会话后由宿主使用 Core 持久化和标准对账恢复；不另建影子订单账本、不因重连重发命令。不支持的启动情形、目标柜台实证、容量和经济最终性见[上线清单](../testing/production-readiness.md)。
 
 [锁定版 Core 调用路径](nautilus-adapter-contract-study.md)解释上述区分；[当前验收记录](../testing/trader-checkpoint.md)只证明对应提交、SDK、样本和环境。离线 fixture 不是实际生产准入。
+
+### 六市场订单语义复审（2027-01-01）
+
+下列矩阵覆盖现有单腿投机期货的结构。六市场开仓均为新逻辑仓位的 Open，Limit Day/IOC/FOK 均有原生 GFD/AV、IOC/AV、IOC/CV 编解码测试。产品、数量及交易阶段的柜台准入仍为 DEFERRED；已验隔离发送范围为 SHFE Limit，正式发送 BLOCKED。
+
+| 市场 | 标准减仓意图与原生偏移 | Market IOC/FOK 原生转换及报告边界 |
+| --- | --- | --- |
+| SHFE | CloseToday/CloseYesterday；无标签依唯一足量桶或显式优先策略选择完整单腿 | 保护价标签表达明确意图，实际 wire、保护价回报和同日价格界限采证待验 |
+| INE | 同 SHFE，物理库存和柜台准入独立验证 | 同 SHFE，保护价 wire 及实际报告 DEFERRED |
+| DCE | Close，总可平量；实际今昨扣减与计费分档独立 | IOC/FOK AnyPrice，零价占位；标准 Market 报告保留真实成交 |
+| CZCE | Close，总可平量；独立费用证据 | IOC AnyPrice，FOK 缺规则及柜台证据，保持拒绝 |
+| CFFEX | Close，总可平量；独立费用证据 | IOC BestPrice/FiveLevelPrice，原始档位由明确标签选择；标准报告缺档位属性，已证本地身份与原生见证校验档位 |
+| GFEX | Close，总可平量；混合计费规则待证 | IOC/FOK AnyPrice，零价占位；实际柜台编码、回报和合约准入 DEFERRED |
+
+一致性审查使用标准 Core `OrderInitialized`、`OrderContext`、Cache 关联、ExecutionEngine 命令交接及实际 RiskEngine Reducing 消费。已有 `ReduceOnly` 必须匹配精确仓位与完整可平量；两日期桶规划交给调用者逐腿发独立订单，每个 ClientOrderId 有独立身份与风控。显式订单列表仅覆盖已验证的独立 Day 限价平仓腿，Reducing 状态拒绝列表提交。数量维持正整手及原始委托量，限价按合约网格，Market 真实成交价格仍按网格校验；费用、累计成交、撤单剩余、重复及乱序回报分别基于原生事实校验，允许 Core 应用已验证的迟到成交。即时单异常部分成交不能因 FOK 意图被舍弃。原生冻结释放按实际未成交余量/已交付成交及有效库存见证；会话失效时重建并对账。实际跨日覆盖、两侧逻辑持仓恢复、混合冻结、真实费用等 P0 继续依赖[生产清单](../testing/production-readiness.md)。
