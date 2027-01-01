@@ -30,7 +30,7 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 执行客户端准备标准[报告任务](../../src/execution/report_tasks.rs)，[报告模块](../../src/execution/reports.rs)按订单、成交、持仓与 MassStatus 组织转换；[私有事实路由](../../src/execution/routing.rs)维持唯一代次锁及交付见证。[TraderWorker](../../src/execution/worker.rs)持有串行原生请求和生命周期，[LocalOrders](../../src/execution/orders.rs)持有本地原生选择器索引及终态见证，隔离发送准入与[物理可用量](../../src/execution/worker/availability.rs)不改变 Core 的标准订单/仓位所有权。
 
 
-- **标准查询和报告。** 账户为 reported 而非 calculated。启动 MassStatus 遵守请求的合约范围；查询完整性和经济事实在相应范围内验证。实时私有流仍按会话处理。显式方向零仓与缺行不同。显式的单向数量差异交给 Core 应用真实成交并判断对账结果；仅保留未覆盖的非零敞口、缺少开仓覆盖的平仓以及无原生仓位身份时可能被净额掩盖的双向敞口约束。运行期可报告同一合约两个方向的数量；启动时缺少柜台仓位身份的双向持仓仍受限。适用宿主必须启用仓位报告并禁止合成仓位纠正（`filter_position_reports: false`、`generate_missing_orders: false`）；锁定公开 factory/客户端接口无法强制该 Core 配置。
+- **标准查询和报告。** 账户为 reported 而非 calculated。启动 MassStatus 遵守请求的合约范围；查询完整性和经济事实在相应范围内验证。实时私有流仍按会话处理。显式方向零仓与缺行不同。显式的单向数量差异交给 Core 应用真实成交并判断对账结果；仅保留未覆盖的非零敞口、缺少开仓覆盖的平仓以及无原生仓位身份时可能被净额掩盖的双向敞口约束。运行期可报告同一合约两个方向的数量；启动时若现有开放仓位及未入账、已归属的实际成交均支持 Core Netting，保留原生查询实报的多空两条方向报告（含零），由 Core 比较净量和两侧数量。Hedging、混合 OMS、无法归属的双向敞口及缺失必要方向仍受覆盖约束。适用宿主必须启用仓位报告并禁止合成仓位纠正（`filter_position_reports: false`、`generate_missing_orders: false`）；锁定公开 factory/客户端接口无法强制该 Core 配置。
 - **身份、订单及迟到成交。** 使用原生订单/成交身份和代次证据；接受确认过的事实并按标准路线交付。重复回报去重，冲突不作为重放。对累计成交、撤单剩余和迟到成交分别检查：真实执行时间不晚于已知撤单时间；先交付合格未入账成交，再完成相应终态。不能凭接收顺序认定交易顺序，不能仅据终态删除仍需的见证。
 - **标准订单意图（E1/E2.1/E2.2）。** CTP 客户端默认 Hedging OMS，遵循 Core 策略的 Hedging/Netting 覆盖。Hedging 使用命令的明确仓位关联；Netting 从 Core Cache 的策略及合约取得唯一且作用域一致的仓位，允许命令省略 PositionId。新仓、同方向加仓及已关闭且无冲突工作单的仓位重开映射 Open；关联开放仓位的反向订单（含非 ReduceOnly）映射 Close 意图，须完整满足逻辑与物理可平量。ReduceOnly 必须对应方向相反的开放仓位；跨零仓和无明确目标的减仓拒绝。DCE/CZCE/CFFEX/GFEX 的无标签减仓单腿结构映射为 Close；SHFE/INE 的无标签减仓先保留为未分配的日期桶意图，在 Worker 同一代次/交易日的有效物理库存上执行 `CtpExecutionClientConfig.close_priority`。None 不设默认优先级、仅唯一足量单桶可执行；Some 使用既有 TodayFirst/YesterdayFirst/TodayOnly/YesterdayOnly 完整分配语义，只有分配结果恰为完整单腿时才发送对应 Offset。优先桶部分足量产生两腿时即使另一桶能单独满足也不改优先级；须跨桶、策略所限桶不足、物理量未知或无配置的双桶歧义时拒绝。不隐式拆单、缩量、发送普通 Close 或变更显式 Offset；独立 OrderList 的每笔减仓使用相同原生偏移规则及 Core 逻辑可平量；普通 Close 市场不应用日期优先配置。可选 `ctp.offset` 保留精确控制，标签重复、未知或与标准意图/交易所规则冲突时拒绝。恢复从 Core 初始化和关联重建可确定的意图；自动日期桶平仓依据已确认原生委托身份、条款及已保留成交 offset，不根据当前库存重选或重发；成交后获得的开仓 PositionId 不作为原始平仓目标；未成交的恢复加仓保留 Core 关联。Hedging 中无仓位目标的 ReduceOnly 仍拒绝；Netting 可复用现有唯一 Core 仓位。已归属的标准订单报告保留 Core 原始 ReduceOnly 标记，实际 native offset 独立用于成交、恢复和方向覆盖校验。结构识别不扩大隔离发送范围或正式构建能力。
 - **跨日期桶平仓计划（E2.3）。** 原生策略可用 `close::plan_position_close(&cache, position_id, quantity, priority)`（可由 DataActorNative 的只读 Cache 借用调用），从精确 Core PositionId 取得账户、合约、方向及扣除已交接/在途/活动减仓后的逻辑可平量，读取对应账户/合约的 `CloseAvailability` 最新缓存快照。与执行命令预检共享逻辑可平量算法；None 在日期市场仅允许唯一完整桶，显式优先策略允许有序两腿，普通市场忽略日期优先策略。计划不预留、无发送权限、不保证时效或原子完成。各腿由调用者使用独立 ClientOrderId、同一 PositionId、ReduceOnly 和显式 offset 标签分别走标准 Strategy.submit_order / RiskEngine / ExecutionEngine；Core Reducing 不接受 SubmitOrderList，不能用列表或 Adapter 隐式子单绕过。每腿须独立通过风控和现有逻辑/物理准入，独立处理拒绝、部分成交、撤单及重新规划。未改变单笔订单自动选择、列表边界、恢复身份和发送门禁。
@@ -71,7 +71,7 @@ MD 的有序前置表示同一逻辑服务，传输恢复不等同数据连续�
 
 当前未对齐部分：
 
-- 跨零仓反手要求独立平仓和开仓原生意图，单笔标准订单无法保持 CTP 原生单腿身份及数量，禁止隐式拆单。双向 gross 启动恢复仍受当前门禁；新版 Core 的 Netting 多报告路径需要专门验证。
+- 跨零仓反手要求独立平仓和开仓原生意图，单笔标准订单无法保持 CTP 原生单腿身份及数量，禁止隐式拆单。双向 gross 已知 Netting 跨策略启动使用新版 Core 的多报告路径；Hedging、混合 OMS、无已知归属或缺必要原生方向的恢复仍受门禁。
 - CZCE FOK 和 CFFEX FOK 缺少已证规则/原生条件。SHFE/INE 市价保护价仍有 wire 与报告表达缺口。Market Day/GTC、MarketToLimit 不支持；真实市价资金、交易所准入和跨会话历史恢复实证仍待补。
 - 联动列表（OTO/OCO/OUO）尚无完整标准命令与原生生命周期映射。独立列表已验收，同 Venue 跨合约列表已有 SHFE 与 DCE 同列表隔离执行样本。跨产品实际资金、保证金及其他组合的柜台准入仍待证。Core Reducing 不接受列表。
 - 产品、交易阶段、真实资金/手续费、原生数量约束、历史及日切覆盖仍须取得实际证据；六所正式 native dispatch 均 BLOCKED。

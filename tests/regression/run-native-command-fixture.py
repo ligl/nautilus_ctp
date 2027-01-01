@@ -425,6 +425,8 @@ def main():
                        help="run supported Market and independent OrderList lifecycle cases")
     modes.add_argument("--position-lifecycle", action="store_true",
                        help="run six-market Hedging and Netting position semantics and recovery")
+    modes.add_argument("--netting-gross-startup", action="store_true",
+                       help="verify Netting directional startup comparison and retained fill recovery")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -442,7 +444,7 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit or args.market_and_list or args.position_lifecycle:
+        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup:
             market_cases = {
                 "SHFE": ("e5-list-reject", "e5-list-mixed"),
                 "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
@@ -451,7 +453,11 @@ def main():
                 "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
             }
             for market, symbol in markets:
-                if args.position_lifecycle:
+                if args.netting_gross_startup:
+                    cases = ("e7-netting-gross-match", "e7-netting-gross-difference", "e7-netting-gross-fill")
+                    if market == "SHFE":
+                        cases += ("e7-netting-gross-zero", "e7-netting-gross-missing", "e7-netting-gross-mixed")
+                elif args.position_lifecycle:
                     cases = ("e6-hedging", "e6-netting", "e6-hedging-recovery", "e6-netting-recovery")
                 else:
                     cases = (("e4-limit-day", "e4-limit-ioc", "e4-limit-fok", "r3-close-working")
@@ -464,6 +470,8 @@ def main():
                     inserts = (0 if recovery or no_quote else 1 if single else 2 if open_list
                                else 6 if args.position_lifecycle else 4)
                     actions = 0 if single or open_list or no_quote else 1
+                    if args.netting_gross_startup:
+                        inserts = actions = 0
                     child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                      CTP_FIXTURE_FEE_MARKET=market, CTP_FIXTURE_FEE_SYMBOL=symbol)
                     print(f"standard fixture {scenario}, market={market}", flush=True)

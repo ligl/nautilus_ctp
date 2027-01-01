@@ -18,8 +18,8 @@ use crate::{
     execution::native_facts::{contract, matches_native, resolve_instrument, trading_date},
 };
 
-pub(in crate::execution) enum PositionReportScope {
-    Startup,
+pub(in crate::execution) enum PositionReportScope<'a> {
+    Startup(&'a HashSet<InstrumentId>),
     Query(Option<InstrumentId>),
 }
 
@@ -31,11 +31,11 @@ pub(in crate::execution) fn independent_position_reports(
     observed: UnixNanos,
     cache: &Cache,
     account: AccountId,
-    selection: PositionReportScope,
+    selection: PositionReportScope<'_>,
 ) -> Result<Vec<PositionStatusReport>> {
     trading_date(day)?;
     let scope = match selection {
-        PositionReportScope::Startup => None,
+        PositionReportScope::Startup(_) => None,
         PositionReportScope::Query(instrument) => instrument,
     };
     let mut quantities = HashMap::<InstrumentId, [Option<i64>; 2]>::new();
@@ -91,7 +91,11 @@ pub(in crate::execution) fn independent_position_reports(
         // Runtime can compare observed directions even at zero quantity.
         // Startup keeps one flat report for an explicitly observed flat instrument.
         let (long, short, flat) = match selection {
-            PositionReportScope::Startup => {
+            PositionReportScope::Startup(netting) if netting.contains(&id) && long.is_some() && short.is_some() => {
+                // The Netting consumer compares both observed directions, including zero.
+                (long, short, None)
+            }
+            PositionReportScope::Startup(_) => {
                 let long = long.filter(|qty| *qty > 0);
                 let short = short.filter(|qty| *qty > 0);
                 (

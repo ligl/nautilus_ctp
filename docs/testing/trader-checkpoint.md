@@ -2,6 +2,21 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-01：六市场 Netting 双方向启动恢复
+
+基线 `ce75a814181021c3e338a2dab6eea8b4818863ca`，仍锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 和官方 SDK 6.7.13。启动 MassStatus 在现有开放仓位及未应用、已归属的原生成交均支持 Core Netting 时，保留实报 Long/Short 方向数量（含显式零）。Core 应用真实成交后比较方向数量与净量，Adapter 不要求先与 Core 数量相等；不补造缺失方向、仓位身份或价格。混合/Hedging、未归属及缺必要方向的双向恢复保持限制。宿主仍须使用 `generate_missing_orders=false` 与 `filter_position_reports=false`。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --netting-gross-startup` | 21 PASS、EXIT_0。六市场各 3 项：两个不同策略的多空 Netting 一致、净量相等但两侧数量不一致、真实未入账成交恢复。SHFE 额外显式双零、缺方向及混合 OMS 三项。 |
+| 最终订单仓位关联及精确方向报告形状约束后原生补测 | SHFE 未入账成交、GFEX 两侧数量差异各 1 PASS，EXIT_0 |
+| 默认 `cargo test --locked --offline --lib execution::` | 110 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 110 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+| `run-native-command-fixture.py --startup-scope` | 7 PASS、EXIT_0，覆盖原启动范围、单向/Flat 差异、费用缺失与原生分配器不可用 |
+
+实测一致场景启动后保持原两个策略仓位、订单、TradeId、数量和费用。缺失成交场景仅通过原生查询恢复真实成交、由 Core 建立第二个净仓并完成启动；同净量不同方向数量及双零差异由 Core 拒绝启动，缺方向与混合 OMS 在报告覆盖边界拒绝。六市场矩阵及补测均验证零原生报撤单调用和一次 SDK 释放。Rust 使用 `RUSTFLAGS=-D warnings`，本批未重复根全量回归。目标柜台历史完整性、费用、实际库存与生产发送保持 DEFERRED/BLOCKED。详见[当前运行契约](../architecture/ctp-refactoring-implementation.md)。
+
 ## 2027-01-01：订单语义与 md-store 分支合并验收
 
 合并父提交为本地 `7e8c2f7e1be712b55c3fe8a5d3e0a77b3876a3c3` 与远端 `3d832614371aebdcceb480b0bef7ae6b4e0568d5`，唯一文档冲突保留双方完整验证记录。合并工作树未更改依赖或发送门禁，实际严格离线复验如下。

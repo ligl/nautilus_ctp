@@ -1039,7 +1039,7 @@ fn independent_position_projection_does_not_require_history_or_freeze_consistenc
         1.into(),
         &cache,
         account,
-        PositionReportScope::Startup,
+        PositionReportScope::Startup(&std::collections::HashSet::new()),
     )
     .unwrap();
     assert_eq!(startup.len(), 1);

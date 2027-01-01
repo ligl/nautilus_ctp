@@ -216,7 +216,7 @@ impl ExecutionClientFactory for FixtureFactory {
             let (open, close) = if fee_mode == "settlement-cents" {
                 (Decimal::new(311, 2), Decimal::new(314, 2))
             } else { (Decimal::from(2), Decimal::from(3)) };
-            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) {
+            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) || scenario.starts_with("e7-netting-gross-") {
                 let symbol = std::env::var("CTP_FIXTURE_FEE_SYMBOL").unwrap_or_else(|_| "rb2701".into());
                 crate::common::enums::future_id(config.exchanges[0], symbol.trim_end_matches(|c: char| c.is_ascii_digit()), 2027, 1)?
             } else { "rb2701-XSGE.CTP".parse()? };
@@ -257,7 +257,7 @@ fn working_close_recovery(scenario: &str) -> bool {
 }
 
 fn fixture_oms(scenario: &str) -> OmsType {
-    if scenario.starts_with("e6-netting") { OmsType::Netting } else { OmsType::Hedging }
+    if scenario.starts_with("e6-netting") || scenario.starts_with("e7-netting-gross-") { OmsType::Netting } else { OmsType::Hedging }
 }
 
 fn lifecycle_tif(scenario: &str) -> Option<TimeInForce> {
@@ -523,6 +523,10 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario.starts_with("e7-netting-gross-") {
+            self.finish(OrderStatus::Filled);
+            return Ok(());
+        }
         if self.scenario == "e5-market-ioc-no-quote" {
             return self.submit_lifecycle_order("O-OPEN", OrderSide::Buy, 1, None, false);
         }
@@ -1182,7 +1186,7 @@ async fn native_live_node_orders() -> Result<()> {
         "e3-ioc-partial" | "e3-ioc-empty" | "e3-fok-empty" | "e5-market-ioc-partial"
         | "e5-market-ioc-empty" | "e5-market-fok-empty" | "e5-market-one-empty"
         | "e5-market-five-partial" => OrderStatus::Canceled,
-        _ if lifecycle_tif(&scenario).is_some() => OrderStatus::Filled,
+        _ if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e7-netting-gross-") => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -1309,6 +1313,62 @@ async fn native_live_node_orders() -> Result<()> {
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
+    if scenario.starts_with("e7-netting-gross-") {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::{LiquiditySide, OrderType}, events::OrderEventAny,
+            identifiers::StrategyId, orders::{LimitOrder, OrderAny}, position::Position};
+        let instrument: nautilus_model::instruments::InstrumentAny = definition.clone().into();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let client = ClientId::from("CTP");
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument.clone())?;
+        for (name, strategy, side, sys, trade) in [
+            ("O-GROSS-LONG", "FIXTURE-001", OrderSide::Buy, "42", "74"),
+            ("O-GROSS-SHORT", "OTHER-002", OrderSide::Sell, "43", "75"),
+        ] {
+            let strategy = StrategyId::from(strategy);
+            let owner = ClientOrderId::from(name);
+            let oms = if side == OrderSide::Sell && scenario == "e7-netting-gross-mixed" {
+                OmsType::Hedging
+            } else { OmsType::Netting };
+            cache.set_strategy_oms_type(strategy, oms);
+            let missing = side == OrderSide::Sell && scenario == "e7-netting-gross-fill";
+            let day = if missing { "20261201" } else { "20261130" };
+            let at = native_facts::event_time(day, "09:00:00")?;
+            let venue = native_facts::order_id(fee_id, day, sys)?;
+            let price = Price::from("3100");
+            let position_id = PositionId::new(format!("{fee_id}-{strategy}"));
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, fee_id, owner, side, Quantity::from(1), price,
+                TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+                None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, fee_id, owner, account, UUID4::new(), at, at, None,
+            )))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false, None,
+            )))?;
+            if missing {
+                cache.add_order(order, None, Some(client), false)?;
+            } else {
+                let trade = TradeId::new_checked(format!("{fee_id}:{day}:{trade}"))?;
+                let fill_at = native_facts::event_time(day, "09:00:01")?;
+                let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), day.into())]
+                    .into_iter().collect();
+                let fill = OrderFilled::new(trader, strategy, fee_id, owner, venue, account, trade,
+                    side, OrderType::Limit, Quantity::from(1), price, Currency::CNY(),
+                    LiquiditySide::NoLiquiditySide, UUID4::new(), fill_at, fill_at, false,
+                    Some(position_id), Some(Money::from("2 CNY")), Some(info), None);
+                order.apply(OrderEventAny::Filled(fill.clone()))?;
+                cache.add_order(order, Some(position_id), Some(client), false)?;
+                cache.add_position(&Position::new(&instrument, fill), oms)?;
+            }
+        }
+        cache.build_index();
+    }
     if matches!(scenario.as_str(), "e2-split-reducing" | "e3-split-reducing") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType, TradingState},
@@ -1645,6 +1705,47 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario.starts_with("e7-netting-gross-") {
+        let success = matches!(scenario.as_str(), "e7-netting-gross-match" | "e7-netting-gross-fill");
+        if success {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+        } else {
+            let error = run.expect_err("Unresolved gross position must stop startup");
+            let expected = if matches!(scenario.as_str(), "e7-netting-gross-difference" | "e7-netting-gross-zero") {
+                "Unresolved positions during startup reconciliation"
+            } else { "cannot be reconciled" };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(terminal.borrow().is_none(), "Strategy ran despite unresolved gross position");
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 2);
+            let positions = cache.positions_open_refs(None, Some(&fee_id), None, None, None);
+            assert_eq!(positions.len(), 2);
+            for (name, side, strategy) in [
+                ("O-GROSS-LONG", PositionSide::Long, "FIXTURE-001"),
+                ("O-GROSS-SHORT", PositionSide::Short, "OTHER-002"),
+            ] {
+                let order = cache.order(&ClientOrderId::from(name)).unwrap();
+                let position = positions.iter().find(|p| p.side == side).unwrap();
+                assert_eq!(position.id, PositionId::new(format!("{fee_id}-{strategy}")));
+                assert_eq!(position.quantity, Quantity::from(1));
+                assert_eq!(position.events.len(), 1);
+                assert_eq!(position.commissions(), vec![Money::from("2 CNY")]);
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert_eq!(order.trade_ids().len(), 1);
+                assert_eq!(order.filled_qty(), Quantity::from(1));
+                assert_eq!(order.position_id(), Some(position.id));
+                assert_eq!(cache.oms_type(&position.id), Some(if side == PositionSide::Short
+                    && scenario == "e7-netting-gross-mixed" { OmsType::Hedging } else { OmsType::Netting }));
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if let Some(expected) = match canceled_recovery.as_deref() {
         Some("missing-fee") => Some("no proven original commission"),
         Some("missing-trade") => Some("lacks authoritative trade coverage"),

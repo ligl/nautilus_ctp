@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_common::cache::Cache;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, PositionSide},
+    enums::{OmsType, OrderSide, OrderStatus, PositionSide},
     events::OrderEventAny,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -291,23 +291,6 @@ pub(super) fn compose_mass_rows(
             canceled_fill_deltas: &canceled_fill_deltas,
         },
     )?;
-    let positions = independent_position_reports(
-        native_positions,
-        day,
-        observed,
-        cache,
-        account,
-        PositionReportScope::Startup,
-    )?;
-    // Startup evaluates unattributed hedged exposure differently from the
-    // runtime gross comparison. The adapter has no native position IDs.
-    ensure!(
-        positions
-            .windows(2)
-            .all(|pair| pair[0].instrument_id != pair[1].instrument_id),
-        "CTP gross dual-sided position cannot be reconciled at startup without venue position identity"
-    );
-
     // Missing previously booked same-day fills also cannot certify complete
     // current-day evidence. This is not a status equality check.
     let reported_fills: HashSet<_> = fills
@@ -339,6 +322,10 @@ pub(super) fn compose_mass_rows(
     let mut mass = ExecutionMassStatus::new(client, account, venue, observed_from, None);
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
+    let netting = netting_report_instruments(cache, &mass, scope);
+    let positions = independent_position_reports(
+        native_positions, day, observed, cache, account, PositionReportScope::Startup(&netting),
+    )?;
     mass.add_position_reports(positions);
     ensure_cache_covered(cache, &mass, day, scope, &native_offsets)?;
     Ok(mass)
@@ -458,6 +445,38 @@ pub(in crate::execution) fn ensure_active_order_coverage(
     Ok(())
 }
 
+/// Core's startup side comparison is available only when the positions
+/// and unapplied, attributed fills establish Netting for the instrument.
+fn netting_report_instruments(cache: &Cache, report: &ExecutionMassStatus, scope: &MassScope<'_>) -> HashSet<InstrumentId> {
+    let mut netting = HashMap::<InstrumentId, bool>::new();
+    for position in cache.positions_open_refs(None, None, None, Some(&report.account_id), None) {
+        if scope.includes(position.instrument_id) {
+            *netting.entry(position.instrument_id).or_insert(true) &=
+                cache.oms_type(&position.id) == Some(OmsType::Netting);
+        }
+    }
+    let orders = report.order_reports();
+    for fill in report.fill_reports().values().flatten() {
+        let owner = orders.get(&fill.venue_order_id).and_then(|order| order.client_order_id);
+        let order = owner.and_then(|id| cache.order(&id));
+        if order.as_ref().is_some_and(|order| order.trade_ids().contains(&&fill.trade_id)) {
+            continue;
+        }
+        let known_netting = order.is_some_and(|order| {
+            let indexed = cache.position_id(&order.client_order_id()).copied();
+            let actual = order.position_id();
+            !order.strategy_id().is_external()
+                && cache.resolve_oms_type_with_fallback(order.strategy_id(), || OmsType::Hedging) == OmsType::Netting
+                && indexed.zip(actual).is_none_or(|(indexed, actual)| indexed == actual)
+                && indexed.or(actual).is_none_or(|id| {
+                    cache.position_ref(&id).is_none() || cache.oms_type(&id) == Some(OmsType::Netting)
+                })
+        });
+        *netting.entry(fill.instrument_id).or_insert(true) &= known_netting;
+    }
+    netting.into_iter().filter_map(|(id, known)| known.then_some(id)).collect()
+}
+
 /// Preserve missing-position coverage and reject gross states which the
 /// locked startup consumer cannot compare by direction without position IDs.
 /// Explicit single-direction differences belong to Core reconciliation;
@@ -508,14 +527,20 @@ fn ensure_position_report_coverage(
             .checked_add(if closes { -delta } else { delta })
             .context("CTP fill gross overflow")?;
     }
-    for row in report.position_reports().values().flatten() {
-        ensure!(row.position_side != PositionSide::Flat || row.quantity.is_zero(),
+    let netting = netting_report_instruments(cache, report, scope);
+    for (instrument, rows) in report.position_reports() {
+        ensure!(rows.iter().all(|row| row.position_side != PositionSide::Flat || row.quantity.is_zero()),
             "CTP nonzero flat report");
-        let long = gross.remove(&(row.instrument_id, PositionSide::Long)).unwrap_or_default();
-        let short = gross.remove(&(row.instrument_id, PositionSide::Short)).unwrap_or_default();
+        let both_sides = rows.iter().any(|row| row.position_side == PositionSide::Long)
+            && rows.iter().any(|row| row.position_side == PositionSide::Short);
+        let comparable = rows.len() == 2 && both_sides && netting.contains(&instrument);
+        ensure!(rows.len() == 1 || comparable,
+            "CTP gross dual-sided position cannot be reconciled at startup without venue position identity");
+        let long = gross.remove(&(instrument, PositionSide::Long)).unwrap_or_default();
+        let short = gross.remove(&(instrument, PositionSide::Short)).unwrap_or_default();
         ensure!(long >= Decimal::ZERO && short >= Decimal::ZERO,
             "CTP close fills lack covered opening exposure");
-        ensure!(long.is_zero() || short.is_zero(),
+        ensure!(comparable || long.is_zero() || short.is_zero(),
             "CTP projected Core gross position cannot be reconciled without venue position identity");
     }
     ensure!(

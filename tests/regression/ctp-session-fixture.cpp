@@ -903,6 +903,28 @@ public:
                 if (gross_recovery) emit(fee_symbol(), THOST_FTDC_PD_Short, 1);
             }
         }
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strncmp(scenario, "e7-netting-gross-", 17) == 0) {
+            const bool zero = std::strcmp(scenario, "e7-netting-gross-zero") == 0;
+            const int quantity = zero ? 0 : std::strcmp(scenario, "e7-netting-gross-difference") == 0 ? 2 : 1;
+            const auto gross = [&](char direction, bool today) {
+                CThostFtdcInvestorPositionField row{};
+                std::strcpy(row.BrokerID, "0000");
+                std::strcpy(row.InvestorID, "investor");
+                std::strcpy(row.ExchangeID, fee_market());
+                std::strcpy(row.InstrumentID, fee_symbol());
+                std::strcpy(row.TradingDay, "20261201");
+                row.HedgeFlag = THOST_FTDC_HF_Speculation;
+                row.PosiDirection = direction;
+                row.PositionDate = today ? THOST_FTDC_PSD_Today : THOST_FTDC_PSD_History;
+                row.Position = quantity;
+                row.TodayPosition = today ? quantity : 0;
+                spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+            };
+            gross(THOST_FTDC_PD_Long, false);
+            if (std::strcmp(scenario, "e7-netting-gross-missing") != 0)
+                gross(THOST_FTDC_PD_Short, std::strcmp(scenario, "e7-netting-gross-fill") == 0);
+        }
         if (public_mass()) {
             const auto scope = std::getenv("CTP_FIXTURE_MASS_SCOPE");
             const int quantity = scope && std::strcmp(scope, "funded-position-difference") == 0 ? 2
@@ -1014,6 +1036,14 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strcmp(scenario, "e7-netting-gross-fill") == 0) {
+            auto row = private_order_row(false, true, "102", "     43");
+            std::strcpy(row.ExchangeID, fee_market());
+            std::strcpy(row.InstrumentID, fee_symbol());
+            row.Direction = THOST_FTDC_D_Sell;
+            spi_->OnRspQryOrder(&row, nullptr, id, false);
+        }
         if (const auto* phase = std::getenv("CTP_FIXTURE_DATED_INVENTORY")) {
             if (std::strcmp(phase, "after") == 0) {
                 auto rb = private_order_row(false, false, "101", "     42");
@@ -1389,6 +1419,19 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strcmp(scenario, "e7-netting-gross-fill") == 0) {
+            if (std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            auto row = private_trade_row();
+            std::strcpy(row.OrderRef, "102");
+            std::strcpy(row.OrderSysID, "     43");
+            std::strcpy(row.TradeID, "75");
+            std::strcpy(row.ExchangeID, fee_market());
+            std::strcpy(row.InstrumentID, fee_symbol());
+            row.Direction = THOST_FTDC_D_Sell;
+            spi_->OnRspQryTrade(&row, nullptr, id, false);
+        }
         if (const auto recovery = std::getenv("CTP_FIXTURE_RUNTIME_CANCELED_FILL")) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
