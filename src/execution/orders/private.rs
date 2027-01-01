@@ -297,7 +297,7 @@ impl TraderWorker {
                     order.venue = Some((venue, Arc::clone(observation)));
                     self.emitter.try_send_order_event(OrderEventAny::Accepted(OrderAccepted::new(
                         self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
-                        venue, self.emitter.account_id(), UUID4::new(), report.ts_accepted, now(), false,
+                        venue, self.emitter.account_id(), UUID4::new(), report.ts_accepted, now(), false, None,
                     )))?;
                 }
                 order.ensure_query_acceptance(&self.emitter, *at)?;

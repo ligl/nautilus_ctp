@@ -72,7 +72,7 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 根 `Cargo.toml` 同时是 Adapter 包和 Rust workspace，统一 Nautilus Git revision 与默认 feature；根 `Cargo.lock` 锁定 Adapter、`ctp-md-store` 和 `tests/core-consumers`。成员只继承根的依赖声明，并启用实际需要的 features。根命令默认只构建 Adapter，其他包可用 `-p` 或原有 `--manifest-path` 单独选择。仅使用原生 SDK、不依赖 Nautilus 的 `tools/ctp-capture` 保留独立 workspace 和锁文件。原生接入始终编译锁定的上期技术官方 CTP SDK 绑定；独立 md-store package 不要求运行时原生会话。
 
-- Rust 1.100.1（Edition 2024，与锁定 Nautilus 版本一致）。
+- Rust 1.101.0（Edition 2024，与锁定 Nautilus 版本一致）。
 - ctp2rs 0.2.0 使用纯 Rust 解析随源码提供的原厂头文件并生成绑定；构建原生依赖与 SDK 测试夹具需要适用的 C/C++ 编译工具。真实连接需要与锁定原厂 ABI 匹配的可信 SDK 动态库和覆盖目标时期的交易日历。
 
 | 根 Adapter 构建方式 | 可用能力 | 不包含的能力 |
@@ -85,7 +85,7 @@ CTP SDK 不提供历史 Bar 请求。启用 `md-store` 后，Live / Replay 默�
 
 `high-precision` 默认关闭，独立于存储功能及 SDK ABI。宿主需要 16 位小数的 Nautilus 定点表示时启用它；标准模式为 9 位。它不改变 CTP 接口或柜台行情精度。见[精度与历史兼容性](docs/development/ctp-binding-selection.md#nautilus-precision)。
 
-当前锁定 NautilusTrader [0.71.0 / a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参），必须核实官方运行库来源、版本与准入证据。第三方兼容 SDK 不在当前支持范围；旧平台的源码及证据保留在[历史索引](docs/testing/history.md)，不能继承为当前验收。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
+当前锁定 NautilusTrader [0.72.0 / 02c03cc](https://github.com/nautechsystems/nautilus_trader/commit/02c03cc8630e66345cb778989a29cfbe3708e858)、ctp2rs [0.2.0 / c116be6](https://github.com/pseudocodes/ctp2rs/commit/c116be6813aded017e155e36daf77d3dda84b33a)。原厂 CTP 使用 6.7.13 工厂 ABI（MD 四参、Trader 二参），必须核实官方运行库来源、版本与准入证据。第三方兼容 SDK 不在当前支持范围；旧平台的源码及证据保留在[历史索引](docs/testing/history.md)，不能继承为当前验收。详见 [SDK 选择](docs/development/ctp-binding-selection.md)。
 
 ```bash
 cargo build --locked --offline

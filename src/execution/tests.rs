@@ -117,16 +117,16 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(!client.supports_order_status_query(instrument));
     assert!(!client.provides_bulk_position_coverage(instrument));
     assert!(client.generate_order_status_report(&GenerateOrderStatusReport::new(
-        uuid, ts, Some(instrument), Some(nautilus_model::identifiers::ClientOrderId::from("UNKNOWN")), None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), Some(nautilus_model::identifiers::ClientOrderId::from("UNKNOWN")), None, None, None, None)).await.is_err());
     assert!(client.generate_order_status_reports(&GenerateOrderStatusReports::new(
-        uuid, ts, true, Some(instrument), Some(ts), None, None, None)).await.is_err());
+        uuid, ts, true, Some(instrument), Some(ts), None, None, None, None)).await.is_err());
     assert!(client.generate_fill_reports(GenerateFillReports::new(
-        uuid, ts, Some(instrument), None, Some(ts), None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), None, Some(ts), None, None, None, None)).await.is_err());
     assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
-        uuid, ts, Some(instrument), Some(ts), None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), Some(ts), None, None, None, None)).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     let venue = nautilus_model::identifiers::VenueOrderId::from("m2701-XDCE.CTP:20261116:123");
-    let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);
+    let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None, None);
     let make_row = || OrderSnapshot {
         local: crate::ctp_api::LocalOrderIdentity::default(),
         order_status: b'3' as i8, order_submit_status: b'3' as i8,
@@ -159,7 +159,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(missing.is_err());
     // QueryAccount is a standard asynchronous command, not a mass report.
     let query = QueryAccount::new(client.trader_id, Some(client.client_id),
-        account_id, uuid, ts, None, None);
+        account_id, uuid, ts, None, None, None);
     let mut foreign = query.clone();
     foreign.account_id = AccountId::from("CTP-OTHER");
     assert!(client.query_account(foreign).is_err());
@@ -243,7 +243,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(report.position_reports().is_empty());
     // The three granular report methods use standard worker collection,
     // not fake empty results for unimplemented history windows.
-    let cmd_bulk = GenerateOrderStatusReports::new(uuid, ts, true, Some(instrument), None, None, None, None);
+    let cmd_bulk = GenerateOrderStatusReports::new(uuid, ts, true, Some(instrument), None, None, None, None, None);
     let bulk_task = client.generate_order_status_reports_task(&cmd_bulk).unwrap();
     let ((), ()) = tokio::join!(bulk_task.collection, async {
         let WorkerRequest::Report { generation, query, include_cancellations: false, response } = requests.recv().await.unwrap()
@@ -260,7 +260,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let bulk = (bulk_task.finish)().unwrap();
     assert_eq!(bulk.len(), 1);
     assert_eq!(bulk[0].venue_order_id, venue);
-    let fill_cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None, None, None, None, None);
+    let fill_cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None, None, None, None, None, None);
     let (fills, ()) = tokio::join!(client.generate_fill_reports(fill_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent trade query") };
@@ -272,7 +272,7 @@ async fn startup_report_requires_complete_consistent_queries(
     // response proves nothing outside the observed session.
     for (start, end, covered) in [(10, 20, true), (9, 20, false), (10, 21, false)] {
         let cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None,
-            Some(UnixNanos::from(start as u64)), Some(UnixNanos::from(end as u64)), None, None);
+            Some(UnixNanos::from(start as u64)), Some(UnixNanos::from(end as u64)), None, None, None);
         let (result, ()) = tokio::join!(client.generate_fill_reports(cmd), async {
             let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
                 requests.recv().await.unwrap() else { panic!("unexpected bounded trade query") };
@@ -283,7 +283,7 @@ async fn startup_report_requires_complete_consistent_queries(
         });
         assert_eq!(result.is_ok(), covered);
     }
-    let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None, None);
+    let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None, None, None);
     let (positions, ()) = tokio::join!(client.generate_position_status_reports(&position_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent position query") };
@@ -532,21 +532,21 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
             let adapter = engine.get_client(&client_id).context("Missing registered client")?;
             let now = get_atomic_clock_realtime().get_time_ns();
             let orders = adapter.generate_order_status_reports(&GenerateOrderStatusReports::new(
-                UUID4::new(), now, false, Some(id), None, None, None, None,
+                UUID4::new(), now, false, Some(id), None, None, None, None, None,
             )).await?;
             assert_eq!(orders.len(), 1);
             let row = &orders[0];
             assert_eq!((row.client_order_id, row.venue_order_id), (Some(owner), venue));
             assert_eq!((row.order_status, row.quantity, row.filled_qty), (status, Quantity::from(2), qty));
             let positions = adapter.generate_position_status_reports(&GeneratePositionStatusReports::new(
-                UUID4::new(), now, Some(id), None, None, None, None,
+                UUID4::new(), now, Some(id), None, None, None, None, None,
             )).await?;
             assert_eq!(positions.len(), 1);
             assert_eq!(positions[0].instrument_id, id);
             assert_eq!(positions[0].position_side, nautilus_model::enums::PositionSide::Long);
             assert_eq!(positions[0].quantity, qty);
             let error = adapter.generate_fill_reports(GenerateFillReports::new(
-                UUID4::new(), now, Some(id), Some(venue), None, None, None, None,
+                UUID4::new(), now, Some(id), Some(venue), None, None, None, None, None,
             )).await.unwrap_err();
             assert!(format!("{error:#}").contains("no proven original commission"), "{error:#}");
             engine.reconcile_order_status_report(row);
@@ -571,7 +571,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
             engine.process(&OrderEventAny::Filled(OrderFilled::new(
                 trader, strategy, id, owner, venue, AccountId::from("CTP-TEST"), trade,
                 OrderSide::Buy, OrderType::Limit, qty, Price::from("3100"), Currency::CNY(),
-                LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, true, None, Some(fee), Some(info),
+                LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, true, None, Some(fee), Some(info), None,
             )));
             let check = || {
                 let cache = cache.borrow();
@@ -759,7 +759,7 @@ async fn native_report_timeout_continuity() -> Result<()> {
     assert!(mass.order_reports().is_empty() && mass.fill_reports().is_empty() && mass.position_reports().is_empty());
     assert!(client.execution_routes.is_active(generation));
     let command = || GenerateOrderStatusReports::new(nautilus_core::UUID4::new(),
-        get_atomic_clock_realtime().get_time_ns(), true, Some(id), None, None, None, None);
+        get_atomic_clock_realtime().get_time_ns(), true, Some(id), None, None, None, None, None);
     let task = client.generate_order_status_reports_task(&command()).context("Missing report task")?;
     let mut collection = task.collection;
     // Prove the native request was accepted before canceling its caller.
@@ -888,7 +888,7 @@ async fn native_report_receipt_private_fill() -> Result<()> {
     let owner = *cache.borrow().client_order_id(&venue).context("Missing Core order")?;
     assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Accepted);
     let command = || GenerateOrderStatusReports::new(nautilus_core::UUID4::new(),
-        get_atomic_clock_realtime().get_time_ns(), false, Some(id), None, None, None, None);
+        get_atomic_clock_realtime().get_time_ns(), false, Some(id), None, None, None, None, None);
     let task = engine.get_client(&client_id).context("Missing client")?
         .generate_order_status_reports_task(&command()).context("Missing report task")?;
     tokio::time::timeout(Duration::from_secs(10), task.collection).await?;
@@ -1027,14 +1027,14 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
         None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
     ));
     order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-        trader, strategy, id, owner, account_id, UUID4::new(), at, at,
+        trader, strategy, id, owner, account_id, UUID4::new(), at, at, None,
     )))?;
     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-        trader, strategy, id, owner, venue, account_id, UUID4::new(), at, at, false,
+        trader, strategy, id, owner, venue, account_id, UUID4::new(), at, at, false, None,
     )))?;
     if !queued_cancel {
         order.apply(OrderEventAny::Canceled(OrderCanceled::new(
-            trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account_id), None,
+            trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account_id), None, None,
         )))?;
     }
     {
@@ -1103,7 +1103,7 @@ async fn native_canceled_fill_query_recovery() -> Result<()> {
     let query = |engine: &ExecutionEngine| {
         let end = get_atomic_clock_realtime().get_time_ns();
         let command = GenerateFillReports::new(UUID4::new(), end,
-            Some(id), None, Some(query_start), Some(end), None, None);
+            Some(id), None, Some(query_start), Some(end), None, None, None);
         let task = engine.get_client(&client_id).context("Missing client").and_then(|client|
             client.generate_fill_reports_task(&command).context("Missing fill report task"));
         async move {

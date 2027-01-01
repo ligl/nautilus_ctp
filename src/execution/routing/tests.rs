@@ -176,10 +176,10 @@ fn six_market_fee_matrix_projects_standard_fill_reports() -> Result<()> {
                         UUID4::new(), 0.into(),
                     ));
                     order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                        trader, strategy, id, owner, account, UUID4::new(), 0.into(), 0.into(),
+                        trader, strategy, id, owner, account, UUID4::new(), 0.into(), 0.into(), None,
                     )))?;
                     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                        trader, strategy, id, owner, venue, account, UUID4::new(), 0.into(), 0.into(), false,
+                        trader, strategy, id, owner, venue, account, UUID4::new(), 0.into(), 0.into(), false, None,
                     )))?;
                     let mut cache = Cache::default();
                     cache.add_instrument(definition.clone())?;
@@ -880,7 +880,7 @@ fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<(
         &InvestorRow::order_for_test(native.clone(), "test", "investor", "funds", "     42"))?.client_order_id, Some(owner));
 
     let cmd: CancelIntent = CancelOrder::new(trader, Some(client), cache.borrow().order(&owner).unwrap().strategy_id(),
-        id, owner, Some(venue), UUID4::new(), at, None, None).into();
+        id, owner, Some(venue), UUID4::new(), at, None, None, None).into();
     {
         let active = routes.active.lock().unwrap();
         let live = active.as_ref().unwrap();

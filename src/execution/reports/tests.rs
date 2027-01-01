@@ -274,10 +274,10 @@ fn known_cffex_market_reports_compare_original_depth_not_generic_market() -> Res
         None, None, None, None, None, None, None, Some(vec!["ctp.market_depth=1".into()]),
     ));
     order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, account, UUID4::new(), at, at,
+        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, account, UUID4::new(), at, at, None,
     )))?;
     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue, account, UUID4::new(), at, at, false,
+        cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue, account, UUID4::new(), at, at, false, None,
     )))?;
     let mut cache = Cache::default();
     cache.add_instrument(instrument.clone())?;
@@ -494,7 +494,7 @@ fn account_cache_checks_include_other_markets_but_not_other_accounts() {
                 account,
                 UUID4::new(),
                 0.into(),
-                0.into(),
+                0.into(), None,
             )))
             .unwrap();
         order
@@ -508,7 +508,7 @@ fn account_cache_checks_include_other_markets_but_not_other_accounts() {
                 UUID4::new(),
                 0.into(),
                 0.into(),
-                false,
+                false, None,
             )))
             .unwrap();
         order
@@ -589,7 +589,7 @@ fn confirmed_prior_day_omission_is_not_command_coverage() {
             account,
             UUID4::new(),
             0.into(),
-            0.into(),
+            0.into(), None,
         )))
         .unwrap();
     order
@@ -603,7 +603,7 @@ fn confirmed_prior_day_omission_is_not_command_coverage() {
             UUID4::new(),
             0.into(),
             0.into(),
-            false,
+            false, None,
         )))
         .unwrap();
     let mut cache = Cache::default();
@@ -670,7 +670,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
             account,
             UUID4::new(),
             0.into(),
-            0.into(),
+            0.into(), None,
         )))
         .unwrap();
     let unconfirmed = order.clone();
@@ -685,7 +685,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
             UUID4::new(),
             0.into(),
             0.into(),
-            false,
+            false, None,
         )))
         .unwrap();
     let mut cache = Cache::default();
@@ -752,7 +752,7 @@ fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
         Some(id),
         None,
         None,
-        None,
+        None, None,
     );
     assert!(resolve_query_identity(&unresolved_cache, client, account, &cmd).is_err());
     let pending = unresolved_cache.order(&id).unwrap();
@@ -1212,7 +1212,7 @@ fn historical_fee_is_original_and_unknown_never_becomes_zero() {
         false,
         None,
         None,
-        Some(info),
+        Some(info), None,
     );
     assert!(covered_fill_report(&trade, &prior, account, client, at).is_err());
     prior.commission = Some(Money::from("2 CNY"));
@@ -1295,7 +1295,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             account,
             UUID4::new(),
             accepted,
-            accepted,
+            accepted, None,
         )))
         .unwrap();
     order
@@ -1309,7 +1309,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             UUID4::new(),
             accepted,
             accepted,
-            false,
+            false, None,
         )))
         .unwrap();
     let info = [
@@ -1344,7 +1344,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
         false,
         Some(position_id),
         Some(Money::from("2 CNY")),
-        Some(info),
+        Some(info), None,
     );
     order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
     let position = Position::new(&instrument, fill.clone());
@@ -2112,7 +2112,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             account,
             UUID4::new(),
             accepted,
-            accepted,
+            accepted, None,
         )))
         .unwrap();
     order
@@ -2126,7 +2126,7 @@ fn complete_native_batch_projects_original_core_history_without_economic_reconst
             UUID4::new(),
             accepted,
             accepted,
-            false,
+            false, None,
         )))
         .unwrap();
     {

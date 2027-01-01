@@ -74,11 +74,10 @@ impl CancelCorrelation {
     }
 
     pub(super) fn reject(self, emitter: &ExecutionEventEmitter, at: UnixNanos, code: i32) -> Result<()> {
-        let mut event = OrderCancelRejected::new(emitter.trader_id(), self.strategy_id,
+        let event = OrderCancelRejected::new(emitter.trader_id(), self.strategy_id,
             self.instrument_id, self.client_order_id, format!("CTP action error {code}").as_str().into(),
             UUID4::new(), at, get_atomic_clock_realtime().get_time_ns(), false,
-            Some(self.venue), Some(emitter.account_id()));
-        event.causation_id = Some(self.command_id);
+            Some(self.venue), Some(emitter.account_id()), Some(self.command_id));
         emitter.try_send_order_event(OrderEventAny::CancelRejected(event))
     }
 }
@@ -605,7 +604,7 @@ pub(super) fn prepare_close_list(
         let member = SubmitOrder::new(
             command.trader_id, command.client_id, command.strategy_id, command.instrument_id,
             *id, init.clone(), None, Some(position_id), None,
-            command.command_id, command.ts_init, command.correlation_id,
+            command.command_id, command.ts_init, command.correlation_id, command.causation_id,
         );
         let leg = prepare_member(cache, &member, trader, client, account, exchanges,
             Some(command.order_list.id))?;
@@ -664,10 +663,9 @@ pub(super) fn prepare_cancel_all(cache: &Cache, cmd: &CancelAllOrders, trader: T
         // Avoid a second action while a previous cancellation is in flight.
         if order.status() == OrderStatus::PendingCancel { continue; }
         let Some(venue) = order.venue_order_id() else { continue; };
-        let mut child = CancelOrder::new(trader, Some(client), order.strategy_id(),
+        let child = CancelOrder::new(trader, Some(client), order.strategy_id(),
             order.instrument_id(), id, Some(venue), UUID4::new(), cmd.ts_init, None,
-            cmd.correlation_id.or(Some(cmd.command_id)));
-        child.causation_id = Some(cmd.command_id);
+            cmd.correlation_id.or(Some(cmd.command_id)), Some(cmd.command_id));
         validate_cancel(cache, &child, trader, client, account)?;
         commands.push(child);
     }
@@ -732,7 +730,7 @@ pub(super) fn deny_submit(emitter: &ExecutionEventEmitter, context: &OrderContex
     let at = now();
     emitter.try_send_order_event(OrderEventAny::Denied(OrderDenied::new(
         emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
-        reason.into(), UUID4::new(), at, at,
+        reason.into(), UUID4::new(), at, at, None,
     )))
 }
 
@@ -742,9 +740,8 @@ pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, re
 
 pub(super) fn deny_cancel_intent(emitter: &ExecutionEventEmitter, cmd: &CancelIntent, reason: &str) -> Result<()> {
     let at = now();
-    let mut event = OrderCancelDenied::new(emitter.trader_id(), cmd.strategy_id, cmd.instrument_id,
-        cmd.client_order_id, reason.into(), UUID4::new(), at, at, cmd.venue_order_id, Some(emitter.account_id()));
-    event.causation_id = Some(cmd.command_id);
+    let event = OrderCancelDenied::new(emitter.trader_id(), cmd.strategy_id, cmd.instrument_id,
+        cmd.client_order_id, reason.into(), UUID4::new(), at, at, cmd.venue_order_id, Some(emitter.account_id()), Some(cmd.command_id));
     emitter.try_send_order_event(OrderEventAny::CancelDenied(event))
 }
 
@@ -893,7 +890,7 @@ pub(super) mod tests {
             tags: Some(vec!["ctp.offset=OPEN".into()]), causation_id: None,
         };
         SubmitOrder::new(trader, Some(ClientId::from("CTP")), strategy, instrument, id,
-            init, None, None, None, UUID4::new(), 0.into(), None)
+            init, None, None, None, UUID4::new(), 0.into(), None, None)
     }
 
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
@@ -1123,18 +1120,18 @@ pub(super) mod tests {
         ));
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
             cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-            account, UUID4::new(), at, at,
+            account, UUID4::new(), at, at, None,
         )))?;
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
             cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-            venue, account, UUID4::new(), at, at, false,
+            venue, account, UUID4::new(), at, at, false, None,
         )))?;
         let fill = OrderFilled::new(
             cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id, venue,
             account, TradeId::from("T-OPEN"), OrderSide::Buy, OrderType::Limit,
             Quantity::from(filled as u64), Price::from("3100"), Currency::CNY(),
             LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-            Some(position_id), Some(Money::from(if filled == 1 { "2 CNY" } else { "4 CNY" })), None,
+            Some(position_id), Some(Money::from(if filled == 1 { "2 CNY" } else { "4 CNY" })), None, None,
         );
         order.apply(OrderEventAny::Filled(fill.clone()))?;
         let position = Position::new(&instrument, fill);
@@ -1241,7 +1238,7 @@ pub(super) mod tests {
             assert!(close.native_order(Offset::Open).is_err());
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                 cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-                account, UUID4::new(), at, at,
+                account, UUID4::new(), at, at, None,
             )))?;
             let mut cache = Cache::default();
             cache.add_instrument(instrument)?;
@@ -1308,12 +1305,12 @@ pub(super) mod tests {
                 }
                 order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                     cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-                    account, UUID4::new(), at, at,
+                    account, UUID4::new(), at, at, None,
                 )))?;
                 let venue = VenueOrderId::from("V-DEPTH");
                 order.apply(OrderEventAny::Accepted(OrderAccepted::new(
                     cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-                    venue, account, UUID4::new(), at, at, false,
+                    venue, account, UUID4::new(), at, at, false, None,
                 )))?;
                 let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect())?;
                 let mut cache = Cache::default();
@@ -1386,7 +1383,7 @@ pub(super) mod tests {
                     assert_eq!(MarketOrder::try_from(bad)?.price(), None);
                     order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
                         cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-                        account, UUID4::new(), at, at,
+                        account, UUID4::new(), at, at, None,
                     )))?;
                     let mut submitted = Cache::default();
                     submitted.add_instrument(instrument.clone())?;
@@ -1398,12 +1395,12 @@ pub(super) mod tests {
                     let venue = VenueOrderId::from("V-PROTECTED");
                     order.apply(OrderEventAny::Accepted(OrderAccepted::new(
                         cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
-                        venue, account, UUID4::new(), at, at, false,
+                        venue, account, UUID4::new(), at, at, false, None,
                     )))?;
                     let update = |price| OrderEventAny::Updated(OrderUpdated::new(
                         cmd.trader_id, cmd.strategy_id, instrument.id(), cmd.client_order_id,
                         Quantity::from(2), UUID4::new(), at, at, false, Some(venue), Some(account),
-                        None, None, Some(price), false,
+                        None, None, Some(price), false, None,
                     ));
                     order.apply(update(protection))?;
                     assert_eq!(order.price(), Some(protection));
@@ -1506,16 +1503,16 @@ pub(super) mod tests {
                 None, UUID4::new(), at,
             ));
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                trader, strategy, id, order_id, owner, UUID4::new(), at, at,
+                trader, strategy, id, order_id, owner, UUID4::new(), at, at, None,
             )))?;
             order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                trader, strategy, id, order_id, venue, owner, UUID4::new(), at, at, false,
+                trader, strategy, id, order_id, venue, owner, UUID4::new(), at, at, false, None,
             )))?;
             cache.add_order(order, None, Some(route), false)?;
         }
         cache.build_index();
         let parent = CancelAllOrders::new(trader, Some(client), initiator, id,
-            Some(OrderSide::Buy), UUID4::new(), at, None, None);
+            Some(OrderSide::Buy), UUID4::new(), at, None, None, None);
         let targets = prepare_cancel_all(&cache, &parent, trader, client, account)?;
         assert_eq!(targets.iter().map(|c| c.client_order_id.as_str()).collect::<Vec<_>>(),
             vec!["O-A", "O-B"]);
@@ -1527,7 +1524,7 @@ pub(super) mod tests {
             assert!(target.venue_order_id.is_some());
         }
         let make_batch = |cancels| BatchCancelOrders::new(trader, Some(client), initiator, id,
-            cancels, UUID4::new(), at, None, None);
+            cancels, UUID4::new(), at, None, None, None);
         let mut missing_venue = targets[0].clone();
         missing_venue.venue_order_id = None;
         let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
@@ -1572,7 +1569,7 @@ pub(super) mod tests {
             ClientOrderId::from(id), VenueOrderId::from(id), account, TradeId::from(id),
             OrderSide::Buy, OrderType::Limit, Quantity::from(1), Price::from("3100"),
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), 0.into(), 0.into(),
-            false, Some(PositionId::from(id)), commission, None,
+            false, Some(PositionId::from(id)), commission, None, None,
         ));
         cache.add_position_without_order(&make_position(other, "P-OTHER", None), OmsType::Hedging).unwrap();
         cache.add_position_without_order(&make_position(account, "P-KNOWN", Some(Money::from("2 CNY"))), OmsType::Hedging).unwrap();
@@ -1595,7 +1592,7 @@ pub(super) mod tests {
             VenueOrderId::from("V-OPEN"), account, TradeId::from("T-OPEN"),
             OrderSide::Buy, OrderType::Limit, Quantity::from(2), Price::from("3100"),
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
-            0.into(), 0.into(), false, Some(position_id), None, None,
+            0.into(), 0.into(), false, Some(position_id), None, None, None,
         ));
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone()).unwrap();
@@ -1667,17 +1664,17 @@ pub(super) mod tests {
         cache.clear_order_dispatch(&first);
         let mut accepted = make_order(first.as_str(), 1);
         accepted.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-            trader, strategy, instrument.id(), first, account, UUID4::new(), 0.into(), 0.into(),
+            trader, strategy, instrument.id(), first, account, UUID4::new(), 0.into(), 0.into(), None,
         ))).unwrap();
         accepted.apply(OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, instrument.id(), first, VenueOrderId::from("V-CLOSE"),
-            account, UUID4::new(), 0.into(), 0.into(), false,
+            account, UUID4::new(), 0.into(), 0.into(), false, None,
         ))).unwrap();
         cache.add_order(accepted.clone(), Some(position_id), Some(client), true).unwrap();
         assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
         accepted.apply(OrderEventAny::Canceled(OrderCanceled::new(
             trader, strategy, instrument.id(), first, UUID4::new(), 0.into(), 0.into(), false,
-            Some(VenueOrderId::from("V-CLOSE")), Some(account), None,
+            Some(VenueOrderId::from("V-CLOSE")), Some(account), None, None,
         ))).unwrap();
         cache.add_order(accepted, Some(position_id), Some(client), true).unwrap();
         assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));

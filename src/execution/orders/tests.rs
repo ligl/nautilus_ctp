@@ -693,7 +693,7 @@ fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<(
         failed_id, OrderSide::Buy, nautilus_model::enums::OrderType::Limit,
         Quantity::from(1), Price::from("3100"), Currency::CNY(),
         LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-        None, commission, None,
+        None, commission, None, None,
     );
     assert!(routes.enqueue_local_fill(1, &worker.emitter, &failed_native, fill(Some(fee))).is_err());
     assert_eq!(routes.trade_coverage(1, account, failed_id, venue, &failed)?,

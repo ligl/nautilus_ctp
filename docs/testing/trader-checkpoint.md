@@ -1,6 +1,12 @@
 # Adapter 当前验证记录
 
-以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.71.0（git `a9acb69496241fb96051cbfdc0b40ffe04cdb16c`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
+以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
+
+## 2027-01-01：Nautilus 0.72.0 / 02c03cc 升级
+
+起点 `46d17fc327ad83ea2eece527f896fecfcb444239`，锁定上游 develop 经远端确认的 `02c03cc8630e66345cb778989a29cfbe3708e858`。按新版依赖最低版本约束更新统一 lock（Arrow/Parquet 60.3、DataFusion 56.1、Tokio 1.55.1 等），ctp2rs 维持原 revision。全局 Rust stable 已从 1.100.1 升至 1.101.0。首次严格 Clippy 揭示新增的可选 causation_id 与策略 OrderApi builder API，调整现有事件、命令及测试调用并保留已有因果关联。再次执行 `RUSTFLAGS='-D warnings' cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` EXIT_0；layout PASS。真实交易发送 BLOCKED。
+
+依赖升级的集中离线回归须在干净提交上执行，结果另行记录。详见[当前契约复核](../architecture/nautilus-adapter-contract-study.md#0-当前依赖072002c03cc)。
 
 ## 2027-01-01：六市场 Limit 生命周期与订单语义差距
 

@@ -819,7 +819,7 @@ mod tests {
         let make = |id: &str| CancelOrder::new(
             "TESTER-001".into(), Some("CTP".into()), "S-001".into(),
             "rb2701-XSGE.CTP".parse().unwrap(), id.into(),
-            None, UUID4::new(), UnixNanos::default(), None, None,
+            None, UUID4::new(), UnixNanos::default(), None, None, None,
         );
         let mut first = make("O-1");
         first.venue_order_id = Some("VENUE-1".into());

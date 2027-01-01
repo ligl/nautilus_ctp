@@ -238,7 +238,7 @@ mod trigger_consumers {
                 None,None,None,None,None,None,None,None,None,UUID4::new(),ts,
             ));
             let cmd=SubmitOrder::new(trader,None,strategy,self.id,id,order.init_event().clone(),
-                None,None,None,UUID4::new(),ts,None);
+                None,None,None,UUID4::new(),ts,None, None);
             self.cache.borrow_mut().add_order(order,None,None,false).unwrap();
             self.emulator.borrow_mut().execute(TradingCommand::SubmitOrder(cmd));
             id

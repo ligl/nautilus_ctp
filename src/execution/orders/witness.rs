@@ -192,7 +192,7 @@ impl Tracked {
             let i = self.context.identity;
             emitter.try_send_order_event(OrderEventAny::Rejected(OrderRejected::new(
                 emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, emitter.account_id(),
-                reason.as_str().into(), UUID4::new(), at, now(), false, false,
+                reason.as_str().into(), UUID4::new(), at, now(), false, false, None,
             )))?;
         }
         Ok(())
@@ -225,7 +225,7 @@ impl Tracked {
                 } else {
                     emitter.try_send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
                         emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, UUID4::new(),
-                        at, now(), false, self.venue.as_ref().map(|(id, _)| *id), Some(emitter.account_id()), None,
+                        at, now(), false, self.venue.as_ref().map(|(id, _)| *id), Some(emitter.account_id()), None, None,
                     )))?;
                 }
                 self.cancel_emitted = true;
@@ -302,7 +302,7 @@ impl Tracked {
             emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
             trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
-            None, fee, Some(info),
+            None, fee, Some(info), None,
         ))?;
         self.filled = total;
         self.fill_count += 1;

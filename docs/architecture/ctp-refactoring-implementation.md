@@ -1,6 +1,6 @@
 # Adapter 运行契约
 
-工程使用 NautilusTrader 0.71.0（`a9acb694`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。官方 CTP 6.7.13 是唯一支持的原生 SDK ABI，其绑定始终编译；离线历史消费不需要加载 SDK 动态库或建立原生会话，md-store 仍可作为独立 package 构建。版本、运行库来源和柜台验证不可相互替代。
+工程使用 NautilusTrader 0.72.0（`02c03cc`）与 ctp2rs 0.2.0（`c116be68`）；具体 revision 以 [Cargo.toml](../../Cargo.toml) 和 [Cargo.lock](../../Cargo.lock) 为准。官方 CTP 6.7.13 是唯一支持的原生 SDK ABI，其绑定始终编译；离线历史消费不需要加载 SDK 动态库或建立原生会话，md-store 仍可作为独立 package 构建。版本、运行库来源和柜台验证不可相互替代。
 
 ## 连接、会话和原生资源
 

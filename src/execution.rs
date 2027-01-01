@@ -681,10 +681,9 @@ impl ExecutionClient for CtpExecutionClient {
         };
         use nautilus_model::events::{OrderEventAny, OrderModifyDenied};
         let at = get_atomic_clock_realtime().get_time_ns();
-        let mut event = OrderModifyDenied::new(self.trader_id, command.strategy_id,
+        let event = OrderModifyDenied::new(self.trader_id, command.strategy_id,
             command.instrument_id, command.client_order_id, "CTP order modification unsupported".into(),
-            nautilus_core::UUID4::new(), at, at, venue, Some(self.account_id()));
-        event.causation_id = Some(command.command_id);
+            nautilus_core::UUID4::new(), at, at, venue, Some(self.account_id()), Some(command.command_id));
         self.emitter.try_send_order_event(OrderEventAny::ModifyDenied(event))
     }
 
@@ -791,7 +790,7 @@ impl ExecutionClient for CtpExecutionClient {
             && command.params.is_none(), "CTP order query identity or parameters mismatch");
         let query = GenerateOrderStatusReport::new(command.command_id, command.ts_init,
             Some(command.instrument_id), Some(command.client_order_id), command.venue_order_id,
-            None, None);
+            None, None, command.causation_id);
         if let Some((context, definition)) = self.pending_query_context(&query)? {
             ensure!(context.identity.strategy_id == command.strategy_id, "CTP pending query strategy mismatch");
             let generation = self.generation.load(Ordering::Acquire);

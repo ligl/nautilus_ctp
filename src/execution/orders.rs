@@ -163,7 +163,7 @@ impl TraderWorker {
             let at = now();
             if let Err(error) = self.emitter.try_send_order_event(OrderEventAny::Submitted(OrderSubmitted::new(
                 self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
-                self.emitter.account_id(), UUID4::new(), at, at,
+                self.emitter.account_id(), UUID4::new(), at, at, None,
             ))) {
                 physical.rollback_reservation(i.instrument_id, native_side, offset, i64::from(native_quantity))?;
                 return Err(error);

@@ -1,10 +1,21 @@
 # Nautilus 的 Adapter 消费契约
 
-此页描述 NautilusTrader 0.71.0 的实际调用方，具体源码证据保留其验证时的 revision。依赖升级须重查 trait、调用者、响应终止及测试，不把其他 Adapter 的市场特例当作通则。
+此页描述 NautilusTrader 的实际调用方，具体源码证据保留其验证时的 revision。依赖升级须重查 trait、调用者、响应终止及测试，不把其他 Adapter 的市场特例当作通则。
 
-## 0. 当前依赖（0.71.0，a9acb694）
+## 0. 当前依赖（0.72.0，02c03cc）
 
-当前上游锁定于 [a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)。源码复核确认 [ExecutionClient::generate_startup_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/common/src/clients/execution.rs#L505) 保留合约范围参数，[LiveNode 调用方](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/node/mod.rs#L885-L936) 仍在总超时内传递该范围并应用报告，[BarAggregatorWarmup](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/data/src/engine/bar.rs#L1454-L1510) 仍以历史去重后按到达顺序释放暂存行情。这些接口核对不替代完整回归；历史运行证据不自动适用于新 revision。
+锁定上游默认分支 develop 的提交 [02c03cc](https://github.com/nautechsystems/nautilus_trader/commit/02c03cc8630e66345cb778989a29cfbe3708e858)，Rust 1.101.0。复核锁定源码及 Adapter Developer Guide、标准执行测试约束。历史运行结果保留其原 revision。
+
+- [ExecutionClient](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/common/src/clients/execution.rs) 保留批量、单笔、启动范围、权威成交和委托查询能力。 [ExecutionEngine 单笔及列表提交](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/execution/src/engine/mod.rs#L2137) 仍在同步成功返回后标记 dispatched，遇同步 Err 生成 Denied。新构造器接受可选 causation_id；现有撤改拒绝和派生批量撤单继续携带已知命令原因，直接观察事实和历史夹具无原因时使用 None。策略订单 factory 改为 builder，迁移保留原始 ID、属性和默认值。
+- [OrderList 标准测试](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/model/src/orders/list.rs#L291) 新增同 Venue 跨合约列表，跨 Venue 仍拒绝。[执行校验](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/execution/src/engine/mod.rs#L2351) 拒绝跨合约列表附共享 PositionId；[RiskEngine](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/risk/src/engine/mod.rs#L856) 逐合约检查订单，累计风险仍用代表合约；Reducing 状态仍拒绝列表。下一阶段可实现无联动的标准同合约列表，同 Venue 跨合约需同时核对代表合约风险约束，不能隐式拆出新的订单身份。
+- [LiveNode](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/live/src/node/mod.rs#L957) 保留启动范围及未解决仓位拒绝启动。[启动仓位比较](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/live/src/execution/manager.rs#L1897) 增加 Netting 多报告数量/价格比较，Hedging 仍对无 venue position ID 的单报告比较账户净数量。Netting 映射需要独立验证，不能凭该新增代码解除双向持仓恢复限制。
+- [费用契约](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/docs/developer_guide/adapters.md#commission-failure-handling) 继续要求实际费用不可表达时失败；[reconcile_fill_report](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/execution/src/reconciliation/orders.rs#L978) 仍按已知 TradeId 去重。已确认 Market 转换的后续实现应分别验证价格无关的费率覆盖、原生数量约束及实际成交费用，不能构造假委托价。
+- [OrderStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/model/src/reports/order.rs#L43) 仍无独立保护价和档位；[MarketToLimit 对账更新判断](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/execution/src/reconciliation/orders.rs#L1120) 仍遗漏纯价格漂移，故 E3.3 保持 DEFERRED。[OrderSubmitted](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/model/src/events/order/submitted.rs#L49) 仍无原生选择器，未确认提交跨会话恢复缺口保留。
+- [BarAggregatorWarmup](https://github.com/nautechsystems/nautilus_trader/blob/02c03cc8630e66345cb778989a29cfbe3708e858/crates/data/src/engine/bar.rs#L1803) 保留历史去重后按到达顺序释放暂存行情；当前还增加 Reference 输入，CTP Data/Calendar/Provider 无需修改。
+
+## 1. 历史锁定依赖（0.71.0，a9acb694）
+
+当期上游锁定于 [a9acb694](https://github.com/nautechsystems/nautilus_trader/commit/a9acb69496241fb96051cbfdc0b40ffe04cdb16c)。源码复核确认 [ExecutionClient::generate_startup_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/common/src/clients/execution.rs#L505) 保留合约范围参数，[LiveNode 调用方](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/live/src/node/mod.rs#L885-L936) 仍在总超时内传递该范围并应用报告，[BarAggregatorWarmup](https://github.com/nautechsystems/nautilus_trader/blob/a9acb69496241fb96051cbfdc0b40ffe04cdb16c/crates/data/src/engine/bar.rs#L1454-L1510) 仍以历史去重后按到达顺序释放暂存行情。这些接口核对不替代完整回归；历史运行证据不自动适用于新 revision。
 
 ### Execution 生产契约复核（2026-12-26）
 
@@ -25,7 +36,7 @@ E3.3 为 **DEFERRED**。核对 `a9acb69496241fb96051cbfdc0b40ffe04cdb16c` 的实
 
 在当前锁定契约中无法证明完整的标准 MTL 发送与恢复路径，保持 DEFERRED。后续若获得新的原生事实与标准表达路径，先验证首笔零/部分成交、实际剩余价、订单身份保持、重复更新及断线后价格恢复，再申请实现授权。
 
-## 1. 历史锁定版复核（0.71.0，930aa1a2）
+## 2. 历史锁定版复核（0.71.0，930aa1a2）
 
 - [Adapter Developer Guide](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/docs/developer_guide/adapters.md) 和 [ExecutionClient](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/common/src/clients/execution.rs#L484) 保留标准账户和报告入口。Core 将 `reconciliation_instrument_ids` 传给 `generate_startup_mass_status`。公开 CTP 客户端在经济投影和 Core 覆盖检查前应用该范围，避免范围外未知手续费阻断所选合约。原生查询保留账户、交易日及会话校验。范围为空时使用全账户投影。范围限定此次报告及其启动见证，持续私有回报仍按现有会话路径处理。
 - [LiveNode](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/mod.rs#L852) 在有限超时内收集报告、应用启动对账并初始化 Portfolio，然后启动策略。[Hosted 的停止状态](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/state.rs#L199) 仍由标志位传递，[启动对账等待](https://github.com/nautechsystems/nautilus_trader/blob/930aa1a20ced4b7498718ba423657df951c94fa3/crates/live/src/node/mod.rs#L3209) 在 Owned 模式可由进程信号中断。CTP-only 宿主继续使用有限 `timeout_reconciliation`、无 lookback，并显式关闭 `generate_missing_orders`。

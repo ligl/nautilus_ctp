@@ -102,13 +102,13 @@ async fn native_periodic_canceled_fill_recovery() -> Result<()> {
                 None, None, None, None, Some(vec![offset.into()]), UUID4::new(), at,
             ));
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                trader, strategy, id, owner, account, UUID4::new(), at, at,
+                trader, strategy, id, owner, account, UUID4::new(), at, at, None,
             )))?;
             order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                trader, strategy, id, owner, venue, account, UUID4::new(), at, at, false,
+                trader, strategy, id, owner, venue, account, UUID4::new(), at, at, false, None,
             )))?;
             order.apply(OrderEventAny::Canceled(OrderCanceled::new(
-                trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account), None,
+                trader, strategy, id, owner, UUID4::new(), at, at, false, Some(venue), Some(account), None, None,
             )))?;
             cache.add_order(order, None, Some(client), false)?;
         }
@@ -270,9 +270,10 @@ impl FixtureStrategy {
         let tif = if name == "O-CANCEL" { TimeInForce::Day } else {
             six_market_limit_tif(&self.scenario).context("Missing fixture TIF")?
         };
-        let order = self.order().limit(self.instrument_id, side, Quantity::from(qty),
-            Price::from("3100"), Some(tif), None, None, Some(reduce_only),
-            None, None, None, None, None, None, None, Some(ClientOrderId::from(name)));
+        let order = self.order().limit()
+            .instrument_id(self.instrument_id).order_side(side).quantity(Quantity::from(qty))
+            .price(Price::from("3100")).time_in_force(tif).reduce_only(reduce_only)
+            .client_order_id(ClientOrderId::from(name)).call();
         self.submit_order(order, position, None, None)
     }
 
@@ -282,21 +283,22 @@ impl FixtureStrategy {
             || (matches!(self.scenario.as_str(), "commission-empty" | "r3-unconfirmed")
                 && self.cache().order(&ClientOrderId::from("O-OPEN")).is_some()));
         let immediate = immediate_limit_scenario(&self.scenario);
-        let order = self.order().limit(
-            "rb2701-XSGE.CTP".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
-            Quantity::from(if self.scenario == "r1-partial" || immediate.is_some() { 2 } else { 1 }),
-            Price::from("3100"), Some(immediate.map_or(TimeInForce::Day, |(tif, _)| tif)), None, None, Some(!opening),
-            None, None, None, None, None, None,
-            if (opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed"))
+        let order = self.order().limit()
+            .instrument_id("rb2701-XSGE.CTP".parse()?)
+            .order_side(if opening { OrderSide::Buy } else { OrderSide::Sell })
+            .quantity(Quantity::from(if self.scenario == "r1-partial" || immediate.is_some() { 2 } else { 1 }))
+            .price(Price::from("3100")).time_in_force(immediate.map_or(TimeInForce::Day, |(tif, _)| tif))
+            .reduce_only(!opening)
+            .maybe_tags(if (opening && matches!(self.scenario.as_str(), "r1-partial" | "r3-seed"))
                 || (!opening && matches!(self.scenario.as_str(), "r1-fill" | "r4-rollover")) {
                 None // Standard Nautilus order, with no CTP-specific tag.
             } else {
                 Some(vec![if opening { "ctp.offset=OPEN".into() }
                     else if self.scenario == "r2-close-yesterday-empty" { "ctp.offset=CLOSE_YESTERDAY".into() }
                     else { "ctp.offset=CLOSE_TODAY".into() }])
-            },
-            Some(ClientOrderId::from(if retry { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
-        );
+            })
+            .client_order_id(ClientOrderId::from(if retry { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" }))
+            .call();
         self.submit_order(order, position, None, None)
     }
     // Core execution and DataEngine events have different queues. Consume
@@ -321,13 +323,11 @@ impl FixtureStrategy {
                 Some((today, yesterday)), ClosePriority::TodayFirst)?;
             assert_eq!(legs, vec![(Offset::CloseToday, Quantity::from(1))]);
             self.availability_close_sent = true;
-            let order = self.order().limit(
-                instrument, OrderSide::Sell, legs[0].1, Price::from("3100"),
-                Some(TimeInForce::Day), None, None, Some(true),
-                None, None, None, None, None, None,
-                Some(vec!["ctp.offset=CLOSE_TODAY".into()]),
-                Some(ClientOrderId::from("O-CLOSE")),
-            );
+            let order = self.order().limit()
+                .instrument_id(instrument).order_side(OrderSide::Sell).quantity(legs[0].1)
+                .price(Price::from("3100")).time_in_force(TimeInForce::Day).reduce_only(true)
+                .tags(vec!["ctp.offset=CLOSE_TODAY".into()])
+                .client_order_id(ClientOrderId::from("O-CLOSE")).call();
             // This is the normal Strategy OrderList entry: Core creates
             // list identity and owns the independently submitted close.
             self.submit_order_list(vec![order], Some(position_id), None, None)?;
@@ -389,12 +389,10 @@ impl FixtureStrategy {
             let tif = if self.scenario == "e3-split-reducing" {
                 if offset == Offset::CloseToday { TimeInForce::Ioc } else { TimeInForce::Fok }
             } else { TimeInForce::Day };
-            let order = self.order().limit(
-                instrument, OrderSide::Sell, quantity, Price::from("3100"),
-                Some(tif), None, None, Some(true),
-                None, None, None, None, None, None,
-                Some(vec![tag.into()]), Some(ClientOrderId::from(id)),
-            );
+            let order = self.order().limit()
+                .instrument_id(instrument).order_side(OrderSide::Sell).quantity(quantity)
+                .price(Price::from("3100")).time_in_force(tif).reduce_only(true)
+                .tags(vec![tag.into()]).client_order_id(ClientOrderId::from(id)).call();
             self.submit_order(order, Some(position_id), None, None)?;
         }
         Ok(())
@@ -1199,17 +1197,17 @@ async fn native_live_node_orders() -> Result<()> {
                 None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), accepted,
             ));
             order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                trader, strategy, id, owner, account, UUID4::new(), accepted, accepted,
+                trader, strategy, id, owner, account, UUID4::new(), accepted, accepted, None,
             )))?;
             order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                trader, strategy, id, owner, venue, account, UUID4::new(), accepted, accepted, false,
+                trader, strategy, id, owner, venue, account, UUID4::new(), accepted, accepted, false, None,
             )))?;
             let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), day.into())]
                 .into_iter().collect();
             let fill = OrderFilled::new(trader, strategy, id, owner, venue, account, trade,
                 OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
                 LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-                Some(position_id), Some(Money::from("2 CNY")), Some(info));
+                Some(position_id), Some(Money::from("2 CNY")), Some(info), None);
             order.apply(OrderEventAny::Filled(fill.clone()))?;
             if let Some(position) = &mut position { position.apply(&fill); }
             else { position = Some(Position::new(&instrument, fill)); }
@@ -1244,10 +1242,10 @@ async fn native_live_node_orders() -> Result<()> {
                 else { Some(vec!["ctp.offset=OPEN".into()]) }, UUID4::new(), accepted,
         ));
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-            trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted,
+            trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted, None,
         )))?;
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-            trader, strategy, id, client_order, venue, account, UUID4::new(), accepted, accepted, false,
+            trader, strategy, id, client_order, venue, account, UUID4::new(), accepted, accepted, false, None,
         )))?;
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
@@ -1257,7 +1255,7 @@ async fn native_live_node_orders() -> Result<()> {
             let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
                 OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
                 LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-                Some(position_id), Some(Money::from("2 CNY")), Some(info));
+                Some(position_id), Some(Money::from("2 CNY")), Some(info), None);
             order.apply(OrderEventAny::Filled(fill.clone()))?;
             let position = Position::new(&instrument, fill);
             cache.add_instrument(instrument)?;
@@ -1279,10 +1277,10 @@ async fn native_live_node_orders() -> Result<()> {
                     None, None, None, None, None, tags, UUID4::new(), at,
                 ));
                 close.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                    trader, strategy, id, close_id, account, UUID4::new(), at, at,
+                    trader, strategy, id, close_id, account, UUID4::new(), at, at, None,
                 )))?;
                 close.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                    trader, strategy, id, close_id, close_venue, account, UUID4::new(), at, at, false,
+                    trader, strategy, id, close_id, close_venue, account, UUID4::new(), at, at, false, None,
                 )))?;
                 cache.add_order(close, Some(position_id), Some(ClientId::from("CTP")), false)?;
             }
@@ -1313,14 +1311,14 @@ async fn native_live_node_orders() -> Result<()> {
             None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), at,
         ));
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-            trader, strategy, fee_id, owner, account, UUID4::new(), at, at,
+            trader, strategy, fee_id, owner, account, UUID4::new(), at, at, None,
         )))?;
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-            trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false,
+            trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false, None,
         )))?;
         order.apply(OrderEventAny::Canceled(OrderCanceled::new(
             trader, strategy, fee_id, owner, UUID4::new(), at, at, false,
-            Some(venue), Some(account), None,
+            Some(venue), Some(account), None, None,
         )))?;
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
