@@ -6,7 +6,14 @@
 
 起点 `46d17fc327ad83ea2eece527f896fecfcb444239`，锁定上游 develop 经远端确认的 `02c03cc8630e66345cb778989a29cfbe3708e858`。按新版依赖最低版本约束更新统一 lock（Arrow/Parquet 60.3、DataFusion 56.1、Tokio 1.55.1 等），ctp2rs 维持原 revision。全局 Rust stable 已从 1.100.1 升至 1.101.0。首次严格 Clippy 揭示新增的可选 causation_id 与策略 OrderApi builder API，调整现有事件、命令及测试调用并保留已有因果关联。再次执行 `RUSTFLAGS='-D warnings' cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` EXIT_0；layout PASS。真实交易发送 BLOCKED。
 
-依赖升级的集中离线回归须在干净提交上执行，结果另行记录。详见[当前契约复核](../architecture/nautilus-adapter-contract-study.md#0-当前依赖072002c03cc)。
+集中离线回归在干净提交 `5d7bd7cb193e198364f9962915aa8331860ec958` 上执行一次。Linux x86_64、Rust 1.101.0、官方 6.7.13 头文件、`CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTFLAGS='-D warnings' bash test.sh --full` 实际 EXIT_0。证据目录 `test_data/local/evidence/validation/project.Upj2C6`，根执行项 11/11 EXIT_0：
+
+- layout、ab-verifier、Execution/Account、MD 恢复、MD 历史重叠、Provider build/lifecycle/discovery、Data closeout、md-store unit 与独立 tool 全部通过。
+- 默认库 588 PASS、0 失败、21 原定忽略；默认集成测试及只读 LiveNode 成功。Native command 79 项通过，另含六市场 Limit 24 项、日切库存、启动范围、迟到成交、双向和零仓周期对账、Core Redis 持久化跨进程恢复。
+- `cargo test --locked --offline --features md-store,high-precision --lib`（严格 `-D warnings`）600 PASS、0 失败、22 原定忽略；md-store 专项 7 PASS，独立 package 10 PASS、2 原定忽略，Arrow/Catalog、离线跨进程读取及数据消费者通过。
+- Release 性能及原生目标柜台实证保持 DEFERRED，启动双向无原生仓位身份、生产交易保持 BLOCKED。未连接真实或模拟交易前置。此次升级无需修改 Core、ctp2rs、Data、Calendar 或 Provider 实现。
+
+详见[当前契约复核](../architecture/nautilus-adapter-contract-study.md#0-当前依赖072002c03cc)。
 
 ## 2027-01-01：六市场 Limit 生命周期与订单语义差距
 

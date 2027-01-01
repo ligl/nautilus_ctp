@@ -13,6 +13,10 @@
 | 行情、日历与历史 | 可验证隔离 MD 恢复、Provider、标准与扩展 Bar 的同库查询，以及历史/实时接缝。随仓日历覆盖 2026、2027 年，品种时段覆盖依已知合约存续期确定。 | 对首发合约验证前置连续性、独立参考、历史窗口及交易日历；跨年使用经校验的年度日历。 |
 | 容量及下游集成 | 旧 Release 有多合约负载和持续运行样本；最新 Debug 专项不能更新性能基线。Capitus 为独立消费者，曾完成 CtpBar 离线 Catalog 接入验证；旧双 SDK 编译证据属于当时依赖，升级至新 Adapter 后需下游单独复验；见[专项记录](trader-checkpoint.md#最近离线专项回归2026-12-24)。 | 目标会话队列/见证保留、峰值与退出行为须以相同测量契约对比；下游须先统一所有 Nautilus crate 的版本和来源，再验证最小只读 LiveNode，不由 Adapter 单方宣布兼容。 |
 
+## Nautilus 0.72.0 升级复验（2027-01-01，02c03cc）
+
+升级提交 `5d7bd7cb193e198364f9962915aa8331860ec958` 的完整离线回归 EXIT_0，默认/高精度及可选存储、独立 md-store、六市场隔离 Limit 及 Core 标准恢复通过。新版 Core 同 Venue 混合合约 OrderList 与 Netting 多报告比较需分别审查；MarketToLimit 纯价格漂移恢复及原生未确认提交身份缺口保留。实际目标柜台、生产经济事实与发送授权仍 BLOCKED / DEFERRED。详见[本次验收](trader-checkpoint.md#2027-01-01nautilus-0720--02c03cc-升级)。
+
 ## Execution 生产就绪复审（2026-12-26，Nautilus a9acb694）
 
 从标准消费者复核剩余软件缺口。已有 Core `RetainUnresolved`、标准订单/成交/持仓报告和 reported Account 路径可以复用；以下按首发普通投机期货实施顺序排列，仍需独立柜台证据和交易授权。先限定账户、合约、委托类型、允许的开平偏移以及恢复范围，再确认该范围的准入。
