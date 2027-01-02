@@ -81,7 +81,7 @@ run "ctp-native-commands" python3 tests/regression/run-native-command-fixture.py
 run "ctp-six-market-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --six-market-limit
 run "ctp-market-list-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --market-and-list
 run "ctp-position-native-commands" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" --position-lifecycle
-for suite in external-close external-hedging-close emulated-release netting-gross-startup dated-inventory startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
+for suite in external-close external-hedging-close unclaimed-close emulated-release netting-gross-startup dated-inventory startup-scope canceled-fill-recovery runtime-canceled-fill periodic-canceled-fill periodic-gross-position periodic-zero-position; do
     run "ctp-$suite" python3 tests/regression/run-native-command-fixture.py --headers "$ctp" "--$suite"
 done
 if run "ctp-build" cargo build --locked --example node_data_tester; then

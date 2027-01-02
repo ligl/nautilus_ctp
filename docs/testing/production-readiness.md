@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | SDK、正式直连与账户绑定 | 锁定官方头文件及原厂 ABI 隔离夹具；动态加载证据独立。标准 LiveNode 已用夹具验证认证、账户、预热和停机。 | 由经纪商核准 SDK/ABI、直连终端采集、账户与环境；在独立授权下完成目标柜台只读登录，核对投资者及资金账户 / CNY，确认 Core 实际应用账户报告。 |
 | 生产报撤 | **阻塞**，非测试构建禁止原生发送。隔离夹具证明命令交付、拒绝与不确定结果处理，不授予交易权限。 | 明确首发账户、合约和操作；验证未决提交、停发、恢复和人工处置。先闭合适用经济事实，再单独批准生产发送。 |
-| 标准对账及历史覆盖 | 历史原厂 ABI 夹具验证过启动范围、迟到全成/部分成交、运行期双向与显式零仓。已知 Netting 跨策略、实际双方向报告的标准启动恢复可用；六所已有外部平仓工作单可物化、认领、撤单及释放冻结，已确认 Netting 及 Hedging 精确索引或唯一反向仓位认领的真实未入账外部平仓成交可恢复。**Hedging、混合 OMS、未归属或缺必要方向的启动双向恢复阻塞**。 | 真实目标账户的原始委托/成交身份、原始费用、缺行语义及可验证历史窗口。外部平仓须有明确可应用的 Core 归属；Hedging 多目标歧义、超剩余量、未认领经济成交保持阻塞；多仓位下已有精确索引的恢复按各仓位实际容量独立验证。不填造仓位 ID 或合成成交来消除差异。 |
+| 标准对账及历史覆盖 | 历史原厂 ABI 夹具验证过启动范围、迟到全成/部分成交、运行期双向与显式零仓。已知 Netting 跨策略、实际双方向报告的标准启动恢复可用；六所已有外部平仓工作单可物化、认领、撤单及释放冻结，已确认 Netting 及 Hedging 精确索引或唯一反向仓位的真实未入账外部平仓成交可恢复，包括已有合法 EXTERNAL 仓位的未认领成交。**Hedging、混合 OMS、未归属或缺必要方向的启动双向恢复阻塞**。 | 真实目标账户的原始委托/成交身份、原始费用、缺行语义及可验证历史窗口。外部平仓须有明确可应用的 Core 归属；多目标歧义、超剩余量及缺少合法 EXTERNAL 目标的未认领经济成交保持阻塞；多仓位下已有精确索引的恢复按各仓位实际容量独立验证。不填造仓位 ID 或合成成交来消除差异。 |
 | 可平量与冻结 | 夹具包括多个工作单、部分成交、撤单和迟到成交；原厂 SimNow 六所单手冻结/释放已有记录。 | 实际今昨仓/混仓分配、已有工作单和部分成交后的可用量；迟到成交后恢复依赖同会话、同原生委托及已交付累计量。 |
 | 费率、保证金、资金与结算 | 有原厂日内费率与账户观察，仍无可覆盖目标范围的完整最终结算见证。历史原始费用缺失不能按零处理，普通平仓不凭仓位猜计费分档。 | 按目标柜台/账户、合约、交易日和费档核对逐笔与最终结算；先取得确认状态和账单作用域证据。只读连接不确认结算。 |
 | 断线、重启与真实日切 | 历史原厂 ABI 有隔离的持久化恢复和会话失效测试。已释放的本地仿真订单在锁定 Redis Cache 中丢失转换初始化，跨进程恢复 BLOCKED，SQL 标准路径待验证。活动 Trader 路由失效后要求宿主重建会话并标准对账；只读重连不是执行恢复。 | 在目标环境演练停发、保存及恢复 Core 状态、核对未决命令、跨日、对账和重新就绪。Trader 多前置自动切换待实现，当前只接受一个 Trader 前置。 |
@@ -50,7 +50,7 @@ E1—E3.2d 已取得对应离线语义、独立库/feature 和 SDK/LiveNode 夹�
 
 ## 宿主运行边界
 
-CTP 专用 LiveNode 使用 `reconciliation: true`、`generate_missing_orders: false`、`filter_position_reports: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved` 和有限的启动对账超时；若启用运行期 open check，不指定 lookback。多 Adapter 共用宿主时须评估全局合成订单策略。若启用周期持仓检查，启动延迟至少覆盖 `position_check_lookback_mins * 60` 秒；窗口超出当前会话时保留未完成状态及告警。详见[宿主配置与依据](system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
+CTP 专用 LiveNode 使用 `reconciliation: true`、`filter_unclaimed_external: false`、`generate_missing_orders: false`、`filter_position_reports: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved` 和有限的启动对账超时；若启用运行期 open check，不指定 lookback。多 Adapter 共用宿主时须评估全局合成订单策略。若启用周期持仓检查，启动延迟至少覆盖 `position_check_lookback_mins * 60` 秒；窗口超出当前会话时保留未完成状态及告警。详见[宿主配置与依据](system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
 
 Capitus 本机 `develop` 的 `e2edd653` 已锁定相同 Nautilus revision，但 Adapter 锁在 `8977c9f`，Node 常驻宿主仍是明确未实现占位，Kyber 为已确认需求、尚未实现。联调 **BLOCKED** 于实际宿主及控制接口。锁定 Core 提供 `Controller::start_strategy/stop_strategy`、`RiskEngine::set_trading_state` 和标准风险事件；`Reducing` 单笔提交要求准确开放仓位及 ReduceOnly，拒绝列表提交，已由 CTP 的独立日期桶用例验证。Node 负责真实生命周期与风险限制应用，Kyber 消费标准订单、成交、持仓、账户和风险状态并监督控制结果。账户、策略、合约等交叉作用域应由宿主依标准机制验证；Core 的全局 TradingState 不能自动表达所有作用域。重启须恢复生效的人工限制后再启动策略。Capitus 的 [Node](https://github.com/ligl/capitus/blob/e2edd653/crates/node/README.md) 和 [Kyber](https://github.com/ligl/capitus/blob/e2edd653/docs/architecture/kyber/kyber.md) 提供职责依据。后续依实际宿主完成独立锁定版本接入验证。
 

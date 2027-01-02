@@ -1268,6 +1268,7 @@ async fn native_live_node_orders() -> Result<()> {
     } else { None };
     let expected = match scenario.as_str() {
         "e9-external-close-cancel" | "e9-external-close-terminal" => OrderStatus::Canceled,
+        scenario if scenario.starts_with("e9-external-close-hedging-unclaimed") || scenario.starts_with("e9-external-close-netting-unclaimed") => OrderStatus::Filled,
         "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed" | "e9-external-close-hedging-indexed-both" | "e9-external-close-hedging-indexed-over" => OrderStatus::Filled,
         "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
         "e8-release-seed" => OrderStatus::Accepted,
@@ -1424,15 +1425,22 @@ async fn native_live_node_orders() -> Result<()> {
             identifiers::StrategyId, orders::{LimitOrder, OrderAny}, position::Position};
         let instrument: nautilus_model::instruments::InstrumentAny = definition.clone().into();
         let trader = TraderId::from("TESTER-001");
-        let strategy = StrategyId::from("FIXTURE-001");
-        let account = AccountId::from("CTP-TEST");
+        let unclaimed = scenario.contains("-unclaimed") && scenario != "e9-external-close-unclaimed";
+        let strategy = if unclaimed { StrategyId::external() } else { StrategyId::from("FIXTURE-001") };
+        let account = if unclaimed && scenario.ends_with("-other") { AccountId::from("CTP-OTHER") } else { AccountId::from("CTP-TEST") };
         let owner = ClientOrderId::from("O-OPEN");
         let client = ClientId::from("CTP");
         let day = "20261130";
         let at = native_facts::event_time(day, "09:00:00")?;
         let venue = native_facts::order_id(fee_id, day, "42")?;
         let oms = fixture_oms(&scenario);
-        let position_id = if oms == OmsType::Netting { PositionId::new(format!("{fee_id}-{strategy}")) } else { PositionId::from("P-CLAIMED") };
+        let position_id = if oms == OmsType::Netting && unclaimed && !scenario.ends_with("-legacy") {
+            nautilus_common::cache::external_netting_position_id(fee_id, account)
+        } else if oms == OmsType::Netting {
+            PositionId::new(format!("{fee_id}-{strategy}"))
+        } else {
+            PositionId::from("P-CLAIMED")
+        };
         let px = Price::from("3100");
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
@@ -1457,9 +1465,9 @@ async fn native_live_node_orders() -> Result<()> {
         order.apply(OrderEventAny::Filled(fill.clone()))?;
         cache.add_order(order, Some(position_id), Some(client), false)?;
         cache.add_position(&Position::new(&instrument, fill.clone()), oms)?;
-        if scenario == "e9-external-close-hedging-ambiguous" || scenario.starts_with("e9-external-close-hedging-indexed") {
+        if scenario.ends_with("-ambiguous") || scenario.starts_with("e9-external-close-hedging-indexed") {
             let mut second = fill;
-            second.position_id = Some(PositionId::from("P-SECOND"));
+            second.position_id = Some(if oms == OmsType::Netting { PositionId::new(format!("{fee_id}-{strategy}")) } else { PositionId::from("P-SECOND") });
             second.client_order_id = ClientOrderId::from("O-SECOND");
             second.venue_order_id = native_facts::order_id(fee_id, day, "44")?;
             second.trade_id = native_facts::trade_id(fee_id, day, "77")?;
@@ -1506,7 +1514,7 @@ async fn native_live_node_orders() -> Result<()> {
         cache.build_index();
         drop(cache);
         opening_position.replace(Some(position_id));
-        if !matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-terminal") {
+        if !unclaimed && !matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-terminal") {
             node.register_external_order_claims(strategy, &[fee_id])?;
         }
     }
@@ -1928,12 +1936,15 @@ async fn native_live_node_orders() -> Result<()> {
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
     if scenario.starts_with("e9-external-close-") {
-        let blocked = matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed-over");
+        let unclaimed = scenario.contains("-unclaimed") && scenario != "e9-external-close-unclaimed";
+        let unclaimed_blocked = unclaimed && (scenario.ends_with("-other") || scenario.ends_with("-ambiguous") || scenario.ends_with("-over"));
+        let blocked = unclaimed_blocked || matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed-over");
         if blocked {
             let error = run.expect_err("External close fill requires sufficient attributed Core exposure");
-            let reason = if scenario == "e9-external-close-unclaimed" { "CTP external close lacks a Core strategy claim" }
-                else if scenario == "e9-external-close-hedging-ambiguous" { "CTP external close lacks a unique open Core position" }
-                else if matches!(scenario.as_str(), "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed-over") { "CTP external close fills exceed claimed Core Hedging position" }
+            let reason = if scenario == "e9-external-close-unclaimed" || scenario.ends_with("-unclaimed-other") { "CTP external close lacks a unique open Core position" }
+                else if scenario == "e9-external-close-netting-unclaimed-ambiguous" { "CTP external Netting position identity is ambiguous" }
+                else if scenario.ends_with("hedging-ambiguous") || scenario.ends_with("hedging-unclaimed-ambiguous") { "CTP external close lacks a unique open Core position" }
+                else if matches!(scenario.as_str(), "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed-over" | "e9-external-close-hedging-unclaimed-over") { "CTP external close fills exceed claimed Core Hedging position" }
                 else { "CTP external close fills exceed claimed Core Netting position" };
             assert!(format!("{error:#}").contains(reason), "{error:#}");
             assert!(terminal.borrow().is_none());
@@ -1948,13 +1959,16 @@ async fn native_live_node_orders() -> Result<()> {
             let position = cache.position(&position_id).unwrap();
             let indexed = scenario.starts_with("e9-external-close-hedging-indexed");
             let both = scenario == "e9-external-close-hedging-indexed-both";
-            let filled = (indexed && !blocked) || matches!(scenario.as_str(), "e9-external-close-filled" | "e9-external-close-hedging");
+            let filled = ((indexed || unclaimed) && !blocked) || matches!(scenario.as_str(), "e9-external-close-filled" | "e9-external-close-hedging");
             assert_eq!(position.is_closed(), filled);
             assert_eq!(position.events.len(), if filled { 2 } else { 1 });
             let venue = native_facts::order_id(fee_id, "20261201", "43")?;
-            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if both { 4 } else if indexed { 3 } else if blocked && scenario != "e9-external-close-hedging-ambiguous" { 1 } else { 2 });
-            if indexed || scenario == "e9-external-close-hedging-ambiguous" {
-                let second = cache.position(&PositionId::from("P-SECOND")).unwrap();
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if both { 4 } else if indexed { 3 } else if blocked && !scenario.ends_with("-ambiguous") { 1 } else { 2 });
+            if indexed || scenario.ends_with("-ambiguous") {
+                let second_id = if scenario == "e9-external-close-netting-unclaimed-ambiguous" {
+                    PositionId::new(format!("{fee_id}-EXTERNAL"))
+                } else { PositionId::from("P-SECOND") };
+                let second = cache.position(&second_id).unwrap();
                 assert_eq!(second.is_closed(), both);
                 assert_eq!(second.events.len(), if both { 2 } else { 1 });
                 if both {
@@ -1971,7 +1985,7 @@ async fn native_live_node_orders() -> Result<()> {
                 let owner = cache.client_order_id(&venue).unwrap();
                 let order = cache.order(owner).unwrap();
                 assert!(order.is_reduce_only() && order.init_event().reconciliation);
-                assert_eq!(order.strategy_id().is_external(), scenario == "e9-external-close-terminal");
+                assert_eq!(order.strategy_id().is_external(), unclaimed || scenario == "e9-external-close-terminal");
                 assert_eq!(order.status(), expected);
                 assert_eq!(order.filled_qty(), Quantity::from(u64::from(filled)));
                 assert_eq!(order.trade_ids().len(), usize::from(filled));

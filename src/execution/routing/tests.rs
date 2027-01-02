@@ -597,8 +597,10 @@ fn private_report_fill_respects_native_cancel_time(
     Ok(())
 }
 
-#[test]
-fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() -> Result<()> {
+#[rstest::rstest]
+#[case::claimed(false)]
+#[case::unclaimed(true)]
+fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[case] unclaimed: bool) -> Result<()> {
     use crate::common::parse::{CtpInstrument, parse_future};
     use nautilus_model::enums::AccountType;
     use nautilus_common::messages::ExecutionEvent;
@@ -749,18 +751,19 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
     extended.push(InvestorRow::trade_for_test(discovered, "test", "investor"));
     routes.validate_repeat_snapshot(1, &orders, &extended, &reports::MassScope::default())?;
     assert!(routes.validate_repeat_snapshot(1, &orders[..1], &trades, &reports::MassScope::default()).is_err());
-    // Core's explicit, current Netting ownership can resolve this deferred
+    // Core's current Netting ownership can resolve this deferred
     // trade via the ordinary independent query, without a venue position ID.
     {
         use nautilus_model::{enums::{LiquiditySide, OmsType, OrderType, TimeInForce},
             events::{OrderAccepted, OrderFilled, OrderSubmitted}, identifiers::{PositionId, StrategyId},
             orders::OrderAny, position::Position, types::Price};
         let trader = TraderId::from("TESTER-001");
-        let strategy = StrategyId::from("CTP-001");
+        let strategy = if unclaimed { StrategyId::external() } else { StrategyId::from("CTP-001") };
         let owner = ClientOrderId::from("EXTERNAL-CLOSE");
         let venue = native_facts::order_id(id, day, "43")?;
         let mut init = crate::execution::commands::tests::command().order_init;
         init.instrument_id = id;
+        init.strategy_id = strategy;
         init.client_order_id = owner;
         init.order_side = OrderSide::Sell;
         init.quantity = Quantity::from(3);
@@ -784,7 +787,9 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
             Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
         );
         assert!(query(&cache).is_err());
-        let position_id = PositionId::new(format!("{id}-{strategy}"));
+        let position_id = if unclaimed {
+            cache.external_netting_position_id(id, account).unwrap()
+        } else { PositionId::new(format!("{id}-{strategy}")) };
         let seed_at = native_facts::event_time("20261130", "09:00:01")?;
         let seed = OrderFilled::new(trader, strategy, id, ClientOrderId::from("O-POSITION"),
             native_facts::order_id(id, "20261130", "41")?, account,
@@ -794,8 +799,8 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
         let position = Position::new(cache.instrument(&id).unwrap(), seed);
         cache.add_position_without_order(&position, OmsType::Netting)?;
         // A targeted query must also account for another unapplied close
-        // of the same explicit claim in the full native trade query.
-        cache.register_external_order_claims(strategy, &[id])?;
+        // of the same Core strategy in the full native trade query.
+        if !unclaimed { cache.register_external_order_claims(strategy, &[id])?; }
         let other = trade("44", "103", "77", CtpOrderSide::Sell, Offset::Close, 1, "09:03:00");
         let full_rows = [held_rows[1].clone(), InvestorRow::trade_for_test(other, "test", "investor")];
         let scoped = reports::independent_fill_reports(

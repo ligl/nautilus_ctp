@@ -2,6 +2,19 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：标准 EXTERNAL 仓位的未认领外部平仓成交
+
+基线 `b790dff8bec0a11f4cd958ba59af2bbd9e92d5ef`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按 Core handle_external_order 的标准 EXTERNAL 归属，允许真实外部平仓成交恢复进已有合法 EXTERNAL 仓位。Hedging 维持同账户、合约、策略、方向及整笔剩余量的唯一反向回退，Netting 使用标准 Cache external_netting_position_id 账户作用域选择并识别合法旧版 ID。逐笔原生事实与当日全部未应用量校验继续适用，标准 EXTERNAL 目标不存在时不构造仓位或补成经济事实。宿主要求 filter_unclaimed_external=false。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --unclaimed-close` | 20 PASS、EXIT_0。六市场各一例 Hedging/Netting EXTERNAL 仓位恢复；SHFE 两种 OMS 的跨账户、歧义、超量六例，以及 Netting 合法旧版 ID 和缺少 EXTERNAL 目标两例。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+标准 Cache-backed 独立成交查询的原有认领用例保留，并新增 EXTERNAL Netting 参数用例，验证原始费用、全当日未入账量、目标缺失拒绝及重复处理。SDK Header 隔离恢复均无报撤。无目标、歧义及超量保持 BLOCKED；真实柜台、双向汇总启动比较、无既有仓位且开平同批实际成交的恢复仍 DEFERRED 或 BLOCKED，待各自的标准 Core 契约和证据验证。Rust 统一使用 `RUSTFLAGS=-D warnings`，本批未重复根完整回归，生产发送持续关闭。
+
 ## 2027-01-02：Hedging 多仓位的已索引外部平仓恢复
 
 基线 `3b9bcff59696e7553cc0b3c03ff1eddf7f67baa1`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按锁定 Core cached_fill_position_id 优先使用真实订单仓位索引；仍校验账户、策略、合约、仓位方向、OMS、执行时间与已保留订单关联。每个实际目标独立核对当日未应用平仓，已有索引的其它目标不会消耗其容量；无索引竞争减仓仍须符合 Core 唯一回退。FillReport 不填造 venue_position_id。
