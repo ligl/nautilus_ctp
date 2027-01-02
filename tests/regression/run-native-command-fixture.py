@@ -448,6 +448,8 @@ def main():
                        help="verify same-batch real external opening and closing fills")
     modes.add_argument("--joint-recovery", action="store_true",
                        help="verify retained Core positions with same-batch actual additions and reductions")
+    modes.add_argument("--netting-external-fallback", action="store_true",
+                       help="verify claimed Netting reductions of shared EXTERNAL positions")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -465,7 +467,7 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup or args.emulated_release or args.external_close or args.external_hedging_close or args.unclaimed_close or args.external_roundtrip or args.joint_recovery:
+        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup or args.emulated_release or args.external_close or args.external_hedging_close or args.unclaimed_close or args.external_roundtrip or args.joint_recovery or args.netting_external_fallback:
             market_cases = {
                 "SHFE": ("e5-list-reject", "e5-list-mixed"),
                 "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
@@ -474,7 +476,12 @@ def main():
                 "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
             }
             for market, symbol in markets:
-                if args.joint_recovery:
+                if args.netting_external_fallback:
+                    cases = ("e9-external-close-netting-fallback", "e9-external-close-netting-fallback-shared")
+                    if market == "SHFE":
+                        cases += tuple(f"e9-external-close-netting-fallback-{case}"
+                                       for case in ("shared-over", "ambiguous", "other", "missing", "indexed", "competing", "open-before", "open-after"))
+                elif args.joint_recovery:
                     cases = tuple(f"e9-external-close-{oms}-joint{case}"
                                   for oms in ("hedging", "netting") for case in ("", "-partial"))
                     if market == "SHFE":
@@ -531,7 +538,7 @@ def main():
                     actions = 0 if single or open_list or no_quote else 1
                     if args.netting_gross_startup:
                         inserts = actions = 0
-                    if args.external_close or args.external_hedging_close or args.unclaimed_close or args.external_roundtrip or args.joint_recovery:
+                    if args.external_close or args.external_hedging_close or args.unclaimed_close or args.external_roundtrip or args.joint_recovery or args.netting_external_fallback:
                         inserts, actions = 0, int(scenario == "e9-external-close-cancel")
                     if args.emulated_release:
                         inserts = 0 if scenario in ("e8-release-halted", "e8-release-protected-denied") else 2 if scenario == "e8-release-close" else 1

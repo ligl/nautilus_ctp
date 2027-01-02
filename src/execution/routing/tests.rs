@@ -598,9 +598,10 @@ fn private_report_fill_respects_native_cancel_time(
 }
 
 #[rstest::rstest]
-#[case::claimed(false)]
-#[case::unclaimed(true)]
-fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[case] unclaimed: bool) -> Result<()> {
+#[case::claimed(false, false)]
+#[case::unclaimed(true, false)]
+#[case::external_fallback(false, true)]
+fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[case] unclaimed: bool, #[case] fallback: bool) -> Result<()> {
     use crate::common::parse::{CtpInstrument, parse_future};
     use nautilus_model::enums::AccountType;
     use nautilus_common::messages::ExecutionEvent;
@@ -787,11 +788,13 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[
             Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
         );
         assert!(query(&cache).is_err());
-        let position_id = if unclaimed {
+        let position_strategy = if fallback { StrategyId::external() } else { strategy };
+        cache.set_strategy_oms_type(position_strategy, OmsType::Netting);
+        let position_id = if position_strategy.is_external() {
             cache.external_netting_position_id(id, account).unwrap()
         } else { PositionId::new(format!("{id}-{strategy}")) };
         let seed_at = native_facts::event_time("20261130", "09:00:01")?;
-        let seed = OrderFilled::new(trader, strategy, id, ClientOrderId::from("O-POSITION"),
+        let seed = OrderFilled::new(trader, position_strategy, id, ClientOrderId::from("O-POSITION"),
             native_facts::order_id(id, "20261130", "41")?, account,
             native_facts::trade_id(id, "20261130", "74")?, OrderSide::Buy, OrderType::Limit,
             Quantity::from(3), Price::from("3100"), Currency::CNY(), LiquiditySide::NoLiquiditySide,
@@ -801,6 +804,30 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[
         // A targeted query must also account for another unapplied close
         // of the same Core strategy in the full native trade query.
         if !unclaimed { cache.register_external_order_claims(strategy, &[id])?; }
+        if fallback {
+            let strategy = StrategyId::from("OTHER-002");
+            let owner = ClientOrderId::from("OTHER-CLOSE");
+            let venue = native_facts::order_id(id, day, "44")?;
+            let mut init = crate::execution::commands::tests::command().order_init;
+            init.instrument_id = id;
+            init.strategy_id = strategy;
+            init.client_order_id = owner;
+            init.order_side = OrderSide::Sell;
+            init.quantity = Quantity::from(1);
+            init.time_in_force = TimeInForce::Day;
+            init.reduce_only = true;
+            init.reconciliation = true;
+            init.tags = None;
+            let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)])?;
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, id, owner, account, UUID4::new(), at, at, None,
+            )))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, id, owner, venue, account, UUID4::new(), at, at, true, None,
+            )))?;
+            cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
+            cache.set_strategy_oms_type(strategy, OmsType::Netting);
+        }
         let other = trade("44", "103", "77", CtpOrderSide::Sell, Offset::Close, 1, "09:03:00");
         let full_rows = [held_rows[1].clone(), InvestorRow::trade_for_test(other, "test", "investor")];
         let scoped = reports::independent_fill_reports(
@@ -816,7 +843,9 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[
             &with_addition, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account },
             None, Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
         );
-        assert!(format!("{:#}", scoped.unwrap_err()).contains("close fills exceed claimed Core Netting position"));
+        let reason = if fallback { "CTP shared EXTERNAL close has a competing strategy opening" }
+            else { "close fills exceed claimed Core Netting position" };
+        assert!(format!("{:#}", scoped.unwrap_err()).contains(reason));
         let reports = query(&cache)?;
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client_order_id, Some(owner));

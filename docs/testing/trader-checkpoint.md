@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：已认领 Netting 减仓的 EXTERNAL 标准回退
+
+基线 `86605205804328c7c90c4ab8a46df2b2d9088dfb`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按锁定 Core cached_fill_position_id 与 determine_netting_position_id，当订单已有真实仓位索引时优先使用；无索引的已认领 Netting ReduceOnly 若自己的标准仓位未开放，且同账户、合约、方向相反的 EXTERNAL Netting 仓位唯一足量，则可恢复至该实际仓位。该目标的完整当日原生成交覆盖跨策略核对全部未入账减仓，防止不同策略分别查询或同批报告重复使用相同可平量；真实现有归属、订单策略和缺省 venue_position_id 保留。竞争策略开仓可能改变回退目标时应用完整成交顺序条件，未证顺序拒绝。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --netting-external-fallback` | 18 PASS、EXIT_0。六市场各验证单独回退及三笔跨策略/EXTERNAL 共享回退；SHFE 额外六例验证共享超量、歧义、账户、缺目标、明确已有索引及竞争策略开仓。 |
+| SHFE 成交顺序补测 | 2 PASS、EXIT_0。真实策略开仓先于平仓时使用自身目标，先恢复 EXTERNAL 平仓再开策略新仓时保持两条标准归属；两例已纳入回归驱动。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 113 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 113 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+正向验证真实订单、成交、费用、既有仓位及订单策略，跨策略共享目标采用实际容量；另增独立成交查询参数用例，核对其他策略待入账成交与可能改变目标的先行开仓事实，并保留首次费用见证。SDK 隔离驱动核对无报撤。无合法目标、多个无法确定目标的候选仓位、跨账户、共享超量和未证竞争归属保持 BLOCKED。当前非原生发送权限，未连接真实或模拟前置。Rust 统一使用 `RUSTFLAGS=-D warnings`，本批未重复根全量回归，生产发送保持关闭。
+
 ## 2027-01-02：已有 Core 仓位与同批实际增减仓联合恢复
 
 基线 `0a98691b964e58c93ef2283fb7c560517e2d1662`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。完整 MassStatus 内可使用已确定开放 Core 仓位的当前量及严格晚于其最后保留经济事件的真实同目标新增成交。已入账原生成交仍比对原始身份与费用后排除，Netting 使用标准仓位目标，Hedging 新增加仓仅接受实际一致的 Core 订单仓位索引；无索引减仓首次成交前若有竞争新开仓拒绝，已索引减仓可独立应用。按实际时间分组核对前序可平量及 Hedging 整笔剩余量，同批新开仓不得用于补足 CloseYesterday，既有逻辑量以被此前减仓消耗后的保守余额覆盖。混合开平同秒、早于既有经济事件及跨既有仓位生命周期不扩张恢复。独立成交查询保留原有当前可平量边界。

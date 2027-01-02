@@ -47,34 +47,73 @@ struct ClaimedClose {
     capacity: Decimal,
 }
 
+/// Mirror Core's Netting position selection for an actual order. A unique
+/// EXTERNAL fallback is only eligible when the claimed strategy has no open
+/// canonical target and the order is ReduceOnly.
+fn netting_close_target(cache: &Cache, account: AccountId, instrument: InstrumentId,
+    strategy: StrategyId, side: OrderSide, indexed: Option<PositionId>, reduce_only: bool) -> Option<PositionId> {
+    if let Some(indexed) = indexed {
+        return Some(indexed);
+    }
+    if strategy.is_external() {
+        return cache.external_netting_position_id(instrument, account);
+    }
+    let target = PositionId::new(format!("{instrument}-{strategy}"));
+    if reduce_only && !cache.position_ref(&target).is_some_and(|position| position.is_open()) {
+        let positions = cache.positions_open_refs(None, Some(&instrument), Some(&StrategyId::external()), Some(&account), None);
+        let mut candidates = positions.iter().filter(|position| position.is_opposite_side(side)
+            && cache.oms_type(&position.id) == Some(OmsType::Netting));
+        if let Some(position) = candidates.next() && candidates.next().is_none() {
+            return Some(position.id);
+        }
+    }
+    Some(target)
+}
+
 /// Verify the existing target Core will select without a venue position ID.
 fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: InstrumentId,
     strategy: StrategyId, side: OrderSide, executed: UnixNanos, indexed: Option<PositionId>) -> Result<ClaimedClose> {
     let oms = cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging);
     ensure!(matches!(oms, OmsType::Hedging | OmsType::Netting), "CTP external close requires a known Core OMS");
-    let external_netting = if oms == OmsType::Netting && strategy.is_external() {
-        Some(cache.external_netting_position_id(instrument, account)
-            .context("CTP external Netting position identity is ambiguous")?)
+    let position_id = if oms == OmsType::Netting {
+        netting_close_target(cache, account, instrument, strategy, side, indexed, true)
+            .context("CTP external Netting position identity is ambiguous")?
     } else {
-        None
+        let positions = cache.positions_open_refs(None, Some(&instrument), Some(&strategy), Some(&account), None);
+        let mut candidates = positions.iter().filter(|position| position.is_opposite_side(side)
+            && indexed.is_none_or(|id| id == position.id));
+        let position = candidates.next().context("CTP external close lacks a unique open Core position")?;
+        ensure!(candidates.next().is_none(), "CTP external close lacks a unique open Core position");
+        position.id
     };
-    let positions = cache.positions_open_refs(None, Some(&instrument), Some(&strategy), None, None);
-    let positions: Vec<_> = positions.into_iter().filter(|position| {
-        if let Some(target) = external_netting {
-            position.id == target && position.account_id == account
-        } else {
-            oms == OmsType::Netting || (position.account_id == account && position.is_opposite_side(side)
-                && indexed.is_none_or(|id| id == position.id))
-        }
-    }).collect();
-    ensure!(positions.len() == 1, "CTP external close lacks a unique open Core position");
-    let position = &positions[0];
-    ensure!(position.account_id == account && position.is_opposite_side(side)
-        && cache.oms_type(&position.id) == Some(oms)
-        && (oms != OmsType::Netting || strategy.is_external() || position.id.as_str() == format!("{instrument}-{strategy}"))
+    let position = cache.position_ref(&position_id).filter(|position| position.is_open())
+        .context("CTP external close lacks a unique open Core position")?;
+    ensure!(position.account_id == account && position.instrument_id == instrument
+        && position.is_opposite_side(side) && cache.oms_type(&position.id) == Some(oms)
+        && (position.strategy_id == strategy || (oms == OmsType::Netting && position.strategy_id.is_external()))
         && !position.is_settled() && executed >= position.ts_opened,
         "CTP external close conflicts with Core position");
+    if oms == OmsType::Netting && !position.strategy_id.is_external() {
+        ensure!(position.id.as_str() == format!("{instrument}-{strategy}")
+            && cache.positions_open_refs(None, Some(&instrument), Some(&strategy), None, None).len() == 1,
+            "CTP external close conflicts with Core position");
+    }
     Ok(ClaimedClose { position_id: position.id, oms, capacity: position.quantity.as_decimal() })
+}
+
+fn earlier_unmaterialized_open(cache: &Cache, id: InstrumentId, before: UnixNanos,
+    rows: &[InvestorRow<TradeSnapshot>]) -> Result<bool> {
+    let definition = contract(cache, id)?;
+    for row in rows {
+        if row.offset == Some(Offset::Open)
+            && matches_native(definition, &row.instrument, &row.exchange)?
+            && event_time(&row.date, &row.time)? < before
+            && cache.client_order_id(&order_id(id, &row.trading_day, &row.system_id)?).is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Check only the native batch's chronological exposure coverage. Core owns
@@ -247,7 +286,15 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
     orders: &[OrderStatusReport],
     claims: HashMap<(InstrumentId, StrategyId, OrderSide, PositionId), ClaimedClose>) -> Result<()> {
+    let mut checked_external = HashSet::new();
     for ((id, strategy, side, position_id), ClaimedClose { oms, capacity, .. }) in claims {
+        let shared_external = oms == OmsType::Netting && cache.position_ref(&position_id)
+            .is_some_and(|position| position.strategy_id.is_external());
+        if shared_external && !checked_external.insert(position_id) {
+            continue;
+        }
+        let mut own_openings = HashMap::<StrategyId, UnixNanos>::new();
+        let mut external_fallbacks = HashMap::<StrategyId, UnixNanos>::new();
         let definition = contract(cache, id)?;
         let mut total = Decimal::ZERO;
         let mut seen = HashSet::new();
@@ -273,7 +320,7 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
             }
             let attributed = owner.as_ref().map(|order| order.strategy_id())
                 .unwrap_or_else(|| cache.external_order_claim(&id).unwrap_or_else(StrategyId::external));
-            if attributed != strategy {
+            if !shared_external && attributed != strategy {
                 continue;
             }
             ensure!(row.trading_day == day, "CTP claimed close trade outside login day");
@@ -281,7 +328,7 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
             let offset = row.offset.context("Missing CTP claimed trade offset")?;
             let trade_side = nautilus_side(row.side.context("Missing CTP claimed trade side")?);
             let addition = trade_side != side && offset == Offset::Open && !orders.is_empty();
-            if trade_side != side && !addition {
+            if trade_side != side && !addition && !(shared_external && offset == Offset::Open) {
                 continue;
             }
             ensure!(seen.insert(trade.id), "CTP duplicate claimed trade identity");
@@ -294,6 +341,31 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
                         && fill.last_qty.as_decimal() == Decimal::from(row.quantity))),
                     "CTP claimed close coverage conflicts with booked fill");
                 continue;
+            }
+            if shared_external {
+                let indexed = owner.as_ref().and_then(|order| cache.position_id(&order.client_order_id()).copied());
+                if cache.resolve_oms_type_with_fallback(attributed, || OmsType::Hedging) != OmsType::Netting {
+                    ensure!(indexed != Some(position_id), "CTP shared EXTERNAL position has conflicting Core OMS");
+                    continue;
+                }
+                let reduce_only = offset != Offset::Open && owner.as_ref().is_none_or(|order| order.is_reduce_only());
+                let target = netting_close_target(cache, account, id, attributed, trade_side, indexed, reduce_only);
+                if target != Some(position_id) {
+                    if offset == Offset::Open && !attributed.is_external()
+                        && target == Some(PositionId::new(format!("{id}-{attributed}")))
+                    {
+                        own_openings.entry(attributed).and_modify(|at| *at = (*at).min(trade.at)).or_insert(trade.at);
+                    }
+                    continue;
+                }
+                ensure!(owner.as_ref().is_none_or(|order| order.position_id().is_none_or(|id| id == position_id)),
+                    "CTP shared EXTERNAL close conflicts with Core position identity");
+                if offset != Offset::Open && indexed.is_none() && !attributed.is_external() {
+                    external_fallbacks.entry(attributed).and_modify(|at| *at = (*at).max(trade.at)).or_insert(trade.at);
+                }
+                if trade_side != side && !addition {
+                    continue;
+                }
             }
             if addition {
                 let indexed = owner.as_ref().and_then(|order| cache.position_id(&order.client_order_id()).copied());
@@ -357,6 +429,8 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
                 .context("CTP external close quantity overflow")?;
             batch_trades.push(PositionBatchTrade { trade, fallback_leaves: None });
         }
+        ensure!(external_fallbacks.iter().all(|(strategy, last)| own_openings.get(strategy).is_none_or(|first| first > last)),
+            "CTP shared EXTERNAL close has a competing strategy opening");
         ensure!(competing_open.is_none_or(|at| fallback_orders.values().all(|(_, _, first)| *first < at)),
             "CTP same-batch Hedging close has competing opening exposure");
         for (leaves, _, _) in fallback_orders.into_values() {
@@ -545,6 +619,11 @@ pub(in crate::execution) fn independent_fill_reports(
             if client_order.is_none()
                 && let FillScope::ValidatedMass { orders, .. } = &selection
                 && cache.positions_refs(None, Some(&id), Some(&strategy), Some(&account), None).is_empty()
+                && (cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging) != OmsType::Netting
+                    || strategy.is_external()
+                    || !netting_close_target(cache, account, id, strategy, side, None, true)
+                        .and_then(|id| cache.position_ref(&id)).is_some_and(|position| position.is_open())
+                    || earlier_unmaterialized_open(cache, id, at, rows)?)
             {
                 if same_batch_claims.insert((id, strategy)) {
                     validate_same_batch_closes(cache, account, strategy, id, rows, orders, observed)?;

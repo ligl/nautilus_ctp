@@ -886,7 +886,7 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-hedging")
                 || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33)
-                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint");
+                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint") || std::strstr(scenario, "-fallback");
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
@@ -900,6 +900,11 @@ public:
                 && std::strcmp(scenario, "e9-external-close-hedging-indexed")
                 && !std::strstr(scenario, "-unclaimed-ambiguous") ? 0 : 1;
             if (std::strstr(scenario, "-roundtrip-partial-close") || (std::strstr(scenario, "-roundtrip-interleaved") && !std::strstr(scenario, "-interleaved-over")) || std::strstr(scenario, "-joint-competitor")) {
+                row.PositionDate = THOST_FTDC_PSD_Today;
+                row.Position = row.TodayPosition = 1;
+            }
+            if (std::strstr(scenario, "-fallback-indexed") || std::strstr(scenario, "-fallback-ambiguous") || std::strstr(scenario, "-fallback-open-before")) row.Position = 1;
+            if (std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-after")) {
                 row.PositionDate = THOST_FTDC_PSD_Today;
                 row.Position = row.TodayPosition = 1;
             }
@@ -1072,7 +1077,7 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-hedging")
                 || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33)
-                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint");
+                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint") || std::strstr(scenario, "-fallback");
             const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal") || !std::strcmp(scenario, "e9-external-close-hedging-partial");
             active_order_ = private_order_row(canceled, filled, "102", "     43");
             active_order_.SessionID = -43;
@@ -1152,7 +1157,23 @@ public:
                     ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
             std::strcpy(active_order_.ExchangeID, fee_market());
             std::strcpy(active_order_.InstrumentID, fee_symbol());
+            if (std::strstr(scenario, "-fallback-open-before") && !generic_fee_close()) active_order_.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
             spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            if (std::strstr(scenario, "-fallback-shared") || std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
+                auto second = active_order_;
+                std::strcpy(second.OrderRef, "103");
+                std::strcpy(second.OrderSysID, "     45");
+                if (std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
+                    second.Direction = THOST_FTDC_D_Buy;
+                    second.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+                }
+                spi_->OnRspQryOrder(&second, nullptr, id, false);
+                if (std::strstr(scenario, "-fallback-shared")) {
+                    std::strcpy(second.OrderRef, "104");
+                    std::strcpy(second.OrderSysID, "     46");
+                    spi_->OnRspQryOrder(&second, nullptr, id, false);
+                }
+            }
             if (std::strstr(scenario, "-joint-mixed")) {
                 auto second = active_order_;
                 std::strcpy(second.OrderRef, "104");
@@ -1561,7 +1582,7 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-over")
                 || !std::strncmp(scenario, "e9-external-close-hedging", 24)
                 || !std::strncmp(scenario, "e9-external-close-netting-unclaimed", 34)
-                || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint"))) {
+                || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint") || std::strstr(scenario, "-fallback"))) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
             auto row = private_trade_row();
@@ -1631,7 +1652,27 @@ public:
                 : (roundtrip || joint) && !std::strstr(scenario, "-yesterday") && !std::strstr(scenario, "-joint-mixed")
                     ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
             if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over") || std::strstr(scenario, "-roundtrip-multiple")) row.Volume = 2;
+            if (std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) std::strcpy(row.TradeTime, "09:00:02");
+            if (std::strstr(scenario, "-fallback-open-before") && !generic_fee_close()) row.OffsetFlag = THOST_FTDC_OF_CloseToday;
             spi_->OnRspQryTrade(&row, nullptr, id, false);
+            if (std::strstr(scenario, "-fallback-shared") || std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
+                auto second = row;
+                std::strcpy(second.OrderRef, "103");
+                std::strcpy(second.OrderSysID, "     45");
+                std::strcpy(second.TradeID, "78");
+                if (std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
+                    second.Direction = THOST_FTDC_D_Buy;
+                    second.OffsetFlag = THOST_FTDC_OF_Open;
+                    std::strcpy(second.TradeTime, std::strstr(scenario, "-fallback-open-after") ? "09:00:03" : "09:00:01");
+                }
+                spi_->OnRspQryTrade(&second, nullptr, id, false);
+                if (std::strstr(scenario, "-fallback-shared")) {
+                    std::strcpy(second.OrderRef, "104");
+                    std::strcpy(second.OrderSysID, "     46");
+                    std::strcpy(second.TradeID, "79");
+                    spi_->OnRspQryTrade(&second, nullptr, id, false);
+                }
+            }
             if (std::strstr(scenario, "-joint-mixed")) {
                 std::strcpy(row.OrderRef, "104");
                 std::strcpy(row.OrderSysID, "     46");
