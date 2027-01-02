@@ -289,6 +289,7 @@ pub(super) fn compose_mass_rows(
         routes,
         FillScope::ValidatedMass {
             canceled_fill_deltas: &canceled_fill_deltas,
+            orders: &orders,
         },
     )?;
     // Missing previously booked same-day fills also cannot certify complete

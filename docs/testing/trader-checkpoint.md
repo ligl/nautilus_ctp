@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：已认领 Hedging 外部平仓成交的唯一目标恢复
+
+基线 `b2bc6a1c903b2480cb55a593716bf8fd00cf9e52`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 与官方 CTP 6.7.13。锁定 Core 优先使用订单缓存仓位索引；对无索引 ReduceOnly 订单，按账户、策略、合约及反向开放仓位唯一性和整笔剩余量选择目标。Adapter 验证已有目标的作用域、OMS、实际执行时间及订单关系，并按完整当日原生成交计算未入账覆盖。无索引委托使用 Core 剩余量或经原生委托/成交一致性验证的原始数量；覆盖中所有无索引委托的剩余量与有索引委托的真实未入账量之和不超过该仓位，以免应用次序改变归属。使用标准 FillReport，venue_position_id 仍为空。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --external-hedging-close` | 8 PASS、EXIT_0。六市场分别验证真实平仓成交恢复进已有 Hedging 仓位；SHFE 两个负向场景验证多目标歧义与原始整单超可平量时拒绝。 |
+| `run-native-command-fixture.py --external-close` 既有 Netting 矩阵 | 15 PASS、EXIT_0，六市场工作单撤销、冻结释放、成交恢复及 SHFE 三个附加场景 |
+| 默认 `cargo test --locked --offline --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+成功场景中 Core 既有仓位一次性关闭，真实成交身份、价格、费用及 ReduceOnly 保留；拒绝场景保持已有仓位和订单数量，原厂头文件隔离驱动确认均无原生报撤。多仓位下订单已有精确 Core 索引的恢复仍 DEFERRED，未认领经济成交及无法唯一归属、超量仍 BLOCKED。双向 Hedging 汇总持仓的启动比较和外部私有成交周期查询完整 LiveNode 链路另有各自的限制。使用 `RUSTFLAGS=-D warnings`；本批未重复根全量回归、无真实或模拟前置连接，生产发送保持 BLOCKED。
+
 ## 2027-01-02：六市场外部平仓委托与已认领 Netting 成交恢复
 
 基线 `45dedaef36da1f45ad20e07b2bc4db75f3b6f01f`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 及官方 CTP 6.7.13。允许已验证真实身份及条款的未成交外部平仓活动/已撤委托进入标准 Core 状态报告；由标准 external_order_claim 认领，使用真实选择器撤单，物理库存按原生查询验证冻结释放。真实未入账外部平仓成交仅在 Core 有可验证的 Netting 逻辑目标及完整当日查询覆盖时使用标准成交报告。逐笔真实成交与费用证据保留，无合成经济事件、原生报单重发、虚构仓位身份或 Core 修改。

@@ -257,7 +257,7 @@ fn working_close_recovery(scenario: &str) -> bool {
 }
 
 fn fixture_oms(scenario: &str) -> OmsType {
-    if scenario.starts_with("e6-netting") || scenario.starts_with("e7-netting-gross-") || scenario.starts_with("e9-external-close-") { OmsType::Netting } else { OmsType::Hedging }
+    if scenario.starts_with("e6-netting") || scenario.starts_with("e7-netting-gross-") || (scenario.starts_with("e9-external-close-") && !scenario.starts_with("e9-external-close-hedging")) { OmsType::Netting } else { OmsType::Hedging }
 }
 
 fn lifecycle_tif(scenario: &str) -> Option<TimeInForce> {
@@ -1268,7 +1268,7 @@ async fn native_live_node_orders() -> Result<()> {
     } else { None };
     let expected = match scenario.as_str() {
         "e9-external-close-cancel" | "e9-external-close-terminal" => OrderStatus::Canceled,
-        "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" => OrderStatus::Filled,
+        "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" => OrderStatus::Filled,
         "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
         "e8-release-seed" => OrderStatus::Accepted,
         "e8-release-recovery" => OrderStatus::Accepted,
@@ -1431,12 +1431,13 @@ async fn native_live_node_orders() -> Result<()> {
         let day = "20261130";
         let at = native_facts::event_time(day, "09:00:00")?;
         let venue = native_facts::order_id(fee_id, day, "42")?;
-        let position_id = PositionId::new(format!("{fee_id}-{strategy}"));
+        let oms = fixture_oms(&scenario);
+        let position_id = if oms == OmsType::Netting { PositionId::new(format!("{fee_id}-{strategy}")) } else { PositionId::from("P-CLAIMED") };
         let px = Price::from("3100");
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument.clone())?;
-        cache.set_strategy_oms_type(strategy, OmsType::Netting);
+        cache.set_strategy_oms_type(strategy, oms);
         let mut order = OrderAny::Limit(LimitOrder::new(
             trader, strategy, fee_id, owner, OrderSide::Buy, Quantity::from(1), px,
             TimeInForce::Day, None, false, false, false, None, None, None, None, None,
@@ -1455,7 +1456,26 @@ async fn native_live_node_orders() -> Result<()> {
             fill_at, fill_at, false, Some(position_id), Some(Money::from("2 CNY")), None, None);
         order.apply(OrderEventAny::Filled(fill.clone()))?;
         cache.add_order(order, Some(position_id), Some(client), false)?;
-        cache.add_position(&Position::new(&instrument, fill), OmsType::Netting)?;
+        cache.add_position(&Position::new(&instrument, fill.clone()), oms)?;
+        if scenario == "e9-external-close-hedging-ambiguous" {
+            let mut second = fill;
+            second.position_id = Some(PositionId::from("P-SECOND"));
+            second.client_order_id = ClientOrderId::from("O-SECOND");
+            second.venue_order_id = native_facts::order_id(fee_id, day, "44")?;
+            second.trade_id = native_facts::trade_id(fee_id, day, "77")?;
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, fee_id, second.client_order_id, OrderSide::Buy, Quantity::from(1), px,
+                TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+                None, None, None, None, None, None, UUID4::new(), at,
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(trader, strategy, fee_id,
+                second.client_order_id, account, UUID4::new(), at, at, None)))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(trader, strategy, fee_id,
+                second.client_order_id, second.venue_order_id, account, UUID4::new(), at, at, false, None)))?;
+            order.apply(OrderEventAny::Filled(second.clone()))?;
+            cache.add_order(order, second.position_id, Some(client), false)?;
+            cache.add_position(&Position::new(&instrument, second), oms)?;
+        }
         cache.build_index();
         drop(cache);
         opening_position.replace(Some(position_id));
@@ -1881,10 +1901,12 @@ async fn native_live_node_orders() -> Result<()> {
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
     if scenario.starts_with("e9-external-close-") {
-        let blocked = matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-over");
+        let blocked = matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial");
         if blocked {
             let error = run.expect_err("External close fill requires sufficient attributed Core exposure");
             let reason = if scenario == "e9-external-close-unclaimed" { "CTP external close lacks a Core strategy claim" }
+                else if scenario == "e9-external-close-hedging-ambiguous" { "CTP external close lacks a unique open Core position" }
+                else if scenario == "e9-external-close-hedging-partial" { "CTP external close fills exceed claimed Core Hedging position" }
                 else { "CTP external close fills exceed claimed Core Netting position" };
             assert!(format!("{error:#}").contains(reason), "{error:#}");
             assert!(terminal.borrow().is_none());
@@ -1897,11 +1919,14 @@ async fn native_live_node_orders() -> Result<()> {
             let cache = cache.borrow();
             let position_id = opening_position.borrow().unwrap();
             let position = cache.position(&position_id).unwrap();
-            let filled = scenario == "e9-external-close-filled";
+            let filled = matches!(scenario.as_str(), "e9-external-close-filled" | "e9-external-close-hedging");
             assert_eq!(position.is_closed(), filled);
             assert_eq!(position.events.len(), if filled { 2 } else { 1 });
             let venue = native_facts::order_id(fee_id, "20261201", "43")?;
-            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if blocked { 1 } else { 2 });
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if blocked && scenario != "e9-external-close-hedging-ambiguous" { 1 } else { 2 });
+            if scenario == "e9-external-close-hedging-ambiguous" {
+                assert!(cache.position(&PositionId::from("P-SECOND")).unwrap().is_open());
+            }
             if !blocked {
                 let owner = cache.client_order_id(&venue).unwrap();
                 let order = cache.order(owner).unwrap();

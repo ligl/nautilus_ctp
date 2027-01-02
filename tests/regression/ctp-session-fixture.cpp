@@ -882,7 +882,9 @@ public:
             scenario && std::strncmp(scenario, "e9-external-close-", 18) == 0) {
             const bool filled = !std::strcmp(scenario, "e9-external-close-filled")
                 || !std::strcmp(scenario, "e9-external-close-unclaimed")
-                || !std::strcmp(scenario, "e9-external-close-over");
+                || !std::strcmp(scenario, "e9-external-close-over")
+                || !std::strcmp(scenario, "e9-external-close-hedging")
+                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous");
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
@@ -892,7 +894,7 @@ public:
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.PosiDirection = THOST_FTDC_PD_Long;
             row.PositionDate = THOST_FTDC_PSD_History;
-            row.Position = filled ? 0 : 1;
+            row.Position = (filled || !std::strcmp(scenario, "e9-external-close-hedging-partial")) && std::strcmp(scenario, "e9-external-close-hedging-ambiguous") ? 0 : 1;
             if (!std::strcmp(scenario, "e9-external-close-cancel") && !canceled_) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         }
@@ -1058,14 +1060,21 @@ public:
             scenario && std::strncmp(scenario, "e9-external-close-", 18) == 0) {
             const bool filled = !std::strcmp(scenario, "e9-external-close-filled")
                 || !std::strcmp(scenario, "e9-external-close-unclaimed")
-                || !std::strcmp(scenario, "e9-external-close-over");
-            const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal");
+                || !std::strcmp(scenario, "e9-external-close-over")
+                || !std::strcmp(scenario, "e9-external-close-hedging")
+                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous");
+            const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal") || !std::strcmp(scenario, "e9-external-close-hedging-partial");
             active_order_ = private_order_row(canceled, filled, "102", "     43");
             active_order_.SessionID = -43;
             active_order_.Direction = THOST_FTDC_D_Sell;
             if (!std::strcmp(scenario, "e9-external-close-over")) {
                 active_order_.VolumeTotalOriginal = 2;
                 active_order_.VolumeTraded = 2;
+            }
+            if (!std::strcmp(scenario, "e9-external-close-hedging-partial")) {
+                active_order_.VolumeTotalOriginal = 2;
+                active_order_.VolumeTraded = 1;
+                active_order_.VolumeTotal = 1;
             }
             active_order_.CombOffsetFlag[0] = generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseYesterday;
             std::strcpy(active_order_.ExchangeID, fee_market());
@@ -1463,7 +1472,8 @@ public:
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && (!std::strcmp(scenario, "e9-external-close-filled")
                 || !std::strcmp(scenario, "e9-external-close-unclaimed")
-                || !std::strcmp(scenario, "e9-external-close-over"))) {
+                || !std::strcmp(scenario, "e9-external-close-over")
+                || !std::strncmp(scenario, "e9-external-close-hedging", 24))) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
             auto row = private_trade_row();

@@ -195,7 +195,7 @@ fn six_market_fee_matrix_projects_standard_fill_reports() -> Result<()> {
                     let rows = [InvestorRow::trade_for_test(row, "test", "investor")];
                     let query = |rates| reports::independent_fill_reports(
                         &rows, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account }, rates,
-                        None, reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() });
+                        None, reports::FillScope::ValidatedMass { orders: &[], canceled_fill_deltas: &HashMap::new() });
                     assert!(query(None).is_err());
                     let fills = query(Some(&rates))?;
                     assert_eq!(fills.len(), 1);
@@ -209,7 +209,7 @@ fn six_market_fee_matrix_projects_standard_fill_reports() -> Result<()> {
                     // identities must recover the original fee without rates.
                     let restored = reports::independent_fill_reports(
                         &rows, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account }, None,
-                        None, reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() })?;
+                        None, reports::FillScope::ValidatedMass { orders: &[], canceled_fill_deltas: &HashMap::new() })?;
                     assert_eq!(restored.len(), 1);
                     assert_eq!(restored[0].commission, fills[0].commission);
                     let order = cache.order(&owner).unwrap();
@@ -283,7 +283,7 @@ fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Res
         let queried = vec![InvestorRow::trade_for_test(row.clone(), "test", "investor")];
         let query = |rate: Option<&CommissionRateObservations>| reports::independent_fill_reports(
             &queried, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account }, rate,
-            Some((&routes, 1)), reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() });
+            Some((&routes, 1)), reports::FillScope::ValidatedMass { orders: &[], canceled_fill_deltas: &HashMap::new() });
         // This fixture has independently validated native order terms
         // for the simulated mass report. The fee must survive missing
         // or later rate observations, before association and Core apply.
@@ -340,12 +340,12 @@ fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Res
         let rows = vec![InvestorRow::trade_for_test(first_query.clone(), "test", "investor")];
         let query_first = |rate: Option<&CommissionRateObservations>| reports::independent_fill_reports(
             &rows, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account }, rate,
-            Some((&routes, 1)), reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() });
+            Some((&routes, 1)), reports::FillScope::ValidatedMass { orders: &[], canceled_fill_deltas: &HashMap::new() });
         // A failed multi-row projection never commits the first row.
         let mut duplicate = rows.clone();
         duplicate.extend(rows.clone());
         assert!(reports::independent_fill_reports(&duplicate, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account }, Some(&rates), Some((&routes, 1)),
-            reports::FillScope::ValidatedMass { canceled_fill_deltas: &HashMap::new() }).is_err());
+            reports::FillScope::ValidatedMass { orders: &[], canceled_fill_deltas: &HashMap::new() }).is_err());
         assert_eq!(routes.query_commission(1, account, first_id, first_venue, &first_query)?, None);
         if market == CtpExchange::Dce {
             // Failed estimation must not retain an invented first fee.
