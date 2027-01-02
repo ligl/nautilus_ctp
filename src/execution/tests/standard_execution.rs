@@ -1946,12 +1946,24 @@ async fn native_live_node_orders() -> Result<()> {
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
     if scenario.contains("-roundtrip") {
+        let oms = fixture_oms(&scenario);
+        let multiple = scenario.ends_with("-multiple");
+        let multi_close = scenario.ends_with("-multi-close");
+        let partial_open = scenario.ends_with("-partial-open");
+        let partial_close = scenario.ends_with("-partial-close");
+        let partial_over = scenario.ends_with("-partial-over");
+        let sequential = scenario.ends_with("-sequential");
+        let interleaved = scenario.contains("-roundtrip-interleaved");
+        let interleaved_over = scenario.ends_with("-interleaved-over");
+        let residual = partial_close || (interleaved && !interleaved_over);
         let blocked = scenario.ends_with("-reverse") || scenario.ends_with("-tie")
-            || scenario.ends_with("-over") || scenario.ends_with("-multiple") || scenario.ends_with("-yesterday");
+            || scenario.ends_with("-roundtrip-over") || scenario.ends_with("-yesterday")
+            || oms == OmsType::Hedging && (multiple || partial_over || interleaved_over);
         if blocked {
             let error = run.expect_err("Unproven same-batch close must fail startup");
-            let reason = if scenario.ends_with("-over") { "CTP same-batch close lacks complete single-opening order coverage" }
-                else if scenario.ends_with("-multiple") { "CTP same-batch close has multiple economic orders" }
+            let reason = if scenario.ends_with("-roundtrip-over") || scenario.ends_with("-reverse") { "CTP same-batch close exceeds prior opening exposure" }
+                else if multiple { "CTP same-batch Hedging close lacks a unique opening order" }
+                else if partial_over || interleaved_over { "CTP same-batch Hedging close exceeds available full remaining quantity" }
                 else if scenario.ends_with("-yesterday") { "CTP same-batch close does not reduce current-day exposure" }
                 else { "CTP same-batch opening must precede every closing fill" };
             assert!(format!("{error:#}").contains(reason), "{error:#}");
@@ -1969,25 +1981,61 @@ async fn native_live_node_orders() -> Result<()> {
                 assert!(orders.is_empty());
                 assert!(positions.is_empty());
             } else {
-                assert_eq!(orders.len(), 2);
-                assert_eq!(positions.len(), 1);
-                let position = &positions[0];
-                assert!(position.is_closed());
-                assert_eq!(position.strategy_id.is_external(), !scenario.ends_with("-claimed"));
-                assert_eq!(position.events.len(), 2);
-                assert_eq!(cache.oms_type(&position.id), Some(fixture_oms(&scenario)));
-                for (system, trade, side, fee) in [("42", "75", OrderSide::Buy, "2 CNY"), ("43", "76", OrderSide::Sell, "3 CNY")] {
+                let mut expected_orders = vec![
+                    ("42", "75", OrderSide::Buy, if interleaved { 3 } else if multi_close || partial_close { 2 } else { 1 },
+                        if partial_open { OrderStatus::Canceled } else { OrderStatus::Filled }),
+                    ("43", "76", OrderSide::Sell, if interleaved_over { 3 } else if multiple || interleaved { 2 } else { 1 },
+                        if partial_close || partial_over { OrderStatus::Canceled } else { OrderStatus::Filled }),
+                ];
+                if multiple || sequential {
+                    expected_orders.push(("45", "78", OrderSide::Buy, 1, OrderStatus::Filled));
+                }
+                if multi_close {
+                    expected_orders.push(("45", "78", OrderSide::Sell, 1, OrderStatus::Filled));
+                }
+                if sequential {
+                    expected_orders.push(("46", "79", OrderSide::Sell, 1, OrderStatus::Filled));
+                }
+                assert_eq!(orders.len(), expected_orders.len());
+                assert_eq!(positions.len(), if sequential && oms == OmsType::Hedging { 2 } else { 1 });
+                for position in &positions {
+                    assert_eq!(position.is_closed(), !residual);
+                    assert_eq!(position.quantity, Quantity::from(u64::from(residual)));
+                    assert_eq!(position.strategy_id.is_external(), !scenario.ends_with("-claimed"));
+                    assert_eq!(cache.oms_type(&position.id), Some(oms));
+                    if !sequential {
+                        assert_eq!(position.events.len(), expected_orders.len() + if interleaved { 2 } else { 0 });
+                    } else if oms == OmsType::Hedging {
+                        assert_eq!(position.events.len(), 2);
+                    }
+                }
+                let mut associations = std::collections::HashMap::new();
+                for (system, trade, side, qty, status) in expected_orders {
                     let venue = native_facts::order_id(fee_id, "20261201", system)?;
                     let owner = cache.client_order_id(&venue).unwrap();
                     let order = cache.order(owner).unwrap();
-                    assert_eq!(order.status(), OrderStatus::Filled);
+                    let position_id = order.position_id().unwrap();
+                    let position = cache.position(&position_id).unwrap();
+                    associations.insert(system, position_id);
+                    assert_eq!(order.status(), status);
                     assert_eq!(order.order_side(), side);
                     assert_eq!(order.strategy_id(), position.strategy_id);
                     assert_eq!(order.is_reduce_only(), side == OrderSide::Sell);
-                    assert_eq!(order.position_id(), Some(position.id));
-                    assert_eq!(order.filled_qty(), Quantity::from(1));
-                    assert_eq!(order.trade_ids(), vec![&native_facts::trade_id(fee_id, "20261201", trade)?]);
-                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from(fee)));
+                    assert_eq!(order.filled_qty(), Quantity::from(qty));
+                    let mut expected_trade_ids = vec![native_facts::trade_id(fee_id, "20261201", trade)?];
+                    if interleaved {
+                        expected_trade_ids.push(native_facts::trade_id(fee_id, "20261201", if side == OrderSide::Buy { "79" } else { "80" })?);
+                    }
+                    assert_eq!(order.trade_ids(), expected_trade_ids.iter().collect::<Vec<_>>());
+                    let fee = if side == OrderSide::Buy { 2 * qty } else { 3 * qty };
+                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from(format!("{fee} CNY").as_str())));
+                }
+                assert_eq!(associations["42"], associations["43"]);
+                if sequential {
+                    assert_eq!(associations["45"], associations["46"]);
+                    assert_eq!(associations["42"] == associations["45"], oms == OmsType::Netting);
+                } else if multiple || multi_close {
+                    assert_eq!(associations["42"], associations["45"]);
                 }
             }
         }

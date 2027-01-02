@@ -77,11 +77,11 @@ fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: Instrum
     Ok(ClaimedClose { position_id: position.id, oms, capacity: position.quantity.as_decimal() })
 }
 
-/// A complete mass snapshot can establish opening exposure before Core
-/// applies a later external close. Core orders the actual fills by ts_event.
-fn validate_same_batch_close(cache: &Cache, account: AccountId, strategy: StrategyId,
-    trade: &ValidatedTrade<'_>, orders: &[OrderStatusReport]) -> Result<()> {
-    let id = trade.instrument;
+/// Check only the native batch's chronological exposure coverage. Core owns
+/// the positions, their IDs and the actual application of every fill.
+fn validate_same_batch_closes(cache: &Cache, account: AccountId, strategy: StrategyId,
+    id: InstrumentId, rows: &[InvestorRow<TradeSnapshot>], orders: &[OrderStatusReport],
+    observed: UnixNanos) -> Result<()> {
     let oms = cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging);
     ensure!(matches!(oms, OmsType::Hedging | OmsType::Netting), "CTP external close requires a known Core OMS");
     if oms == OmsType::Netting {
@@ -93,28 +93,90 @@ fn validate_same_batch_close(cache: &Cache, account: AccountId, strategy: Strate
         ensure!(cache.position_ref(&target).is_none(), "CTP same-batch opening conflicts with existing Core position identity");
     }
 
-    let mut economic_orders = orders.iter().filter(|order| {
+    let economic_orders: HashMap<_, _> = orders.iter().filter(|order| {
         order.instrument_id == id && order.account_id == account && !order.filled_qty.is_zero()
             && order.client_order_id.is_none_or(|owner| cache.order(&owner).is_some_and(|order| order.strategy_id() == strategy))
-    });
-    let first = economic_orders.next().context("CTP external close lacks a unique open Core position")?;
-    let second = economic_orders.next().context("CTP external close lacks a unique open Core position")?;
-    ensure!(economic_orders.next().is_none(), "CTP same-batch close has multiple economic orders");
-    let (opening, closing) = if first.reduce_only { (second, first) } else { (first, second) };
-    ensure!(opening.client_order_id.is_none() && closing.client_order_id.is_none()
-        && !opening.reduce_only && closing.reduce_only && closing.venue_order_id == trade.venue
-        && opening.order_side.is_some() && closing.order_side.is_some()
-        && opening.order_side != closing.order_side
-        && opening.order_status == OrderStatus::Filled && closing.order_status == OrderStatus::Filled
-        && opening.quantity == opening.filled_qty && closing.quantity == closing.filled_qty
-        && closing.quantity <= opening.quantity,
-        "CTP same-batch close lacks complete single-opening order coverage");
+    }).map(|order| (order.venue_order_id, order)).collect();
+    ensure!(economic_orders.values().any(|order| !order.reduce_only),
+        "CTP external close lacks a unique open Core position");
+    ensure!(economic_orders.values().all(|order| order.client_order_id.is_none()),
+        "CTP same-batch close requires unmaterialized economic orders");
+
+    let definition = contract(cache, id)?;
     let market = crate::common::enums::split_future_id(&id)?.1;
     let today_offset = if crate::common::exchange_rules::ExchangeRules::new(market).dated() {
         Offset::CloseToday
     } else { Offset::Close };
-    ensure!(trade.row.offset == Some(today_offset), "CTP same-batch close does not reduce current-day exposure");
-    ensure!(opening.ts_last < trade.at, "CTP same-batch opening must precede every closing fill");
+    let mut trades = Vec::new();
+    for row in rows {
+        if !matches_native(definition, &row.instrument, &row.exchange)? {
+            continue;
+        }
+        let venue = order_id(id, &row.trading_day, &row.system_id)?;
+        if economic_orders.contains_key(&venue) {
+            trades.push(validated_trade(row, definition, observed)?);
+        }
+    }
+    trades.sort_by_key(|trade| trade.at);
+    let mut balance = Decimal::ZERO;
+    let mut opening_side = None;
+    let mut active_open = None;
+    let mut opening_orders = HashSet::new();
+    let mut closing_targets = HashMap::new();
+
+    for group in trades.chunk_by(|a, b| a.at == b.at) {
+        let first = &group[0];
+        let offset = first.row.offset.context("Missing CTP same-batch trade offset")?;
+        let side = nautilus_side(first.row.side.context("Missing CTP same-batch trade side")?);
+        ensure!(group.iter().all(|trade| trade.row.offset == Some(offset) && trade.row.side == first.row.side),
+            "CTP same-batch opening must precede every closing fill");
+        let mut quantities = HashMap::<VenueOrderId, Decimal>::new();
+        let mut total = Decimal::ZERO;
+        for trade in group {
+            let quantity = Decimal::from(trade.row.quantity);
+            total = total.checked_add(quantity).context("CTP same-batch quantity overflow")?;
+            let value = quantities.entry(trade.venue).or_default();
+            *value = value.checked_add(quantity).context("CTP same-batch quantity overflow")?;
+        }
+
+        if offset == Offset::Open {
+            ensure!(opening_side.is_none_or(|opening| opening == side),
+                "CTP same-batch opposing native open cannot use the same Core exposure");
+            if oms == OmsType::Hedging {
+                ensure!(quantities.len() == 1 && active_open.is_none_or(|venue| venue == first.venue),
+                    "CTP same-batch Hedging close lacks a unique opening order");
+                if active_open.is_none() {
+                    ensure!(opening_orders.insert(first.venue),
+                        "CTP same-batch Hedging opening reuses a closed order association");
+                    active_open = Some(first.venue);
+                }
+            }
+            opening_side = Some(side);
+            balance = balance.checked_add(total).context("CTP same-batch quantity overflow")?;
+        } else {
+            ensure!(offset == today_offset, "CTP same-batch close does not reduce current-day exposure");
+            ensure!(opening_side.is_some_and(|opening| opening != side) && total <= balance,
+                "CTP same-batch close exceeds prior opening exposure");
+            if oms == OmsType::Hedging {
+                let target = active_open.context("CTP same-batch Hedging close lacks a unique opening order")?;
+                for (venue, quantity) in quantities {
+                    if let Some(previous) = closing_targets.insert(venue, target) {
+                        ensure!(previous == target, "CTP same-batch Hedging close crosses position lifecycles");
+                    } else {
+                        // All other fills at the same timestamp may apply first.
+                        let available = balance - (total - quantity);
+                        ensure!(economic_orders[&venue].quantity.as_decimal() <= available,
+                            "CTP same-batch Hedging close exceeds available full remaining quantity");
+                    }
+                }
+            }
+            balance -= total;
+            if balance.is_zero() {
+                opening_side = None;
+                active_open = None;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -261,6 +323,7 @@ pub(in crate::execution) fn independent_fill_reports(
     let mut seen = HashSet::new();
     let mut new_qty = HashMap::<VenueOrderId, Decimal>::new();
     let mut claimed_capacity = HashMap::new();
+    let mut same_batch_claims = HashSet::new();
     for row in rows {
         if let Some(id) = scope
             && !matches_native(contract(cache, id)?, &row.instrument, &row.exchange)?
@@ -391,7 +454,9 @@ pub(in crate::execution) fn independent_fill_reports(
                 && let FillScope::ValidatedMass { orders, .. } = &selection
                 && cache.positions_refs(None, Some(&id), Some(&strategy), Some(&account), None).is_empty()
             {
-                validate_same_batch_close(cache, account, strategy, &trade, orders)?;
+                if same_batch_claims.insert((id, strategy)) {
+                    validate_same_batch_closes(cache, account, strategy, id, rows, orders, observed)?;
+                }
             } else {
                 let capacity = claimed_close_capacity(cache, account, id, strategy, side, at, indexed_position)?;
                 ensure!(linked_position.is_none_or(|position| position == capacity.position_id),

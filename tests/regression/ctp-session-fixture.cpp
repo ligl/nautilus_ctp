@@ -899,6 +899,10 @@ public:
             row.Position = (filled || !std::strcmp(scenario, "e9-external-close-hedging-partial")) && std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 && std::strcmp(scenario, "e9-external-close-hedging-indexed")
                 && !std::strstr(scenario, "-unclaimed-ambiguous") ? 0 : 1;
+            if (std::strstr(scenario, "-roundtrip-partial-close") || (std::strstr(scenario, "-roundtrip-interleaved") && !std::strstr(scenario, "-interleaved-over"))) {
+                row.PositionDate = THOST_FTDC_PSD_Today;
+                row.Position = row.TodayPosition = 1;
+            }
             if (!std::strcmp(scenario, "e9-external-close-cancel") && !canceled_) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         }
@@ -1075,34 +1079,55 @@ public:
             active_order_.Direction = THOST_FTDC_D_Sell;
             const bool roundtrip = std::strstr(scenario, "-roundtrip") != nullptr;
             if (roundtrip) {
-                auto opening = private_order_row(false, true, "101", "     42");
+                const bool partial_open = std::strstr(scenario, "-roundtrip-partial-open") != nullptr;
+                auto opening = private_order_row(partial_open, !partial_open, "101", "     42");
+                if (partial_open) {
+                    opening.VolumeTotalOriginal = 2;
+                    opening.VolumeTraded = 1;
+                    opening.VolumeTotal = 1;
+                } else if (std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-partial-close")) {
+                    opening.VolumeTotalOriginal = opening.VolumeTraded = 2;
+                } else if (std::strstr(scenario, "-roundtrip-interleaved")) {
+                    opening.VolumeTotalOriginal = opening.VolumeTraded = 3;
+                }
                 std::strcpy(opening.ExchangeID, fee_market());
                 std::strcpy(opening.InstrumentID, fee_symbol());
                 spi_->OnRspQryOrder(&opening, nullptr, id, false);
-                if (std::strstr(scenario, "-multiple")) {
+                if (std::strstr(scenario, "-multiple") || std::strstr(scenario, "-roundtrip-sequential")) {
                     std::strcpy(opening.OrderRef, "103");
                     std::strcpy(opening.OrderSysID, "     45");
                     spi_->OnRspQryOrder(&opening, nullptr, id, false);
                 }
             }
-            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over")) {
+            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over") || std::strstr(scenario, "-roundtrip-multiple")) {
                 active_order_.VolumeTotalOriginal = 2;
                 active_order_.VolumeTraded = 2;
+            }
+            if (std::strstr(scenario, "-roundtrip-partial-close") || std::strstr(scenario, "-roundtrip-partial-over")) {
+                active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
+                std::strcpy(active_order_.CancelTime, "09:01:00");
+                active_order_.VolumeTotalOriginal = 2;
+                active_order_.VolumeTraded = 1;
+                active_order_.VolumeTotal = 1;
             }
             if (!std::strcmp(scenario, "e9-external-close-hedging-partial")) {
                 active_order_.VolumeTotalOriginal = 2;
                 active_order_.VolumeTraded = 1;
                 active_order_.VolumeTotal = 1;
             }
+            if (std::strstr(scenario, "-roundtrip-interleaved")) {
+                active_order_.VolumeTotalOriginal = active_order_.VolumeTraded =
+                    std::strstr(scenario, "-interleaved-over") ? 3 : 2;
+            }
             active_order_.CombOffsetFlag[0] = generic_fee_close() ? THOST_FTDC_OF_Close
                 : roundtrip && !std::strstr(scenario, "-yesterday") ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
             std::strcpy(active_order_.ExchangeID, fee_market());
             std::strcpy(active_order_.InstrumentID, fee_symbol());
             spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
-            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both")) {
+            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both") || std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-sequential")) {
                 auto second = active_order_;
-                std::strcpy(second.OrderRef, "103");
-                std::strcpy(second.OrderSysID, "     45");
+                std::strcpy(second.OrderRef, std::strstr(scenario, "-roundtrip-sequential") ? "104" : "103");
+                std::strcpy(second.OrderSysID, std::strstr(scenario, "-roundtrip-sequential") ? "     46" : "     45");
                 spi_->OnRspQryOrder(&second, nullptr, id, false);
             }
         }
@@ -1517,12 +1542,20 @@ public:
                 std::strcpy(opening.TradeID, "75");
                 opening.Direction = THOST_FTDC_D_Buy;
                 opening.OffsetFlag = THOST_FTDC_OF_Open;
+                if (std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-partial-close") || std::strstr(scenario, "-roundtrip-interleaved")) opening.Volume = 2;
                 if (std::strstr(scenario, "-reverse")) std::strcpy(opening.TradeTime, "09:00:03");
                 spi_->OnRspQryTrade(&opening, nullptr, id, false);
-                if (std::strstr(scenario, "-multiple")) {
+                if (std::strstr(scenario, "-roundtrip-interleaved")) {
+                    opening.Volume = 1;
+                    std::strcpy(opening.TradeID, "79");
+                    std::strcpy(opening.TradeTime, "09:00:03");
+                    spi_->OnRspQryTrade(&opening, nullptr, id, false);
+                }
+                if (std::strstr(scenario, "-multiple") || std::strstr(scenario, "-roundtrip-sequential")) {
                     std::strcpy(opening.OrderRef, "103");
                     std::strcpy(opening.OrderSysID, "     45");
                     std::strcpy(opening.TradeID, "78");
+                    if (std::strstr(scenario, "-roundtrip-sequential")) std::strcpy(opening.TradeTime, "09:00:03");
                     spi_->OnRspQryTrade(&opening, nullptr, id, false);
                 }
                 if (!std::strstr(scenario, "-tie")) std::strcpy(row.TradeTime, "09:00:02");
@@ -1530,12 +1563,19 @@ public:
             row.Direction = THOST_FTDC_D_Sell;
             row.OffsetFlag = generic_fee_close() ? THOST_FTDC_OF_Close
                 : roundtrip && !std::strstr(scenario, "-yesterday") ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
-            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over")) row.Volume = 2;
+            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over") || std::strstr(scenario, "-roundtrip-multiple")) row.Volume = 2;
             spi_->OnRspQryTrade(&row, nullptr, id, false);
-            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both")) {
-                std::strcpy(row.OrderRef, "103");
-                std::strcpy(row.OrderSysID, "     45");
-                std::strcpy(row.TradeID, "78");
+            if (std::strstr(scenario, "-roundtrip-interleaved")) {
+                row.Volume = std::strstr(scenario, "-interleaved-over") ? 2 : 1;
+                std::strcpy(row.TradeID, "80");
+                std::strcpy(row.TradeTime, "09:00:04");
+                spi_->OnRspQryTrade(&row, nullptr, id, false);
+            }
+            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both") || std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-sequential")) {
+                std::strcpy(row.OrderRef, std::strstr(scenario, "-roundtrip-sequential") ? "104" : "103");
+                std::strcpy(row.OrderSysID, std::strstr(scenario, "-roundtrip-sequential") ? "     46" : "     45");
+                std::strcpy(row.TradeID, std::strstr(scenario, "-roundtrip-sequential") ? "79" : "78");
+                if (std::strstr(scenario, "-roundtrip-sequential")) std::strcpy(row.TradeTime, "09:00:04");
                 spi_->OnRspQryTrade(&row, nullptr, id, false);
             }
         }

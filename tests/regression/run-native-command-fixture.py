@@ -473,10 +473,12 @@ def main():
             }
             for market, symbol in markets:
                 if args.external_roundtrip:
-                    cases = tuple(f"e9-external-close-{oms}-roundtrip" for oms in ("hedging", "netting"))
+                    cases = tuple(f"e9-external-close-{oms}-roundtrip{case}"
+                                  for oms in ("hedging", "netting")
+                                  for case in ("", "-multi-close", "-partial-open", "-partial-close"))
                     if market == "SHFE":
                         cases += tuple(f"e9-external-close-{oms}-roundtrip-{case}"
-                                       for oms in ("hedging", "netting") for case in ("reverse", "tie", "over", "multiple", "yesterday", "claimed"))
+                                       for oms in ("hedging", "netting") for case in ("reverse", "tie", "over", "multiple", "yesterday", "claimed", "partial-over", "sequential", "interleaved", "interleaved-over"))
                 elif args.unclaimed_close:
                     cases = tuple(f"e9-external-close-{oms}-unclaimed" for oms in ("hedging", "netting"))
                     if market == "SHFE":

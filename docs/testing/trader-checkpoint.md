@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：多笔与部分成交的完整同批开平恢复
+
+基线 `8c8d18c491d0c5ad1b757166e7906d265a4fbcda`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。扩展无既有仓位且相关经济单未物化的完整 MassStatus，依据 Core 跨订单成交排序，按实际成交时间验证先行开仓覆盖；支持多个 Netting 同向开仓、多个平仓、部分成交及独立开平周期。Hedging 仅在每个周期唯一开仓目标明确时恢复，首次减仓同时验证整笔剩余量，同秒多减仓使用其它成交先应用时的最小可用量；拒绝关联跨周期、超量及同秒无法判序。仅以当次原生事实校验报告覆盖，仓位创建、订单关联、经济入账及费用均由 Core 实际应用标准报告。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --external-roundtrip` | 64 PASS、EXIT_0。六所各八例覆盖两个 OMS 的基本开平、多笔平仓、部分开仓撤单及部分平仓撤单；SHFE 额外 16 例包含原有边界、认领、Netting 多笔同向开仓及 Hedging 目标歧义、部分成交与完整剩余量差异，以及两个 OMS 的连续独立开平周期。 |
+| SHFE 开平交错多笔实际成交补测 | 4 PASS、EXIT_0，两个 OMS 分别验证先行量足够的交错成交及仅实际成交量足够但 Hedging 首次剩余量不足的差异。四例已纳入回归驱动。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+成功场景逐订单检查真实 TradeId、数量、费用、终态或部分撤单、实际 Core 仓位关联和剩余仓位；拒绝场景没有新物化的订单或仓位。官方头文件隔离驱动核对无报撤。已有仓位与同批新增真实开仓量的联合恢复，以及多已物化经济单的完整覆盖尚待专项验证；无法判定目标、冲突日期桶、超可平量及无法安全确定成交顺序继续 BLOCKED。Rust 统一使用 `RUSTFLAGS=-D warnings`，本批未重复根全量回归，未连接真实或模拟前置，生产发送保持关闭。
+
 ## 2027-01-02：完整同批日内真实开平恢复
 
 基线 `31ece1f595921609d5cc50b3db2fd8ab0f8ee990`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。锁定 Core 的 sort_reconciliation_events 按实际成交时间排序跨订单事件。完整 MassStatus 中，若同账户、合约及策略没有既有仓位，且相关经济委托恰为一笔未物化全成开仓与一笔未物化全成平仓，开仓最后成交严格早于所有平仓成交、原生日期桶符合当日开仓、平仓量不超开仓量且 Core 目标身份无冲突，则允许实际 FillReport 共同进入标准应用。独立成交查询仍依赖已有合法仓位目标。无新增经济账本、合成成交或虚构仓位身份。
