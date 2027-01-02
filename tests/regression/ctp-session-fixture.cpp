@@ -1037,6 +1037,11 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strcmp(scenario, "e8-release-recovery") == 0) {
+            if (!canceled_) active_order_ = private_order_row(false, false, "101", "     42");
+            spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+        }
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && std::strcmp(scenario, "e7-netting-gross-fill") == 0) {
             auto row = private_order_row(false, true, "102", "     43");
             std::strcpy(row.ExchangeID, fee_market());
@@ -1858,7 +1863,8 @@ private:
             std::strncmp(scenario, "e5-market-", 10) == 0 ||
             !std::strcmp(scenario, "e5-list") || !std::strcmp(scenario, "e5-list-open") ||
             !std::strcmp(scenario, "e5-list-reject") || !std::strcmp(scenario, "e5-list-mixed") ||
-            !std::strcmp(scenario, "e6-hedging") || !std::strcmp(scenario, "e6-netting"));
+            !std::strcmp(scenario, "e6-hedging") || !std::strcmp(scenario, "e6-netting") ||
+            std::strncmp(scenario, "e8-release-", 11) == 0);
     }
 
     int lifecycle_insert(CThostFtdcInputOrderField* request, int id) {
@@ -1869,14 +1875,17 @@ private:
         const bool list_open = list_reject || list_mixed || !std::strcmp(scenario, "e5-list-open");
         const bool partial = std::strstr(scenario, "-partial") != nullptr;
         const bool empty = std::strstr(scenario, "-empty") != nullptr;
-        const bool single = partial || empty;
+        const bool release = std::strncmp(scenario, "e8-release-", 11) == 0;
+        const bool release_seed = !std::strcmp(scenario, "e8-release-seed");
+        const bool release_close = !std::strcmp(scenario, "e8-release-close");
+        const bool single = partial || empty || (release && !release_close);
         const bool position_lifecycle = std::strncmp(scenario, "e6-", 3) == 0;
-        const bool opening = index < 2 || (position_lifecycle && index == 4);
-        const bool buying = index < 2 || (position_lifecycle && index == 5);
-        const bool resting = !single && !list_open && index == 2;
-        const bool market = !resting && std::strncmp(scenario, "e5-market-", 10) == 0;
+        const bool opening = release_close ? index == 0 : index < 2 || (position_lifecycle && index == 4);
+        const bool buying = release_close ? index == 0 : index < 2 || (position_lifecycle && index == 5);
+        const bool resting = release_seed || (!single && !list_open && index == 2);
+        const bool market = !resting && (std::strncmp(scenario, "e5-market-", 10) == 0 || !std::strcmp(scenario, "e8-release-market"));
         const auto price_type = !market ? THOST_FTDC_OPT_LimitPrice
-            : std::strncmp(scenario, "e5-market-one", 13) == 0 ? THOST_FTDC_OPT_BestPrice
+            : (std::strncmp(scenario, "e5-market-one", 13) == 0 || (release && !std::strcmp(fee_market(), "CFFEX"))) ? THOST_FTDC_OPT_BestPrice
             : std::strncmp(scenario, "e5-market-five", 14) == 0 ? THOST_FTDC_OPT_FiveLevelPrice
             : THOST_FTDC_OPT_AnyPrice;
         const bool immediate = !resting && !position_lifecycle && std::strcmp(scenario, "e4-limit-day");
@@ -1885,11 +1894,11 @@ private:
             std::strncmp(scenario, "e5-market-fok", 13) == 0 || (list_open && index == 1);
         const auto volume = immediate && fok ? THOST_FTDC_VC_CV : THOST_FTDC_VC_AV;
         const auto offset = opening ? THOST_FTDC_OF_Open : generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseToday;
-        const int quantity = single || index == 3 ? 2 : 1;
+        const int quantity = (single && !release) || index == 3 ? 2 : 1;
         const int traded = resting || empty ? 0 : partial ? 1 : quantity;
         const auto market_id = list_mixed && index == 1 ? "DCE" : fee_market();
         const auto symbol = list_mixed && index == 1 ? "m2701" : fee_symbol();
-        if (index >= (single ? 1 : list_open ? 2 : position_lifecycle ? 6 : 4) || id <= insert_id_ || id != request->RequestID ||
+        if (index >= (single ? 1 : list_open || release_close ? 2 : position_lifecycle ? 6 : 4) || id <= insert_id_ || id != request->RequestID ||
             std::strcmp(request->BrokerID, "0000") || std::strcmp(request->InvestorID, "investor") ||
             std::strcmp(request->AccountID, "funds") || std::strcmp(request->ExchangeID, market_id) ||
             std::strcmp(request->InstrumentID, symbol) ||
@@ -1915,7 +1924,7 @@ private:
         order.VolumeTotalOriginal = quantity;
         order.VolumeTraded = traded;
         order.VolumeTotal = resting ? quantity : 0;
-        if (single) order.OrderStatus = partial ? THOST_FTDC_OST_PartTradedNotQueueing
+        if (partial || empty) order.OrderStatus = partial ? THOST_FTDC_OST_PartTradedNotQueueing
             : THOST_FTDC_OST_NoTradeNotQueueing;
         const char* insert_times[] = {"09:02:00", "09:03:00", "09:04:00"};
         if (index >= 3) std::strcpy(order.InsertTime, insert_times[index - 3]);

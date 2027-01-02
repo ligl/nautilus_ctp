@@ -173,10 +173,7 @@ pub(in crate::execution) fn expected_market_depth(cache: &Cache, venue: VenueOrd
     if order.order_type() != OrderType::Market || split_future_id(&order.instrument_id())?.1 != CtpExchange::Cffex {
         return Ok(None);
     }
-    let events = order.events();
-    let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
-        anyhow::bail!("Missing CTP Core initialization for depth comparison");
-    };
+    let (init, _) = super::super::commands::native_initialization(&order)?;
     if !init.reconciliation {
         let (_, _, expected) = super::super::commands::order_terms_from_tags(
             init.tags.iter().flatten().map(|tag| tag.as_str()),

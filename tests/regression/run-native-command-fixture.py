@@ -293,7 +293,9 @@ def run_persistence(args, env, directory, recovery_scenario):
             env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(directory / "replay-trade")
         persisted_position = None
         unresolved = recovery_scenario in ("r3-unconfirmed", "r3-unconfirmed-ambiguous")
-        seed_scenario = "public-mass" if public else "insert-unknown-no-reply" if unresolved else "r3-seed"
+        released = recovery_scenario == "e8-release-recovery"
+        seed_scenario = ("e8-release-seed" if released else "public-mass" if public
+                         else "insert-unknown-no-reply" if unresolved else "r3-seed")
         for scenario in (seed_scenario, recovery_scenario):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             if public:
@@ -312,9 +314,15 @@ def run_persistence(args, env, directory, recovery_scenario):
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            assert result.stdout.count("Fixture Trader received one order insert") == (0 if public or (unresolved and scenario == recovery_scenario) else 1), scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == (0 if public or ((unresolved or released) and scenario == recovery_scenario) else 1), scenario
             assert result.stdout.count("Fixture Trader received one order action") == 0, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
+            if released:
+                status = "BLOCKED" if scenario == recovery_scenario else "PASS"
+                assert f"standard LiveNode execution: {scenario} {status}" in result.stdout, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == int(scenario == seed_scenario)
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout
+                continue
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
             if scenario == "r3-covered":
                 assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1
@@ -351,7 +359,8 @@ def run_persistence(args, env, directory, recovery_scenario):
                 continue
             if scenario == recovery_scenario:
                 assert "Fixture Trader final funds report" in result.stdout
-        print(f"standard Core persistence recovery {recovery_scenario}: PASS", flush=True)
+        status = "BLOCKED" if released else "PASS"
+        print(f"standard Core persistence recovery {recovery_scenario}: {status}", flush=True)
     finally:
         if server.poll() is None:
             server.terminate()
@@ -427,6 +436,8 @@ def main():
                        help="run six-market Hedging and Netting position semantics and recovery")
     modes.add_argument("--netting-gross-startup", action="store_true",
                        help="verify Netting directional startup comparison and retained fill recovery")
+    modes.add_argument("--emulated-release", action="store_true",
+                       help="verify standalone Core-released Market/Limit orders and restart recovery")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -444,7 +455,7 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup:
+        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup or args.emulated_release:
             market_cases = {
                 "SHFE": ("e5-list-reject", "e5-list-mixed"),
                 "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
@@ -453,7 +464,17 @@ def main():
                 "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
             }
             for market, symbol in markets:
-                if args.netting_gross_startup:
+                if args.emulated_release:
+                    cases = ("e8-release-limit",)
+                    if market in ("DCE", "CZCE", "CFFEX", "GFEX"):
+                        cases += ("e8-release-market",)
+                    if market in ("SHFE", "DCE"):
+                        cases += ("e8-release-close",)
+                    if market in ("SHFE", "INE"):
+                        cases += ("e8-release-protected-denied",)
+                    if market == "SHFE":
+                        cases += ("e8-release-halted",)
+                elif args.netting_gross_startup:
                     cases = ("e7-netting-gross-match", "e7-netting-gross-difference", "e7-netting-gross-fill")
                     if market == "SHFE":
                         cases += ("e7-netting-gross-zero", "e7-netting-gross-missing", "e7-netting-gross-mixed")
@@ -472,6 +493,9 @@ def main():
                     actions = 0 if single or open_list or no_quote else 1
                     if args.netting_gross_startup:
                         inserts = actions = 0
+                    if args.emulated_release:
+                        inserts = 0 if scenario in ("e8-release-halted", "e8-release-protected-denied") else 2 if scenario == "e8-release-close" else 1
+                        actions = 0
                     child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                      CTP_FIXTURE_FEE_MARKET=market, CTP_FIXTURE_FEE_SYMBOL=symbol)
                     print(f"standard fixture {scenario}, market={market}", flush=True)
@@ -491,6 +515,8 @@ def main():
                     assert result.stdout.count("Fixture Trader released") == 1, (market, scenario)
                     if recovery:
                         assert "Strategy observed recovered reservation released exactly once" in result.stdout
+            if args.emulated_release:
+                run_persistence(args, env.copy(), Path(directory), "e8-release-recovery")
             return
         if args.dated_inventory:
             for phase, day in (("before", "20261201"), ("after", "20261202")):

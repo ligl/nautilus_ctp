@@ -216,7 +216,7 @@ impl ExecutionClientFactory for FixtureFactory {
             let (open, close) = if fee_mode == "settlement-cents" {
                 (Decimal::new(311, 2), Decimal::new(314, 2))
             } else { (Decimal::from(2), Decimal::from(3)) };
-            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) || scenario.starts_with("e7-netting-gross-") {
+            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) || scenario.starts_with("e7-netting-gross-") || scenario.starts_with("e8-release-") {
                 let symbol = std::env::var("CTP_FIXTURE_FEE_SYMBOL").unwrap_or_else(|_| "rb2701".into());
                 crate::common::enums::future_id(config.exchanges[0], symbol.trim_end_matches(|c: char| c.is_ascii_digit()), 2027, 1)?
             } else { "rb2701-XSGE.CTP".parse()? };
@@ -523,6 +523,39 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "e8-release-recovery" {
+            self.terminal.replace(Some(OrderStatus::Denied));
+            anyhow::bail!("Strategy started after lossy Core order recovery");
+        }
+        if self.scenario.starts_with("e8-release-") {
+            use nautilus_model::enums::TriggerType;
+            if self.scenario == "e8-release-seed" {
+                AsyncRunner::handle_data_event(DataEvent::Data(Data::from(commands::tests::contract())));
+            }
+            let at = self.clock().timestamp_ns();
+            AsyncRunner::handle_data_event(DataEvent::Data(Data::Quote(nautilus_model::data::QuoteTick::new(
+                self.instrument_id, Price::from("3097"), Price::from("3098"),
+                Quantity::from(10), Quantity::from(10), at, at,
+            ))));
+            let order = if matches!(self.scenario.as_str(), "e8-release-market" | "e8-release-protected-denied") {
+                let tags = if self.scenario == "e8-release-protected-denied" {
+                    Some(vec!["ctp.protection_price=3102".into()])
+                } else if crate::common::enums::split_future_id(&self.instrument_id)?.1 == CtpExchange::Cffex {
+                    Some(vec!["ctp.market_depth=1".into()])
+                } else { None };
+                self.order().stop_market().instrument_id(self.instrument_id).order_side(OrderSide::Buy)
+                    .quantity(Quantity::from(1)).trigger_price(Price::from("3100"))
+                    .emulation_trigger(TriggerType::BidAsk).time_in_force(TimeInForce::Ioc)
+                    .maybe_tags(tags).client_order_id(ClientOrderId::from("O-OPEN")).call()
+            } else {
+                self.order().stop_limit().instrument_id(self.instrument_id).order_side(OrderSide::Buy)
+                    .quantity(Quantity::from(1)).trigger_price(Price::from("3100")).price(Price::from("3100"))
+                    .emulation_trigger(TriggerType::BidAsk)
+                    .time_in_force(if self.scenario == "e8-release-seed" { TimeInForce::Day } else { TimeInForce::Ioc })
+                    .client_order_id(ClientOrderId::from("O-OPEN")).call()
+            };
+            return self.submit_order(order, None, None, None);
+        }
         if self.scenario.starts_with("e7-netting-gross-") {
             self.finish(OrderStatus::Filled);
             return Ok(());
@@ -740,6 +773,12 @@ impl DataActor for FixtureStrategy {
 
 nautilus_strategy!(FixtureStrategy, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if self.scenario.starts_with("e8-release-") {
+            if self.scenario == "e8-release-seed" {
+                self.finish(OrderStatus::Accepted);
+            }
+            return;
+        }
         if lifecycle_tif(&self.scenario).is_some() {
             if event.client_order_id == ClientOrderId::from("O-CANCEL") {
                 if position_lifecycle(&self.scenario) {
@@ -848,6 +887,16 @@ nautilus_strategy!(FixtureStrategy, {
         self.finish(OrderStatus::Canceled);
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
+        if self.scenario == "e8-release-protected-denied" {
+            assert!(event.reason.as_str().contains("CTP protected market wire and report contract not validated"), "{event:?}");
+            self.finish(OrderStatus::Denied);
+            return;
+        }
+        if self.scenario == "e8-release-halted" {
+            assert!(event.reason.as_str().contains("HALTED"), "{event:?}");
+            self.finish(OrderStatus::Denied);
+            return;
+        }
         if position_lifecycle(&self.scenario) {
             assert!(event.reason.as_str().contains("CTP insufficient logical close availability"), "{event:?}");
             let position = *self.opening_position.borrow();
@@ -960,6 +1009,31 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
+        if self.scenario.starts_with("e8-release-") {
+            assert_eq!(event.last_qty, Quantity::from(1));
+            if self.scenario == "e8-release-close" {
+                if event.client_order_id == ClientOrderId::from("O-OPEN") {
+                    assert_eq!(event.commission, Some(Money::from("2 CNY")));
+                    self.opening_position.replace(event.position_id);
+                    let order = self.order().stop_limit().instrument_id(self.instrument_id)
+                        .order_side(OrderSide::Sell).quantity(Quantity::from(1))
+                        .trigger_price(Price::from("3100")).price(Price::from("3100"))
+                        .emulation_trigger(nautilus_model::enums::TriggerType::BidAsk)
+                        .time_in_force(TimeInForce::Ioc).reduce_only(true)
+                        .client_order_id(ClientOrderId::from("O-CLOSE")).call();
+                    self.submit_order(order, event.position_id, None, None).unwrap();
+                    return;
+                }
+                assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
+                assert_eq!(event.position_id, *self.opening_position.borrow());
+                assert_eq!(event.commission, Some(Money::from("3 CNY")));
+            } else {
+                assert_eq!(event.client_order_id, ClientOrderId::from("O-OPEN"));
+                assert_eq!(event.commission, Some(Money::from("2 CNY")));
+            }
+            self.finish(OrderStatus::Filled);
+            return;
+        }
         if matches!(self.scenario.as_str(), "e5-list-open" | "e5-list-reject" | "e5-list-mixed") {
             assert_eq!(event.last_qty, Quantity::from(1));
             assert_eq!(event.commission, Some(Money::from("2 CNY")));
@@ -1171,6 +1245,10 @@ async fn native_live_node_orders() -> Result<()> {
         Some(path)
     } else { None };
     let expected = match scenario.as_str() {
+        "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
+        "e8-release-seed" => OrderStatus::Accepted,
+        "e8-release-recovery" => OrderStatus::Accepted,
+        "e8-release-halted" | "e8-release-protected-denied" => OrderStatus::Denied,
         "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "e6-hedging-recovery" | "e6-netting-recovery" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
@@ -1239,7 +1317,7 @@ async fn native_live_node_orders() -> Result<()> {
     };
     let routing = config.routing();
     let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;
-    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover" | "insert-unknown-no-reply" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous"),
+    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover" | "insert-unknown-no-reply" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous" | "e8-release-seed" | "e8-release-recovery"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
     let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "r4-prior-active-observe" | "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
@@ -1255,7 +1333,7 @@ async fn native_live_node_orders() -> Result<()> {
         LoggerConfig::from_spec("stdout=Warn;is_colored=false")?
     };
     let mut exec_config = LiveExecutionEngineConfig {
-        reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous"),
+        reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover" | "r3-unconfirmed" | "r3-unconfirmed-ambiguous" | "e8-release-recovery"),
         generate_missing_orders: false,
         reconciliation_instrument_ids,
         ..Default::default()
@@ -1299,7 +1377,7 @@ async fn native_live_node_orders() -> Result<()> {
         }));
     }
     let mut node = builder.build()?;
-    if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") {
+    if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || scenario.starts_with("e8-release-") {
         node.kernel().cache().borrow_mut().add_instrument(definition.clone().into())?;
         if scenario == "e5-list-mixed" {
             node.kernel().cache().borrow_mut().add_instrument(commands::tests::market_contract(CtpExchange::Dce))?;
@@ -1310,6 +1388,9 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if matches!(mass_scope.as_deref(), Some("funded-submit" | "funded-bad-ref")) {
         node.kernel().cache().borrow_mut().add_instrument(definition.clone().into())?;
+    }
+    if scenario == "e8-release-halted" {
+        node.kernel().risk_engine().borrow_mut().set_trading_state(nautilus_model::enums::TradingState::Halted);
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
@@ -1541,6 +1622,28 @@ async fn native_live_node_orders() -> Result<()> {
         terminal: terminal.clone(), availability_close_sent: false, rejected_cancel: None, local_denials: 0,
     })?;
     let cache = node.kernel().cache();
+    let release_handler = (scenario.starts_with("e8-release-") && scenario != "e8-release-recovery").then(|| {
+        let cache = cache.clone();
+        let handler = TypedHandler::from(move |event: &nautilus_model::events::OrderEventAny| {
+            if let nautilus_model::events::OrderEventAny::Emulated(event) = event {
+                {
+                    let cache = cache.borrow();
+                    let order = cache.order(&event.client_order_id).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Emulated);
+                    assert!(order.venue_order_id().is_none());
+                    assert!(!commands::native_initialization(&order).unwrap().1);
+                }
+                let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+                nautilus_common::live::runner::get_data_event_sender().send(DataEvent::Data(Data::Quote(
+                    nautilus_model::data::QuoteTick::new(fee_id, Price::from("3099"), Price::from("3101"),
+                        Quantity::from(10), Quantity::from(10), at, at),
+                ))).unwrap();
+                println!("Fixture observed held order before trigger quote");
+            }
+        });
+        msgbus::subscribe_order_events("events.order.FIXTURE-001".into(), handler.clone(), None);
+        handler
+    });
     // The standard Portfolio account-state topic is published only after
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let seed = scenario == "r3-seed";
@@ -1697,6 +1800,9 @@ async fn native_live_node_orders() -> Result<()> {
     } else {
         tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(mode)).await
     };
+    if let Some(handler) = &release_handler {
+        msgbus::unsubscribe_order_events("events.order.FIXTURE-001".into(), handler);
+    }
     if let Some(handler) = &ambiguous_cancel_handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
     }
@@ -1705,6 +1811,68 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario == "e8-release-recovery" {
+        let error = run.expect_err("Redis restoration lost the transformed native initialization");
+        assert!(format!("{error:#}").contains("CTP release lacks a transformed initialization"), "{error:#}");
+        assert!(terminal.borrow().is_none());
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let order = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing persisted order")?;
+            assert_eq!(order.order_type(), nautilus_model::enums::OrderType::StopLimit);
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert!(order.venue_order_id().is_some());
+            assert!(order.trade_ids().is_empty());
+            assert!(commands::native_initialization(&order).is_err());
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 1);
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} BLOCKED");
+        return Ok(());
+    }
+    if scenario.starts_with("e8-release-") {
+        run?;
+        assert_eq!(*terminal.borrow(), Some(expected));
+        {
+            let cache = cache.borrow();
+            let id = ClientOrderId::from("O-OPEN");
+            let order = cache.order(&id).context("Missing released order")?;
+            let closes = scenario == "e8-release-close";
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if closes { 2 } else { 1 });
+            assert_eq!(order.status(), expected);
+            let (init, released) = commands::native_initialization(&order)?;
+            assert!(released);
+            assert_eq!(init.order_type, if matches!(scenario.as_str(), "e8-release-market" | "e8-release-protected-denied") { nautilus_model::enums::OrderType::Market } else { nautilus_model::enums::OrderType::Limit });
+            assert_eq!(order.filled_qty(), Quantity::from(u64::from(expected == OrderStatus::Filled)));
+            assert_eq!(order.trade_ids().len(), usize::from(expected == OrderStatus::Filled));
+            assert_eq!(order.venue_order_id().is_some(), expected != OrderStatus::Denied);
+            if expected != OrderStatus::Denied {
+                let recovered = commands::SubmitIntent::from_recovered_order(&cache, id, order.trader_id(),
+                    ClientId::from("CTP"), AccountId::from("CTP-TEST"), &[market.parse()?], None)?;
+                assert_eq!(recovered.order_type, init.order_type);
+                assert_eq!(recovered.quantity, 1);
+                assert_eq!(recovered.offset, Some(Offset::Open));
+            }
+            if closes {
+                let id = ClientOrderId::from("O-CLOSE");
+                let close = cache.order(&id).context("Missing released close order")?;
+                assert_eq!(close.status(), OrderStatus::Filled);
+                assert!(close.is_reduce_only() && commands::native_initialization(&close)?.1);
+                assert_eq!(close.filled_qty(), Quantity::from(1));
+                assert_eq!(close.trade_ids().len(), 1);
+                let recovered = commands::SubmitIntent::from_recovered_order(&cache, id, close.trader_id(),
+                    ClientId::from("CTP"), AccountId::from("CTP-TEST"), &[market.parse()?], None)?;
+                assert_ne!(recovered.offset, Some(Offset::Open));
+                assert_eq!(close.position_id(), order.position_id());
+                assert!(cache.position(&close.position_id().unwrap()).unwrap().is_closed());
+            }
+            assert_eq!(cache.positions_open_refs(None, None, None, None, None).len(), usize::from(expected == OrderStatus::Filled && !closes));
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if scenario.starts_with("e7-netting-gross-") {
         let success = matches!(scenario.as_str(), "e7-netting-gross-match" | "e7-netting-gross-fill");
         if success {

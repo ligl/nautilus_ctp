@@ -2,6 +2,23 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：Core 本地仿真订单释放与 Redis 恢复限制
+
+基线 `0c6923a38f27aca41700dfa02a0564c9767d127e`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。Adapter 按标准 Core 原始初始化、转换为 native Market/Limit 的第二初始化及紧随的 OrderReleased 校验实际原生指令，保留原有开平、身份、价格、数量、标签与风控。未释放订单、错误转换历史及未证原生类型保持拒绝；不增加原生条件或联动指令支持。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --emulated-release` 六市场实时隔离矩阵 | 15 PASS：六市场本地 StopLimit，DCE/CZCE/CFFEX/GFEX 本地 StopMarket，SHFE/DCE 释放 ReduceOnly 减仓，SHFE/INE 保护价拒绝与 SHFE HALTED 拒绝 |
+| 同一驱动中标准 Core Redis 跨进程验证 | 首次 DAY Limit 发送、实际原生接受 **PASS**；恢复 **BLOCKED**，验证标准启动拒绝、无重发或撤单。驱动 EXIT_0 为正确识别这一失败契约。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+| 既有 `--working-recovery` | 7 PASS、EXIT_0 |
+
+实际 LiveNode 通过本地测试 QuoteTick 的标准数据入口驱动 OrderEmulator。首次夹具使用策略启动期间的回调触发下一行情，未取得回调导致实际超时；改为订阅标准 OrderEmulated 事件后，验证持有状态无 venue ID 再送入触发 Quote。隔离夹具未配置真实 DataClient，订阅出现明确找不到客户端的日志，已注入的 Quote 仍经 DataEngine 标准发布，因此本项验证的是释放/风控/原生执行，真实行情入场为独立验收。Redis 首次尝试暴露种子合约未持久化，通过标准 DataEngine 合约事件修正后，真实跨进程复测确定已恢复订单仍为 StopLimit，只有首初始化及 Release/Submitted/Accepted，真实柜台事实为 Limit；锁定 Redis 覆盖式存储丢失转换后的初始化。最终用例强断言启动拒绝、保留原 Accepted 委托、无交易或合成经济事实。SQL Cache 原子写入及回放源码可保留第二初始化，但无本机隔离 PostgreSQL 实测，保持 DEFERRED。详细依据见[Core 契约](../architecture/nautilus-adapter-contract-study.md)。
+
+所有 Rust 专项使用 `RUSTFLAGS=-D warnings`；未重复根全量测试、未连接真实或模拟交易前置。正式发送仍 BLOCKED，任何持久化宿主必须先证明转换后的标准订单恢复完整性。
+
 ## 2027-01-01：六市场 Netting 双方向启动恢复
 
 基线 `ce75a814181021c3e338a2dab6eea8b4818863ca`，仍锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 和官方 SDK 6.7.13。启动 MassStatus 在现有开放仓位及未应用、已归属的原生成交均支持 Core Netting 时，保留实报 Long/Short 方向数量（含显式零）。Core 应用真实成交后比较方向数量与净量，Adapter 不要求先与 Core 数量相等；不补造缺失方向、仓位身份或价格。混合/Hedging、未归属及缺必要方向的双向恢复保持限制。宿主仍须使用 `generate_missing_orders=false` 与 `filter_position_reports=false`。

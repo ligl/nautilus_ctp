@@ -337,11 +337,57 @@ impl NativeOffsetConstraint {
     }
 }
 
-pub(super) fn recovered_offset_constraint(cache: &Cache, order: &nautilus_model::orders::OrderAny) -> Result<NativeOffsetConstraint> {
-    let events = order.events();
-    let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
+/// A transformed native order retains the original local initialization.
+/// Only Core's subsequent initialization and release can establish native terms.
+pub(super) fn native_initialization(order: &nautilus_model::orders::OrderAny) -> Result<(&OrderInitialized, bool)> {
+    let events = order.events_ref();
+    let Some(OrderEventAny::Initialized(original)) = events.first() else {
         bail!("Missing CTP Core initialization");
     };
+    let mut initialized = events.iter().enumerate().skip(1).filter_map(|(index, event)| {
+        match event {
+            OrderEventAny::Initialized(init) => Some((index, init)),
+            _ => None,
+        }
+    });
+    let Some((index, native)) = initialized.next() else {
+        ensure!(!events.iter().any(|event| matches!(event, OrderEventAny::Released(_))),
+            "CTP release lacks a transformed initialization");
+        return Ok((original, false));
+    };
+    ensure!(initialized.next().is_none()
+        && original.emulation_trigger.is_some() && !original.reconciliation
+        && original.order_list_id.is_none() && original.contingency_type.is_none()
+        && original.linked_order_ids.is_none() && original.parent_order_id.is_none()
+        && native.order_list_id.is_none() && native.emulation_trigger.is_none()
+        && matches!(native.order_type, OrderType::Limit | OrderType::Market)
+        && original.trader_id == native.trader_id && original.strategy_id == native.strategy_id
+        && original.instrument_id == native.instrument_id && original.client_order_id == native.client_order_id
+        && original.order_side == native.order_side && original.reduce_only == native.reduce_only
+        && original.tags == native.tags
+        && !events[..index].iter().any(|event| matches!(event,
+            OrderEventAny::Released(_) | OrderEventAny::Submitted(_) | OrderEventAny::Accepted(_)
+                | OrderEventAny::Filled(_) | OrderEventAny::Canceled(_) | OrderEventAny::Rejected(_)
+                | OrderEventAny::Denied(_) | OrderEventAny::Expired(_))),
+        "CTP invalid local order transformation");
+    let Some(OrderEventAny::Released(release)) = events.get(index + 1) else {
+        bail!("CTP transformed order has no Core release");
+    };
+    ensure!(release.trader_id == native.trader_id && release.strategy_id == native.strategy_id
+        && release.instrument_id == native.instrument_id && release.client_order_id == native.client_order_id
+        && !events[index + 2..].iter().any(|event| matches!(event, OrderEventAny::Released(_))),
+        "CTP invalid Core order release identity");
+    ensure!(match native.order_type {
+        OrderType::Limit => native.trigger_instrument_id == Some(original.trigger_instrument_id.unwrap_or(original.instrument_id)),
+        OrderType::Market => native.trigger_instrument_id.is_none(),
+        _ => false,
+    }, "CTP transformed trigger instrument mismatch");
+    Ok((native, true))
+}
+
+pub(super) fn recovered_offset_constraint(cache: &Cache, order: &nautilus_model::orders::OrderAny) -> Result<NativeOffsetConstraint> {
+    let events = order.events();
+    let (init, _) = native_initialization(order)?;
     let (mut expected, _, _) = order_terms_from_tags(init.tags.iter().flatten().map(|tag| tag.as_str()))?;
     for event in events {
         if let OrderEventAny::Filled(fill) = event
@@ -385,9 +431,9 @@ impl SubmitIntent {
         exchanges: &[CtpExchange],
         instrument: &InstrumentAny,
         list_id: Option<OrderListId>,
-        placement: (Option<PositionId>, bool),
+        placement: (Option<PositionId>, bool, bool),
     ) -> Result<Self> {
-        let (position_id, closes) = placement;
+        let (position_id, closes, released) = placement;
         let init = &command.order_init;
         ensure!(init.order_list_id == list_id, "CTP order list membership mismatch");
         ensure!(
@@ -400,7 +446,7 @@ impl SubmitIntent {
         );
         ensure!(command.exec_algorithm_id.is_none() && command.params.is_none(),
             "Unsupported CTP command attributes");
-        Self::from_native_intent(init, position_id, exchanges, instrument, true, closes)
+        Self::from_native_intent(init, position_id, exchanges, instrument, true, closes, released)
     }
 
     /// Recover original command attributes from a retained Core order.
@@ -438,9 +484,7 @@ impl SubmitIntent {
             _ => bail!("Unsupported CTP recovered Core order state"),
         }
         let events = order.events();
-        let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
-            bail!("Missing CTP Core initialization");
-        };
+        let (init, released) = native_initialization(&order)?;
         ensure!(init.client_order_id == client_order_id && init.trader_id == trader
             && init.strategy_id == order.strategy_id() && init.instrument_id == order.instrument_id()
             && init.order_side == order.order_side() && init.quantity == order.quantity()
@@ -473,7 +517,7 @@ impl SubmitIntent {
                 netting_position(cache, init, account)?
             } else { position_id }
         } else { None };
-        let mut intent = Self::from_native_intent(init, target, exchanges, instrument, false, closes)?;
+        let mut intent = Self::from_native_intent(init, target, exchanges, instrument, false, closes, released)?;
         if let Some(offset) = selected {
             ensure!(intent.matches_native_offset(offset), "CTP recovered native offset conflicts with intent");
             intent.offset = Some(offset);
@@ -504,7 +548,7 @@ impl SubmitIntent {
         instrument: &InstrumentAny,
         check_current_quantity_limits: bool,
     ) -> Result<Self> {
-        Self::from_native_intent(init, position_id, exchanges, instrument, check_current_quantity_limits, init.reduce_only)
+        Self::from_native_intent(init, position_id, exchanges, instrument, check_current_quantity_limits, init.reduce_only, false)
     }
 
     fn from_native_intent(
@@ -514,6 +558,7 @@ impl SubmitIntent {
         instrument: &InstrumentAny,
         check_current_quantity_limits: bool,
         closes: bool,
+        released: bool,
     ) -> Result<Self> {
         ensure!(!init.reduce_only || closes, "CTP reduce-only order cannot open");
         let InstrumentAny::FuturesContract(contract) = instrument else {
@@ -540,7 +585,7 @@ impl SubmitIntent {
                 && init.trigger_type.is_none() && init.limit_offset.is_none()
                 && init.trailing_offset.is_none() && init.trailing_offset_type.is_none()
                 && init.expire_time.is_none() && init.display_qty.is_none()
-                && init.emulation_trigger.is_none() && init.trigger_instrument_id.is_none()
+                && init.emulation_trigger.is_none() && (released || init.trigger_instrument_id.is_none())
                 && init.contingency_type.is_none()
                 && init.linked_order_ids.is_none() && init.parent_order_id.is_none()
                 && init.exec_algorithm_id.is_none() && init.exec_algorithm_params.is_none()
@@ -685,9 +730,14 @@ fn prepare_member(
     account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
 ) -> Result<PreparedOrder> {
     let instrument = native_facts::contract(cache, command.instrument_id)?;
+    let order = cache.order(&command.client_order_id).context("Missing Core order")?;
+    let (native, released) = native_initialization(&order)?;
+    ensure!(released == (order.status() == OrderStatus::Released)
+        && command.order_init.trigger_instrument_id == native.trigger_instrument_id,
+        "CTP command does not match Core release");
     let (position_id, closes) = logical_intent(cache, command, account)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id,
-        (position_id, closes))?;
+        (position_id, closes, released))?;
     ensure!(intent.protection_price.is_none(),
         "CTP protected market wire and report contract not validated");
     // Preserve the original conservative precheck of the isolated profile;
@@ -702,7 +752,6 @@ fn prepare_member(
             _ => unreachable!("validated CTP order type"),
         }
     }
-    let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
         && cache.client_id(&command.client_order_id) == Some(&client)
@@ -1010,7 +1059,7 @@ pub(super) mod tests {
             instrument: &InstrumentAny,
         ) -> Result<Self> {
             Self::from_list_member(command, trader, client, exchanges, instrument, None,
-                (command.position_id, command.order_init.reduce_only))
+                (command.position_id, command.order_init.reduce_only, false))
         }
     }
 
@@ -1053,6 +1102,45 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn native_transformation_requires_core_release() -> Result<()> {
+        use nautilus_model::{enums::TriggerType, events::OrderReleased};
+        let mut cmd = command();
+        let mut original = cmd.order_init.clone();
+        original.order_type = OrderType::StopLimit;
+        original.trigger_price = Some(Price::from("3100"));
+        original.trigger_type = Some(TriggerType::Default);
+        original.emulation_trigger = Some(TriggerType::BidAsk);
+        cmd.order_init.event_id = UUID4::new();
+        cmd.order_init.trigger_instrument_id = Some(cmd.instrument_id);
+        let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init.clone())])?;
+        let OrderAny::Limit(limit) = &mut order else { panic!("Expected transformed limit"); };
+        limit.prepend_events([OrderEventAny::Initialized(original.clone())]);
+        assert!(native_initialization(&order).is_err());
+
+        order.apply(OrderEventAny::Released(OrderReleased::new(
+            cmd.trader_id, cmd.strategy_id, cmd.instrument_id, cmd.client_order_id,
+            Price::from("3100"), UUID4::new(), 0.into(), 0.into(), Some(cmd.command_id),
+        )))?;
+        let (native, released) = native_initialization(&order)?;
+        assert!(released);
+        assert_eq!(native.order_type, OrderType::Limit);
+
+        let mut cache = Cache::default();
+        cache.add_instrument(contract())?;
+        cache.add_order(order.clone(), None, cmd.client_id, false)?;
+        let client = cmd.client_id.unwrap();
+        let account = AccountId::from("CTP-TEST");
+        assert!(prepare_submit(&cache, &cmd, cmd.trader_id, client, account, &[CtpExchange::Shfe]).is_ok());
+        cmd.order_init.trigger_instrument_id = None;
+        assert!(prepare_submit(&cache, &cmd, cmd.trader_id, client, account, &[CtpExchange::Shfe]).is_err());
+
+        let OrderAny::Limit(limit) = &mut order else { unreachable!() };
+        limit.prepend_events([OrderEventAny::Initialized(original)]);
+        assert!(native_initialization(&order).is_err());
+        Ok(())
     }
 
     #[test]
