@@ -909,7 +909,19 @@ public:
                 row.Position = row.TodayPosition = 1;
             }
             if (!std::strcmp(scenario, "e9-external-close-cancel") && !canceled_) row.ShortFrozen = 1;
-            spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+            if (std::strstr(scenario, "-roundtrip-dual")) {
+                const bool both = std::strstr(scenario, "-dual-both") || std::strstr(scenario, "-dual-missing");
+                row.PositionDate = THOST_FTDC_PSD_Today;
+                row.Position = row.TodayPosition = (std::strstr(scenario, "-dual-tail") || std::strstr(scenario, "-dual-open-only")) ? 2 : both || std::strstr(scenario, "-dual-long") ? 1 : 0;
+                spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+                if (!std::strstr(scenario, "-dual-missing")) {
+                    row.PosiDirection = THOST_FTDC_PD_Short;
+                    row.Position = row.TodayPosition = both || std::strstr(scenario, "-dual-short") ? 1 : 0;
+                    spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+                }
+            } else {
+                spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+            }
         }
         if (split_reducing()) {
             for (int bucket = 0; bucket < 2; ++bucket) {
@@ -1125,7 +1137,30 @@ public:
                 }
                 std::strcpy(opening.ExchangeID, fee_market());
                 std::strcpy(opening.InstrumentID, fee_symbol());
+                const bool dual = std::strstr(scenario, "-roundtrip-dual") != nullptr;
+                const bool both = std::strstr(scenario, "-dual-both") || std::strstr(scenario, "-dual-missing");
+                if (dual && (both || std::strstr(scenario, "-dual-long"))) opening.VolumeTotalOriginal = opening.VolumeTraded = 2;
                 spi_->OnRspQryOrder(&opening, nullptr, id, false);
+                if (dual) {
+                    auto short_open = opening;
+                    std::strcpy(short_open.OrderRef, "103");
+                    std::strcpy(short_open.OrderSysID, "     45");
+                    short_open.Direction = THOST_FTDC_D_Sell;
+                    short_open.VolumeTotalOriginal = short_open.VolumeTraded = both || std::strstr(scenario, "-dual-short") ? 2 : 1;
+                    spi_->OnRspQryOrder(&short_open, nullptr, id, false);
+                    if (std::strstr(scenario, "-dual-ambiguous") || std::strstr(scenario, "-dual-tail") || std::strstr(scenario, "-dual-open-only")) {
+                        opening.VolumeTotalOriginal = opening.VolumeTraded = 1;
+                        std::strcpy(opening.OrderRef, "105");
+                        std::strcpy(opening.OrderSysID, "     47");
+                        spi_->OnRspQryOrder(&opening, nullptr, id, false);
+                        if (std::strstr(scenario, "-dual-tail")) {
+                            std::strcpy(opening.OrderRef, "106");
+                            std::strcpy(opening.OrderSysID, "     48");
+                            spi_->OnRspQryOrder(&opening, nullptr, id, false);
+                        }
+                    }
+                    if (std::strstr(scenario, "-dual-ambiguous")) active_order_.VolumeTotalOriginal = active_order_.VolumeTraded = 2;
+                }
                 if (std::strstr(scenario, "-multiple") || std::strstr(scenario, "-roundtrip-sequential")) {
                     std::strcpy(opening.OrderRef, "103");
                     std::strcpy(opening.OrderSysID, "     45");
@@ -1158,7 +1193,15 @@ public:
             std::strcpy(active_order_.ExchangeID, fee_market());
             std::strcpy(active_order_.InstrumentID, fee_symbol());
             if (std::strstr(scenario, "-fallback-open-before") && !generic_fee_close()) active_order_.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
-            spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            if (!std::strstr(scenario, "-dual-open-only")) spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            if (std::strstr(scenario, "-roundtrip-dual")) {
+                auto short_close = active_order_;
+                std::strcpy(short_close.OrderRef, "104");
+                std::strcpy(short_close.OrderSysID, "     46");
+                short_close.Direction = THOST_FTDC_D_Buy;
+                short_close.VolumeTotalOriginal = short_close.VolumeTraded = std::strstr(scenario, "-dual-over") ? 2 : 1;
+                spi_->OnRspQryOrder(&short_close, nullptr, id, false);
+            }
             if (std::strstr(scenario, "-fallback-shared") || std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
                 auto second = active_order_;
                 std::strcpy(second.OrderRef, "103");
@@ -1631,7 +1674,35 @@ public:
                 opening.OffsetFlag = THOST_FTDC_OF_Open;
                 if (std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-partial-close") || std::strstr(scenario, "-roundtrip-interleaved")) opening.Volume = 2;
                 if (std::strstr(scenario, "-reverse")) std::strcpy(opening.TradeTime, "09:00:03");
+                const bool dual = std::strstr(scenario, "-roundtrip-dual") != nullptr;
+                const bool both = std::strstr(scenario, "-dual-both") || std::strstr(scenario, "-dual-missing");
+                if (dual && (both || std::strstr(scenario, "-dual-long"))) opening.Volume = 2;
                 spi_->OnRspQryTrade(&opening, nullptr, id, false);
+                if (dual) {
+                    auto short_open = opening;
+                    std::strcpy(short_open.OrderRef, "103");
+                    std::strcpy(short_open.OrderSysID, "     45");
+                    std::strcpy(short_open.TradeID, "78");
+                    short_open.Direction = THOST_FTDC_D_Sell;
+                    short_open.Volume = both || std::strstr(scenario, "-dual-short") ? 2 : 1;
+                    if (std::strstr(scenario, "-dual-staggered")) std::strcpy(short_open.TradeTime, "09:00:02");
+                    spi_->OnRspQryTrade(&short_open, nullptr, id, false);
+                    if (std::strstr(scenario, "-dual-ambiguous") || std::strstr(scenario, "-dual-tail") || std::strstr(scenario, "-dual-open-only")) {
+                        opening.Volume = 1;
+                        std::strcpy(opening.OrderRef, "105");
+                        std::strcpy(opening.OrderSysID, "     47");
+                        std::strcpy(opening.TradeID, "80");
+                        if (std::strstr(scenario, "-dual-tail")) std::strcpy(opening.TradeTime, "09:00:03");
+                        spi_->OnRspQryTrade(&opening, nullptr, id, false);
+                        if (std::strstr(scenario, "-dual-tail")) {
+                            std::strcpy(opening.OrderRef, "106");
+                            std::strcpy(opening.OrderSysID, "     48");
+                            std::strcpy(opening.TradeID, "81");
+                            spi_->OnRspQryTrade(&opening, nullptr, id, false);
+                        }
+                    }
+                    if (std::strstr(scenario, "-dual-ambiguous")) row.Volume = 2;
+                }
                 if (std::strstr(scenario, "-roundtrip-interleaved")) {
                     opening.Volume = 1;
                     std::strcpy(opening.TradeID, "79");
@@ -1654,7 +1725,17 @@ public:
             if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over") || std::strstr(scenario, "-roundtrip-multiple")) row.Volume = 2;
             if (std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) std::strcpy(row.TradeTime, "09:00:02");
             if (std::strstr(scenario, "-fallback-open-before") && !generic_fee_close()) row.OffsetFlag = THOST_FTDC_OF_CloseToday;
-            spi_->OnRspQryTrade(&row, nullptr, id, false);
+            if (!std::strstr(scenario, "-dual-open-only")) spi_->OnRspQryTrade(&row, nullptr, id, false);
+            if (std::strstr(scenario, "-roundtrip-dual")) {
+                auto short_close = row;
+                std::strcpy(short_close.OrderRef, "104");
+                std::strcpy(short_close.OrderSysID, "     46");
+                std::strcpy(short_close.TradeID, "79");
+                std::strcpy(short_close.TradeTime, std::strstr(scenario, "-dual-staggered") ? "09:00:03" : "09:00:02");
+                short_close.Direction = THOST_FTDC_D_Buy;
+                short_close.Volume = std::strstr(scenario, "-dual-over") ? 2 : 1;
+                spi_->OnRspQryTrade(&short_close, nullptr, id, false);
+            }
             if (std::strstr(scenario, "-fallback-shared") || std::strstr(scenario, "-fallback-competing") || std::strstr(scenario, "-fallback-open-")) {
                 auto second = row;
                 std::strcpy(second.OrderRef, "103");

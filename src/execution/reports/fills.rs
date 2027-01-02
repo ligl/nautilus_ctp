@@ -156,7 +156,37 @@ fn validate_same_batch_closes(cache: &Cache, account: AccountId, strategy: Strat
             trades.push(validated_trade(row, definition, observed)?);
         }
     }
+    if oms == OmsType::Hedging {
+        let mut long = Vec::new();
+        let mut short = Vec::new();
+        for trade in trades {
+            let side = nautilus_side(trade.row.side.context("Missing CTP same-batch trade side")?);
+            let offset = trade.row.offset.context("Missing CTP same-batch trade offset")?;
+            if (side == OrderSide::Buy) == (offset == Offset::Open) {
+                long.push(trade);
+            } else {
+                short.push(trade);
+            }
+        }
+        validate_batch_sequence(&mut long, oms, today_offset, &economic_orders)?;
+        validate_batch_sequence(&mut short, oms, today_offset, &economic_orders)
+    } else {
+        validate_batch_sequence(&mut trades, oms, today_offset, &economic_orders)
+    }
+}
+
+/// Hedging target selection concerns only the direction being reduced.
+/// Later opening-only facts cannot change a previously applied close.
+fn validate_batch_sequence(trades: &mut [ValidatedTrade<'_>], oms: OmsType, today_offset: Offset,
+    economic_orders: &HashMap<VenueOrderId, &OrderStatusReport>) -> Result<()> {
     trades.sort_by_key(|trade| trade.at);
+    let trades = if oms == OmsType::Hedging {
+        let Some(last_close) = trades.iter().rposition(|trade| trade.row.offset != Some(Offset::Open)) else {
+            return Ok(());
+        };
+        let end = trades.partition_point(|trade| trade.at <= trades[last_close].at);
+        &trades[..end]
+    } else { trades };
     let mut balance = Decimal::ZERO;
     let mut opening_side = None;
     let mut active_open = None;
@@ -168,7 +198,7 @@ fn validate_same_batch_closes(cache: &Cache, account: AccountId, strategy: Strat
         let offset = first.row.offset.context("Missing CTP same-batch trade offset")?;
         let side = nautilus_side(first.row.side.context("Missing CTP same-batch trade side")?);
         ensure!(group.iter().all(|trade| trade.row.offset == Some(offset) && trade.row.side == first.row.side),
-            "CTP same-batch opening must precede every closing fill");
+            "CTP same-batch fills have ambiguous execution order");
         let mut quantities = HashMap::<VenueOrderId, Decimal>::new();
         let mut total = Decimal::ZERO;
         for trade in group {

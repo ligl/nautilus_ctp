@@ -2,6 +2,21 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：Hedging 同批双向开平与可比较最终敞口
+
+基线 `f0f2ded6a87bbc90c631a2b7f66404af359da71c`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。锁定 Core Hedging ReduceOnly 的唯一反向仓位选择仅考虑实际反向开放仓位。完整 MassStatus 内无既有仓位且相关经济单未物化时，按实际原生开平偏移识别多空方向，分别验证先行成交量、唯一目标、完整剩余量和生命周期。跨方向同秒实际成交互不改变各自目标选择，待减仓方向内同秒开平顺序不明仍拒绝。无平仓方向及最后减仓之后的纯开仓均可由 Core 正常应用。最终敞口仍须通过既有标准 Core 启动持仓比较。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --hedging-dual-roundtrip` | 26 PASS、EXIT_0。六所分别验证双向全平、最终长仓、最终短仓；SHFE 额外验证同方向同秒、多个候选、超量、双向残余、缺失方向、减仓后独立开仓、已认领 Hedging，以及 Netting 同秒反向开仓拒绝。 |
+| SHFE 独立方向补测 | 2 PASS、EXIT_0：不同方向同秒开/平，以及一侧多个纯开仓与另一侧开平。已纳入回归驱动。 |
+| 原有同批场景回归 | 4 PASS、EXIT_0：Hedging/Netting 同秒开平拒绝、Hedging 顺序开平及 Netting 多笔同向开仓。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 113 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 113 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+成功场景核对全部真实订单/成交、原始费用、两个独立方向的 Core PositionId 及最终仓位；无法归属或最终双向持仓比较范围不足时保持拒绝，无新经济事件。六市场隔离验证均无报撤，生产柜台能力尚未由本次测试证明。最终双向开放 Hedging 汇总敞口的启动比较限制源于原生仓位身份与锁定 Core 消费契约；不能把此限制表述为 CTP 不支持双向仓位。实际柜台准入、原生字段未知及 Core 无法表达的边界分别记录。Rust 使用 `RUSTFLAGS=-D warnings`；本批未重复根全量回归，未连接真实或模拟交易前置，生产发送保持关闭。
+
 ## 2027-01-02：已认领 Netting 减仓的 EXTERNAL 标准回退
 
 基线 `86605205804328c7c90c4ab8a46df2b2d9088dfb`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按锁定 Core cached_fill_position_id 与 determine_netting_position_id，当订单已有真实仓位索引时优先使用；无索引的已认领 Netting ReduceOnly 若自己的标准仓位未开放，且同账户、合约、方向相反的 EXTERNAL Netting 仓位唯一足量，则可恢复至该实际仓位。该目标的完整当日原生成交覆盖跨策略核对全部未入账减仓，防止不同策略分别查询或同批报告重复使用相同可平量；真实现有归属、订单策略和缺省 venue_position_id 保留。竞争策略开仓可能改变回退目标时应用完整成交顺序条件，未证顺序拒绝。

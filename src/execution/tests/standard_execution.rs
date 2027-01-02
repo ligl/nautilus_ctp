@@ -2015,6 +2015,95 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario.contains("-roundtrip-dual") {
+        let oms = fixture_oms(&scenario);
+        let both = scenario.ends_with("-both") || scenario.ends_with("-missing");
+        let long = scenario.ends_with("-long");
+        let short = scenario.ends_with("-short");
+        let tail = scenario.ends_with("-tail");
+        let open_only = scenario.ends_with("-open-only");
+        let blocked = oms == OmsType::Netting || both || scenario.ends_with("-tie")
+            || scenario.ends_with("-ambiguous") || scenario.ends_with("-over");
+        if blocked {
+            let error = run.expect_err("Unrepresentable dual-sided startup must fail");
+            let reason = if scenario.ends_with("-both") { "CTP gross dual-sided position cannot be reconciled at startup" }
+                else if scenario.ends_with("-missing") { "CTP projected Core gross position cannot be reconciled" }
+                else if scenario.ends_with("-ambiguous") { "CTP same-batch Hedging close lacks a unique opening order" }
+                else if scenario.ends_with("-over") { "CTP same-batch close exceeds prior opening exposure" }
+                else { "CTP same-batch fills have ambiguous execution order" };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(terminal.borrow().is_none());
+        } else {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            let positions = cache.positions_refs(None, None, None, None, None);
+            if blocked {
+                assert!(orders.is_empty());
+                assert!(positions.is_empty());
+            } else {
+                assert_eq!(orders.len(), if tail { 6 } else { 4 });
+                assert_eq!(positions.len(), if tail { 4 } else if open_only { 3 } else { 2 });
+                let mut expected = vec![
+                    ("42", "75", OrderSide::Buy, if long { 2 } else { 1 }, false),
+                    ("43", "76", OrderSide::Sell, 1, true),
+                    ("45", "78", OrderSide::Sell, if short { 2 } else { 1 }, false),
+                    ("46", "79", OrderSide::Buy, 1, true),
+                ];
+                if tail {
+                    expected.extend([("47", "80", OrderSide::Buy, 1, false), ("48", "81", OrderSide::Buy, 1, false)]);
+                } else if open_only {
+                    expected.retain(|(system, ..)| *system != "43");
+                    expected.push(("47", "80", OrderSide::Buy, 1, false));
+                }
+                let mut associations = std::collections::HashMap::new();
+                for (system, trade, side, qty, reduce_only) in expected {
+                    let venue = native_facts::order_id(fee_id, "20261201", system)?;
+                    let order = cache.order(cache.client_order_id(&venue).unwrap()).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Filled);
+                    assert_eq!(order.order_side(), side);
+                    assert_eq!(order.is_reduce_only(), reduce_only);
+                    assert_eq!(order.strategy_id().is_external(), !scenario.ends_with("-claimed"));
+                    assert_eq!(order.filled_qty(), Quantity::from(qty));
+                    assert_eq!(order.trade_ids(), vec![&native_facts::trade_id(fee_id, "20261201", trade)?]);
+                    let fee = if reduce_only { 3 * qty } else { 2 * qty };
+                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from(format!("{fee} CNY").as_str())));
+                    let target = order.position_id().unwrap();
+                    assert_eq!(cache.oms_type(&target), Some(OmsType::Hedging));
+                    associations.insert(system, target);
+                }
+                if !open_only { assert_eq!(associations["42"], associations["43"]); }
+                assert_eq!(associations["45"], associations["46"]);
+                assert_ne!(associations["42"], associations["45"]);
+                let long_position = cache.position(&associations["42"]).unwrap();
+                let short_position = cache.position(&associations["45"]).unwrap();
+                assert_eq!(long_position.quantity, Quantity::from(u64::from(long || open_only)));
+                assert_eq!(short_position.quantity, Quantity::from(u64::from(short)));
+                assert_eq!(long_position.entry, OrderSide::Buy);
+                assert_eq!(short_position.entry, OrderSide::Sell);
+                assert_eq!(long_position.events.len(), if open_only { 1 } else { 2 });
+                assert_eq!(short_position.events.len(), 2);
+                if tail || open_only {
+                    assert_ne!(associations["47"], associations["42"]);
+                    let systems: &[&str] = if tail { &["47", "48"] } else { &["47"] };
+                    for system in systems {
+                        let position = cache.position(&associations[*system]).unwrap();
+                        assert_eq!(position.entry, OrderSide::Buy);
+                        assert_eq!(position.quantity, Quantity::from(1));
+                        assert_eq!(position.events.len(), 1);
+                    }
+                    if tail { assert_ne!(associations["47"], associations["48"]); }
+                }
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if scenario.contains("-roundtrip") {
         let oms = fixture_oms(&scenario);
         let multiple = scenario.ends_with("-multiple");
@@ -2035,7 +2124,7 @@ async fn native_live_node_orders() -> Result<()> {
                 else if multiple { "CTP same-batch Hedging close lacks a unique opening order" }
                 else if partial_over || interleaved_over { "CTP same-batch Hedging close exceeds available full remaining quantity" }
                 else if scenario.ends_with("-yesterday") { "CTP same-batch close does not reduce current-day exposure" }
-                else { "CTP same-batch opening must precede every closing fill" };
+                else { "CTP same-batch fills have ambiguous execution order" };
             assert!(format!("{error:#}").contains(reason), "{error:#}");
             assert!(terminal.borrow().is_none());
         } else {
