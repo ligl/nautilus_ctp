@@ -49,13 +49,14 @@ struct ClaimedClose {
 
 /// Verify the existing target Core will select without a venue position ID.
 fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: InstrumentId,
-    strategy: StrategyId, side: OrderSide, executed: UnixNanos) -> Result<ClaimedClose> {
+    strategy: StrategyId, side: OrderSide, executed: UnixNanos, indexed: Option<PositionId>) -> Result<ClaimedClose> {
     ensure!(!strategy.is_external(), "CTP external close requires a known strategy claim");
     let oms = cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging);
     ensure!(matches!(oms, OmsType::Hedging | OmsType::Netting), "CTP external close requires a known Core OMS");
     let positions = cache.positions_open_refs(None, Some(&instrument), Some(&strategy), None, None);
     let positions: Vec<_> = positions.into_iter().filter(|position| oms == OmsType::Netting
-        || (position.account_id == account && position.is_opposite_side(side))).collect();
+        || (position.account_id == account && position.is_opposite_side(side)
+            && indexed.is_none_or(|id| id == position.id))).collect();
     ensure!(positions.len() == 1, "CTP external close lacks a unique open Core position");
     let position = &positions[0];
     ensure!(position.account_id == account && position.is_opposite_side(side)
@@ -72,8 +73,8 @@ fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: Instrum
 fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: ReportContext<'_>,
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
     orders: &[OrderStatusReport],
-    claims: HashMap<(InstrumentId, StrategyId, OrderSide), ClaimedClose>) -> Result<()> {
-    for ((id, strategy, side), ClaimedClose { position_id, oms, capacity }) in claims {
+    claims: HashMap<(InstrumentId, StrategyId, OrderSide, PositionId), ClaimedClose>) -> Result<()> {
+    for ((id, strategy, side, position_id), ClaimedClose { oms, capacity, .. }) in claims {
         let definition = contract(cache, id)?;
         let mut total = Decimal::ZERO;
         let mut seen = HashSet::new();
@@ -118,15 +119,21 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
             let offset = row.offset.context("Missing CTP claimed trade offset")?;
             if oms == OmsType::Hedging {
                 let indexed = owner.as_ref().and_then(|order| cache.position_id(&order.client_order_id()).copied());
-                if offset == Offset::Open && indexed != Some(position_id) {
-                    continue;
-                }
-                ensure!(indexed.is_none_or(|id| id == position_id)
-                    && owner.as_ref().is_none_or(|order| order.position_id().is_none_or(|id| id == position_id)),
-                    "CTP external close position identity conflicts with Core claim");
                 if let Some(order) = &owner {
                     ensure!(cache.hedging_flip_position_ids(order.client_order_id())?.is_none(),
                         "CTP external close has a prior Hedging flip");
+                    ensure!(indexed.zip(order.position_id()).is_none_or(|(a, b)| a == b),
+                        "CTP external close position identity conflicts with Core claim");
+                }
+                if indexed.is_some_and(|id| id != position_id)
+                    || (offset == Offset::Open && indexed.is_none()) {
+                    continue;
+                }
+                if indexed.is_none() {
+                    let fallback = claimed_close_capacity(cache, account, id, strategy, side, trade.at, None)?;
+                    ensure!(fallback.position_id == position_id
+                        && owner.as_ref().is_none_or(|order| order.position_id().is_none_or(|id| id == position_id)),
+                        "CTP external close position identity conflicts with Core claim");
                 }
                 ensure!(trade.at >= cache.position_ref(&position_id).context("Missing claimed Core position")?.ts_opened,
                     "CTP external close trade precedes claimed Core position");
@@ -239,6 +246,7 @@ pub(in crate::execution) fn independent_fill_reports(
         let strategy;
         let external_close;
         let mut linked_position = None;
+        let mut indexed_position = None;
         if let Some(owner) = client_order {
             let order = cache
                 .order(&owner)
@@ -284,6 +292,7 @@ pub(in crate::execution) fn independent_fill_reports(
                 ensure!(indexed.zip(actual).is_none_or(|(a, b)| a == b),
                     "CTP external close position identity conflicts with Core claim");
                 linked_position = indexed.or(actual);
+                indexed_position = indexed;
             }
             let quantity = new_qty.entry(venue).or_default();
             *quantity = quantity
@@ -328,10 +337,10 @@ pub(in crate::execution) fn independent_fill_reports(
         }
         if offset != Offset::Open && external_close {
             let owner = strategy.context("CTP external close lacks a Core strategy claim")?;
-            let capacity = claimed_close_capacity(cache, account, id, owner, side, at)?;
+            let capacity = claimed_close_capacity(cache, account, id, owner, side, at, indexed_position)?;
             ensure!(linked_position.is_none_or(|position| position == capacity.position_id),
                 "CTP external close position identity conflicts with Core claim");
-            claimed_capacity.insert((id, owner, side), capacity);
+            claimed_capacity.insert((id, owner, side, capacity.position_id), capacity);
         }
         let commission = if let Some(fee) = witnessed {
             fee

@@ -884,7 +884,8 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-unclaimed")
                 || !std::strcmp(scenario, "e9-external-close-over")
                 || !std::strcmp(scenario, "e9-external-close-hedging")
-                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous");
+                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
+                || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33);
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
@@ -894,7 +895,8 @@ public:
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.PosiDirection = THOST_FTDC_PD_Long;
             row.PositionDate = THOST_FTDC_PSD_History;
-            row.Position = (filled || !std::strcmp(scenario, "e9-external-close-hedging-partial")) && std::strcmp(scenario, "e9-external-close-hedging-ambiguous") ? 0 : 1;
+            row.Position = (filled || !std::strcmp(scenario, "e9-external-close-hedging-partial")) && std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
+                && std::strcmp(scenario, "e9-external-close-hedging-indexed") ? 0 : 1;
             if (!std::strcmp(scenario, "e9-external-close-cancel") && !canceled_) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         }
@@ -1062,12 +1064,13 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-unclaimed")
                 || !std::strcmp(scenario, "e9-external-close-over")
                 || !std::strcmp(scenario, "e9-external-close-hedging")
-                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous");
+                || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
+                || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33);
             const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal") || !std::strcmp(scenario, "e9-external-close-hedging-partial");
             active_order_ = private_order_row(canceled, filled, "102", "     43");
             active_order_.SessionID = -43;
             active_order_.Direction = THOST_FTDC_D_Sell;
-            if (!std::strcmp(scenario, "e9-external-close-over")) {
+            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over")) {
                 active_order_.VolumeTotalOriginal = 2;
                 active_order_.VolumeTraded = 2;
             }
@@ -1080,6 +1083,12 @@ public:
             std::strcpy(active_order_.ExchangeID, fee_market());
             std::strcpy(active_order_.InstrumentID, fee_symbol());
             spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both")) {
+                auto second = active_order_;
+                std::strcpy(second.OrderRef, "103");
+                std::strcpy(second.OrderSysID, "     45");
+                spi_->OnRspQryOrder(&second, nullptr, id, false);
+            }
         }
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && std::strcmp(scenario, "e8-release-recovery") == 0) {
@@ -1484,8 +1493,14 @@ public:
             std::strcpy(row.InstrumentID, fee_symbol());
             row.Direction = THOST_FTDC_D_Sell;
             row.OffsetFlag = generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseYesterday;
-            if (!std::strcmp(scenario, "e9-external-close-over")) row.Volume = 2;
+            if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over")) row.Volume = 2;
             spi_->OnRspQryTrade(&row, nullptr, id, false);
+            if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both")) {
+                std::strcpy(row.OrderRef, "103");
+                std::strcpy(row.OrderSysID, "     45");
+                std::strcpy(row.TradeID, "78");
+                spi_->OnRspQryTrade(&row, nullptr, id, false);
+            }
         }
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && std::strcmp(scenario, "e7-netting-gross-fill") == 0) {

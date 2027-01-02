@@ -469,9 +469,9 @@ def main():
             }
             for market, symbol in markets:
                 if args.external_hedging_close:
-                    cases = ("e9-external-close-hedging",)
+                    cases = ("e9-external-close-hedging", "e9-external-close-hedging-indexed")
                     if market == "SHFE":
-                        cases += ("e9-external-close-hedging-ambiguous", "e9-external-close-hedging-partial")
+                        cases += ("e9-external-close-hedging-ambiguous", "e9-external-close-hedging-partial", "e9-external-close-hedging-indexed-both", "e9-external-close-hedging-indexed-over")
                 elif args.external_close:
                     cases = ("e9-external-close-cancel", "e9-external-close-filled")
                     if market == "SHFE":

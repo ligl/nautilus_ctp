@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：Hedging 多仓位的已索引外部平仓恢复
+
+基线 `3b9bcff59696e7553cc0b3c03ff1eddf7f67baa1`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按锁定 Core cached_fill_position_id 优先使用真实订单仓位索引；仍校验账户、策略、合约、仓位方向、OMS、执行时间与已保留订单关联。每个实际目标独立核对当日未应用平仓，已有索引的其它目标不会消耗其容量；无索引竞争减仓仍须符合 Core 唯一回退。FillReport 不填造 venue_position_id。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --external-hedging-close` | 15 PASS、EXIT_0。原有八例、六市场各一例精确索引而另一同方向仓位保留、SHFE 两笔成交分别进入两个已索引仓位。 |
+| SHFE 精确索引超量独立补测 | 1 PASS、EXIT_0。账户同方向总量足够，但目标仅一手而实际成交两手，拒绝并保留两个原仓位。此例已纳入回归驱动。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+全部原厂头文件隔离用例核对无报撤，实际成交归属、数量、费用及未受影响仓位经 Core 验证。无索引的多目标歧义、超量及未认领经济成交仍 BLOCKED。Hedging 双向汇总启动比较仍有独立的 Core 契约限制。Rust 使用 `RUSTFLAGS=-D warnings`；本批未重复根全量回归，未连接真实或模拟交易前置，生产发送保持 BLOCKED。
+
 ## 2027-01-02：已认领 Hedging 外部平仓成交的唯一目标恢复
 
 基线 `b2bc6a1c903b2480cb55a593716bf8fd00cf9e52`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 与官方 CTP 6.7.13。锁定 Core 优先使用订单缓存仓位索引；对无索引 ReduceOnly 订单，按账户、策略、合约及反向开放仓位唯一性和整笔剩余量选择目标。Adapter 验证已有目标的作用域、OMS、实际执行时间及订单关系，并按完整当日原生成交计算未入账覆盖。无索引委托使用 Core 剩余量或经原生委托/成交一致性验证的原始数量；覆盖中所有无索引委托的剩余量与有索引委托的真实未入账量之和不超过该仓位，以免应用次序改变归属。使用标准 FillReport，venue_position_id 仍为空。
