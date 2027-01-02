@@ -102,6 +102,7 @@ cargo test --locked --offline --features md-store,high-precision --lib
 | --- | --- |
 | `CtpDataClientConfig` / `CtpDataClientFactory` | 实时行情 |
 | `CtpExecutionClientConfig` / `CtpExecutionClientFactory` | 只读 Trader |
+| `CtpDataClientSettings` / `CtpExecutionClientSettings` | Serde 部署配置与原生 Config 构造 |
 | `CtpInstrumentProvider` | 合约定义 |
 | `TradingCalendar` | 业务交易日与交易时段 |
 | `CtpReplayDataClient` / `CtpReplayDriver` | 历史快照回放 |
@@ -123,6 +124,72 @@ let builder = builder.add_data_client_with_routing(
 `CtpExecutionClientConfig` 包含 Trader 配置、显式命令交易所路由、Nautilus AccountId、investor / native funds account、费率范围及可选资金观测周期。`account_refresh_interval=None` 保留活动触发，`Some(Duration)` 合并周期查询；显式 QueryAccount 独立，不保证严格实时，也不消除正在执行的原生查询阻塞。
 
 **宿主配置：** CTP-only LiveNode 保留 `reconciliation: true`，设置 `generate_missing_orders: false`、`filter_position_reports: false`、`reconciliation_lookback_mins: None`、`submission_recovery_policy: RetainUnresolved`；定期 open check 使用 `open_check_lookback_mins: None`。`reconciliation_instrument_ids` 可限制启动对账范围，空范围使用全账户。宿主全局策略由调用方确定；Hosted 模式设置有限的 `timeout_reconciliation`，不要假设 stop 能立即取消启动报告等待。参见 [宿主配置依据](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。
+
+### Serde 部署配置
+
+应用宿主无需自行转换 CTP 字段。使用 `nautilus_ctp::config::{CtpDataClientSettings, CtpExecutionClientSettings}` 分别解析行情、执行配置，再调用 `resolve(base_dir)` 得到现有 factory 接受的原生 `CtpDataClientConfig` / `CtpExecutionClientConfig`。程序化构造原生 Config 的接口不变。文件层支持 Serde 的 Serialize / Deserialize（例如 TOML 读取、JSON 双向转换），严格拒绝未知字段；不为已解析凭据或运行时交易日历提供序列化接口。
+
+行情设置示意（地址和环境变量名仅为占位，不是可用交易连接）：
+
+```toml
+instrument_ids = ["rb2701-XSGE.CTP"]
+connect_timeout = { secs = 5, nanos = 0 }
+market_data_mode = "live"
+calendar = "config/calendar"
+
+[front]
+library = "sdk/libthostmduserapi_se.so"
+addresses = ["tcp://127.0.0.1:1"]
+production_mode = false
+
+[credentials]
+broker_id_env = "CTP_BROKER_ID"
+user_id_env = "CTP_USER_ID"
+password_env = "CTP_PASSWORD"
+```
+
+执行设置示意（账户身份必须逐一明确，不推定登录 UserID 等于真实资金账户）：
+
+```toml
+exchanges = ["SHFE", "DCE"]
+account_id = "CTP-001"
+investor_id = "example-investor"
+native_account_id = "example-funds"
+connect_timeout = { secs = 10, nanos = 0 }
+rate_instruments = ["rb2701-XSGE.CTP"]
+
+[trader.front]
+library = "sdk/libthosttraderapi_se.so"
+addresses = ["tcp://127.0.0.1:2"]
+production_mode = false
+
+[trader.credentials]
+broker_id_env = "CTP_BROKER_ID"
+user_id_env = "CTP_USER_ID"
+password_env = "CTP_PASSWORD"
+
+[trader.authentication]
+app_id_env = "CTP_APP_ID"
+auth_code_env = "CTP_AUTH_CODE"
+```
+
+行情可选 `instrument_query` 使用与上述 `trader` 相同的嵌套结构；省略整个 `credentials` 表或其中单个引用字段时，默认使用本项目既有的 `CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD` 环境变量名，独立账户可覆盖任一名称。无认证时省略整个 `authentication` 表；显式提供空的认证表则采用 `CTP_APP_ID` 与 `CTP_AUTH_CODE`，不因环境中碰巧存在认证变量而自动启用。未配置 `market_data_mode` 使用原生枚举的 Live 默认值；`historical_test` 仍仅用于已验证的诊断前置。超时采用原生 Duration 的 `secs` / `nanos`；执行设置中省略 `rate_instruments` 不预取，`account_refresh_interval` 省略保持活动触发，`close_priority` 省略保留原有唯一桶准入语义，可选 `today_only`、`yesterday_only`、`today_first`、`yesterday_first`。这些设置不改变公开执行的只读边界。
+
+```rust
+use nautilus_ctp::config::CtpDataClientSettings;
+
+let settings: CtpDataClientSettings = toml::from_str(&config_text)?;
+let data_config = settings.resolve(config_dir)?;
+// 使用前文的原生 factory / routing 装配。
+```
+
+`config_dir` 为宿主选定的部署配置目录，SDK 文件和交易日历的相对路径都以它为基准，绝对路径保留。日历仍通过 `TradingCalendar::load` 读取原有年度文件，不嵌入编译后的日历。凭据表只保存环境变量名；`resolve` 阶段读取完整身份与认证字段，未设置、空值或非 Unicode 值明确失败，不回退到其他凭据。实际变量值由私有进程环境/部署秘密设施注入，不写 TOML/JSON 或日志；执行设置仍包含账户绑定身份，配置也应保存为私有文件而非公开日志，宿主不得将包含原文片段的 TOML 解析错误原样写入公开诊断。解析/转换及原生工厂构造均不连接柜台，`resolve` 成功不代表 SDK 加载、账户认证或启动对账通过。
+
+仅验证配置编解码、日历和工厂离线构造可使用：
+
+```bash
+cargo test --locked --offline --lib config::settings::tests
+```
 
 ### 只读 LiveNode 示例
 

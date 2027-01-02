@@ -4,9 +4,11 @@ use std::{fmt, str::FromStr};
 
 use anyhow::{Result, ensure};
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
+use serde::{Deserialize, Serialize};
 
 /// Exchanges connected through the domestic CTP futures API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum CtpExchange {
     Shfe,
     Ine,

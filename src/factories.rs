@@ -27,7 +27,8 @@ impl CtpDataClientFactory {
     pub fn with_history_source(source: Arc<dyn BarHistorySource>) -> CtpDataClientOptions {
         CtpDataClientOptions {
             history: Some(source),
-            ..Default::default()
+            #[cfg(feature = "md-store")]
+            recording: false,
         }
     }
 

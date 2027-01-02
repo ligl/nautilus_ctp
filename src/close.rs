@@ -184,7 +184,8 @@ impl CustomDataTrait for CloseAvailability {
 }
 
 /// The caller must choose a policy explicitly; there is no default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClosePriority {
     TodayOnly,
     YesterdayOnly,

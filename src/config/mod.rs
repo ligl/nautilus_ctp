@@ -1,5 +1,12 @@
 //! Configuration for the CTP data and execution clients.
 
+mod settings;
+
+pub use settings::{
+    CtpAuthenticationSettings, CtpCredentialsSettings, CtpDataClientSettings,
+    CtpExecutionClientSettings, CtpTraderSettings,
+};
+
 use std::{any::Any, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
@@ -8,6 +15,7 @@ use nautilus_model::{
     data::BarType,
     identifiers::{AccountId, InstrumentId},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{calendar::TradingCalendar, close::ClosePriority};
 
@@ -15,7 +23,8 @@ pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
 
 /// Ordered endpoints of one logical CTP service. MD supports failover; TD currently requires one endpoint.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CtpFrontConfig {
     pub library: PathBuf,
     pub addresses: Vec<String>,
@@ -63,7 +72,8 @@ pub struct CtpTraderConfig {
 
 /// Native source clock contract, independent of the SDK production mode.
 /// Both modes use the same ordered snapshot projections and original timestamps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CtpMarketDataMode {
     /// Native source intended for realtime use; permits live Bar subscriptions.
     #[default]

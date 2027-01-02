@@ -2,6 +2,19 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：原生客户端 Serde 部署配置
+
+基线 `ea8962b2c141f4cdf9ea32b904c5bc6037fc1250`，锁定 Nautilus 0.72.0 / 02c03cc、ctp2rs c116be68、Rust 1.101.0，Cargo.lock 未变。新增 Adapter 文件层 Settings，保留原生 Config 和工厂不变；默认凭据环境变量名复用既有 CTP_* 约定，支持覆盖，不序列化真实凭据。实际交易日历仍由文件目录编译。另修复原有无 md-store feature 时 factory 的无效果 struct update 告警，行为等价。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| 默认无存储、默认 md-store、高精 md-store：完整 Adapter 源码与新增测试体 metadata Clippy `-D warnings` | 3 PASS，未抑制告警 |
+| 默认无存储：实际 Adapter 完整源码独立编译、链接并运行六个新增配置测试体的全部断言 | 6 PASS，包含 TOML/JSON 往返、真实文件日历、未知字段和枚举拒绝、凭据默认/覆盖/缺失/空值、保密、MD 与 Trader 两个真实 factory 离线构造；不存在的 SDK 路径未被加载，两客户端均未连接 |
+| 额外公开 `resolve` 独立进程合成默认环境变量 | 1 PASS，未修改宿主真实环境、未连接柜台 |
+| 新配置模块 rustfmt 与 Git diff check | PASS |
+
+云端为避免与 Capitus 发行构建重复编译依赖，本批使用其已构建的同 revision 实际 Nautilus/CTP SDK 依赖产物；共有 23 个直接依赖的版本、来源、校验和一致，传递依赖及 feature 组合不完全等同 Adapter 独立 lock 解析。验证时在独立临时源码副本仅将新增测试体改为可执行入口，保留原始断言及真实工厂，未替换消费者或重写交易逻辑。未运行完整独立 `cargo test --locked`、根全回归或真实 SDK/柜台验收，以上均 DEFERRED；独立锁下复测入口为 `cargo test --locked --offline --lib config::settings::tests`。本批不改变生产只读边界、交易日历规则或任何执行语义。
+
 ## 2027-01-02：Hedging ReduceOnly 省略命令 PositionId
 
 基线 `79737deb0519a4c3c48ce4162507229e1d38720a`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。Active 下已有精确 Core 订单仓位索引的 ReduceOnly 命令允许省略 PositionId，继续校验同账户、策略、合约、方向、原始订单关联及逻辑冻结。无索引的新订单即使当前只有唯一反向仓位仍 BLOCKED：Adapter 获得只读 CacheView，首次成交的 Core 回退无法保证提交至成交、重启期间的目标稳定。Reducing 仍要求明确命令 PositionId。该限制属于 Core 命令归属契约，不能作为 CTP 柜台能力结论。
