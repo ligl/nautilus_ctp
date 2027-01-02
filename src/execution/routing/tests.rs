@@ -694,12 +694,20 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
         let ExecutionEvent::Report(ExecutionReport::Order(_)) = events.try_recv()? else {
             anyhow::bail!("Expected native order report");
         };
-        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
-            anyhow::bail!("Expected held fill");
-        };
         if row.offset == Some(Offset::Close) {
-            assert_eq!(fill.commission, Money::from("13 CNY"));
-            assert_eq!(fill.last_qty, Quantity::from(3));
+            // The worker has no current Core position attribution. Preserve
+            // exactly the same fee and native quantity until a safe query.
+            let live = routes.active.lock().unwrap();
+            let witness = live.as_ref().unwrap().trades.get(&native_facts::trade_id(id, day, "76")?).unwrap();
+            assert_eq!(witness.commission, Some(Money::from("13 CNY")));
+            assert_eq!(witness.native.quantity, 3);
+            assert!(matches!(witness.coverage, TradeCoverage::HeldReport { .. }));
+            assert!(events.try_recv().is_err());
+        } else {
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected held opening fill");
+            };
+            assert_eq!(fill.trade_id, native_facts::trade_id(id, day, "75")?);
         }
         routes.deliver_live(1, day, &emitter, event(row), Some(&rates))?;
         assert!(events.try_recv().is_err());
@@ -707,8 +715,9 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
     {
         let mut active = routes.active.lock().unwrap();
         let live = active.as_mut().unwrap();
-        assert!(live.held.is_empty());
-        assert_eq!(live.held_count, 0);
+        assert_eq!(live.held_count, 1);
+        assert_eq!(live.held.len(), 1);
+        assert_eq!(live.held[&native_facts::order_id(id, day, "43")?], vec![native_facts::trade_id(id, day, "76")?]);
         assert_eq!(live.trades.len(), MAX_TRADE_WITNESSES);
         for tid in filler_ids {
             assert!(live.trades.remove(&tid).is_some());
@@ -740,6 +749,70 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation() 
     extended.push(InvestorRow::trade_for_test(discovered, "test", "investor"));
     routes.validate_repeat_snapshot(1, &orders, &extended, &reports::MassScope::default())?;
     assert!(routes.validate_repeat_snapshot(1, &orders[..1], &trades, &reports::MassScope::default()).is_err());
+    // Core's explicit, current Netting ownership can resolve this deferred
+    // trade via the ordinary independent query, without a venue position ID.
+    {
+        use nautilus_model::{enums::{LiquiditySide, OmsType, OrderType, TimeInForce},
+            events::{OrderAccepted, OrderFilled, OrderSubmitted}, identifiers::{PositionId, StrategyId},
+            orders::OrderAny, position::Position, types::Price};
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let owner = ClientOrderId::from("EXTERNAL-CLOSE");
+        let venue = native_facts::order_id(id, day, "43")?;
+        let mut init = crate::execution::commands::tests::command().order_init;
+        init.instrument_id = id;
+        init.client_order_id = owner;
+        init.order_side = OrderSide::Sell;
+        init.quantity = Quantity::from(3);
+        init.time_in_force = TimeInForce::Day;
+        init.reduce_only = true;
+        init.reconciliation = true;
+        init.tags = None;
+        let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)])?;
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, id, owner, account, UUID4::new(), at, at, None,
+        )))?;
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, id, owner, venue, account, UUID4::new(), at, at, false, None,
+        )))?;
+        cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
+        cache.set_strategy_oms_type(strategy, OmsType::Netting);
+        cache.build_index();
+        let query = |cache: &Cache| reports::independent_fill_reports(
+            std::slice::from_ref(&held_rows[1]), day, at,
+            reports::ReportContext { cache, client: ClientId::from("CTP"), account }, None,
+            Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
+        );
+        assert!(query(&cache).is_err());
+        let position_id = PositionId::new(format!("{id}-{strategy}"));
+        let seed_at = native_facts::event_time("20261130", "09:00:01")?;
+        let seed = OrderFilled::new(trader, strategy, id, ClientOrderId::from("O-POSITION"),
+            native_facts::order_id(id, "20261130", "41")?, account,
+            native_facts::trade_id(id, "20261130", "74")?, OrderSide::Buy, OrderType::Limit,
+            Quantity::from(3), Price::from("3100"), Currency::CNY(), LiquiditySide::NoLiquiditySide,
+            UUID4::new(), seed_at, seed_at, false, Some(position_id), Some(Money::from("6 CNY")), None, None);
+        let position = Position::new(cache.instrument(&id).unwrap(), seed);
+        cache.add_position_without_order(&position, OmsType::Netting)?;
+        // A targeted query must also account for another unapplied close
+        // of the same explicit claim in the full native trade query.
+        cache.register_external_order_claims(strategy, &[id])?;
+        let other = trade("44", "103", "77", CtpOrderSide::Sell, Offset::Close, 1, "09:03:00");
+        let full_rows = [held_rows[1].clone(), InvestorRow::trade_for_test(other, "test", "investor")];
+        let scoped = reports::independent_fill_reports(
+            &full_rows, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account },
+            None, Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
+        );
+        assert!(format!("{:#}", scoped.unwrap_err()).contains("close fills exceed claimed Core Netting position"));
+        let reports = query(&cache)?;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(owner));
+        assert_eq!(reports[0].venue_position_id, None);
+        assert_eq!(reports[0].commission, Money::from("13 CNY"));
+        assert_eq!(reports[0].last_qty, Quantity::from(3));
+        assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held_count, 0);
+        routes.deliver_live(1, day, &emitter, event(&closing), Some(&rates))?;
+        assert!(events.try_recv().is_err());
+    }
     // Even earlier opening trades do not certify an allocation for a
     // generic close. No fee, witness, or event may be invented.
     let failed = trade("45", "104", "78", CtpOrderSide::Sell, Offset::Close, 1, "09:04:00");

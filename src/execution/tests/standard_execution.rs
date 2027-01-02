@@ -216,7 +216,7 @@ impl ExecutionClientFactory for FixtureFactory {
             let (open, close) = if fee_mode == "settlement-cents" {
                 (Decimal::new(311, 2), Decimal::new(314, 2))
             } else { (Decimal::from(2), Decimal::from(3)) };
-            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) || scenario.starts_with("e7-netting-gross-") || scenario.starts_with("e8-release-") {
+            let id = if lifecycle_tif(&scenario).is_some() || scenario.starts_with("e5-market-") || working_close_recovery(&scenario) || scenario.starts_with("e7-netting-gross-") || scenario.starts_with("e8-release-") || scenario.starts_with("e9-external-close-") {
                 let symbol = std::env::var("CTP_FIXTURE_FEE_SYMBOL").unwrap_or_else(|_| "rb2701".into());
                 crate::common::enums::future_id(config.exchanges[0], symbol.trim_end_matches(|c: char| c.is_ascii_digit()), 2027, 1)?
             } else { "rb2701-XSGE.CTP".parse()? };
@@ -257,7 +257,7 @@ fn working_close_recovery(scenario: &str) -> bool {
 }
 
 fn fixture_oms(scenario: &str) -> OmsType {
-    if scenario.starts_with("e6-netting") || scenario.starts_with("e7-netting-gross-") { OmsType::Netting } else { OmsType::Hedging }
+    if scenario.starts_with("e6-netting") || scenario.starts_with("e7-netting-gross-") || scenario.starts_with("e9-external-close-") { OmsType::Netting } else { OmsType::Hedging }
 }
 
 fn lifecycle_tif(scenario: &str) -> Option<TimeInForce> {
@@ -437,6 +437,7 @@ impl FixtureStrategy {
 
     fn advance_recovered_close_cancel(&mut self) -> Result<()> {
         let instrument = self.instrument_id;
+        let external = self.scenario == "e9-external-close-cancel";
         let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), instrument);
         let Some(data) = self.cache().custom_data(&data_type) else { return Ok(()) };
         let view = data.data.as_any().downcast_ref::<CloseAvailability>().context("Unexpected recovery availability")?;
@@ -445,14 +446,15 @@ impl FixtureStrategy {
         use crate::close::{CloseCapacity, ClosePosition};
         let (reserved, available) = match row.position {
             ClosePosition::Dated { today, yesterday } => {
-                assert_eq!(today.quantity, Quantity::from(1));
-                assert_eq!(yesterday.quantity, Quantity::from(0));
-                assert_eq!(yesterday.reserved, Quantity::from(0));
-                (today.reserved, today.available()?)
+                let (bucket, other) = if external { (yesterday, today) } else { (today, yesterday) };
+                assert_eq!(bucket.quantity, Quantity::from(1));
+                assert_eq!(other.quantity, Quantity::from(0));
+                assert_eq!(other.reserved, Quantity::from(0));
+                (bucket.reserved, bucket.available()?)
             }
             ClosePosition::Undated { today, yesterday, reserved } => {
-                assert_eq!(today, Quantity::from(1));
-                assert_eq!(yesterday, Quantity::from(0));
+                assert_eq!(today, Quantity::from(u64::from(!external)));
+                assert_eq!(yesterday, Quantity::from(u64::from(external)));
                 let CloseCapacity::Undated { total } = row.capacity()? else { unreachable!() };
                 (reserved, total)
             }
@@ -461,7 +463,12 @@ impl FixtureStrategy {
             assert_eq!(reserved, Quantity::from(1));
             assert_eq!(available, Quantity::from(0));
             self.availability_close_sent = true;
-            self.cancel_order(ClientOrderId::from("O-CLOSE"), None, None)?;
+            let owner = if external {
+                let venue = native_facts::order_id(instrument, "20261201", "43")?;
+                let cache = self.cache();
+                cache.client_order_id(&venue).context("Missing claimed external close")?
+            } else { ClientOrderId::from("O-CLOSE") };
+            self.cancel_order(owner, None, None)?;
         } else if *self.terminal.borrow() == Some(OrderStatus::Canceled) && reserved == Quantity::from(0) {
             assert_eq!(available, Quantity::from(1));
             println!("Strategy observed recovered reservation released exactly once");
@@ -523,6 +530,15 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "e9-external-close-cancel" {
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), self.instrument_id);
+            self.subscribe_data(data_type, None, None);
+            return self.advance_recovered_close_cancel();
+        }
+        if self.scenario.starts_with("e9-external-close-") {
+            self.finish(if self.scenario == "e9-external-close-terminal" { OrderStatus::Canceled } else { OrderStatus::Filled });
+            return Ok(());
+        }
         if self.scenario == "e8-release-recovery" {
             self.terminal.replace(Some(OrderStatus::Denied));
             anyhow::bail!("Strategy started after lossy Core order recovery");
@@ -756,7 +772,7 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-recovered-close-fill" {
             return self.advance_recovered_close_fill();
         }
-        if working_close_recovery(&self.scenario) {
+        if working_close_recovery(&self.scenario) || self.scenario == "e9-external-close-cancel" {
             return self.advance_recovered_close_cancel();
         }
         if matches!(self.scenario.as_str(), "r2-availability" | "r3-physical-refresh") {
@@ -824,6 +840,12 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        if self.scenario == "e9-external-close-cancel" {
+            assert!(event.reconciliation);
+            self.terminal.replace(Some(OrderStatus::Canceled));
+            self.advance_recovered_close_cancel().unwrap();
+            return;
+        }
         if lifecycle_tif(&self.scenario).is_some() {
             assert_eq!(event.client_order_id, ClientOrderId::from("O-CANCEL"));
             let position = *self.opening_position.borrow();
@@ -1245,6 +1267,8 @@ async fn native_live_node_orders() -> Result<()> {
         Some(path)
     } else { None };
     let expected = match scenario.as_str() {
+        "e9-external-close-cancel" | "e9-external-close-terminal" => OrderStatus::Canceled,
+        "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" => OrderStatus::Filled,
         "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
         "e8-release-seed" => OrderStatus::Accepted,
         "e8-release-recovery" => OrderStatus::Accepted,
@@ -1394,6 +1418,51 @@ async fn native_live_node_orders() -> Result<()> {
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
+    if scenario.starts_with("e9-external-close-") {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::{LiquiditySide, OrderType}, events::OrderEventAny,
+            identifiers::StrategyId, orders::{LimitOrder, OrderAny}, position::Position};
+        let instrument: nautilus_model::instruments::InstrumentAny = definition.clone().into();
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("FIXTURE-001");
+        let account = AccountId::from("CTP-TEST");
+        let owner = ClientOrderId::from("O-OPEN");
+        let client = ClientId::from("CTP");
+        let day = "20261130";
+        let at = native_facts::event_time(day, "09:00:00")?;
+        let venue = native_facts::order_id(fee_id, day, "42")?;
+        let position_id = PositionId::new(format!("{fee_id}-{strategy}"));
+        let px = Price::from("3100");
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument.clone())?;
+        cache.set_strategy_oms_type(strategy, OmsType::Netting);
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, fee_id, owner, OrderSide::Buy, Quantity::from(1), px,
+            TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, UUID4::new(), at,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, fee_id, owner, account, UUID4::new(), at, at, None,
+        )))?;
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false, None,
+        )))?;
+        let fill_at = native_facts::event_time(day, "09:00:01")?;
+        let fill = OrderFilled::new(trader, strategy, fee_id, owner, venue, account,
+            native_facts::trade_id(fee_id, day, "75")?, OrderSide::Buy, OrderType::Limit,
+            Quantity::from(1), px, Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
+            fill_at, fill_at, false, Some(position_id), Some(Money::from("2 CNY")), None, None);
+        order.apply(OrderEventAny::Filled(fill.clone()))?;
+        cache.add_order(order, Some(position_id), Some(client), false)?;
+        cache.add_position(&Position::new(&instrument, fill), OmsType::Netting)?;
+        cache.build_index();
+        drop(cache);
+        opening_position.replace(Some(position_id));
+        if !matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-terminal") {
+            node.register_external_order_claims(strategy, &[fee_id])?;
+        }
+    }
     if scenario.starts_with("e7-netting-gross-") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, events::OrderEventAny,
@@ -1811,6 +1880,46 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario.starts_with("e9-external-close-") {
+        let blocked = matches!(scenario.as_str(), "e9-external-close-unclaimed" | "e9-external-close-over");
+        if blocked {
+            let error = run.expect_err("External close fill requires sufficient attributed Core exposure");
+            let reason = if scenario == "e9-external-close-unclaimed" { "CTP external close lacks a Core strategy claim" }
+                else { "CTP external close fills exceed claimed Core Netting position" };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(terminal.borrow().is_none());
+        } else {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(expected));
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let position_id = opening_position.borrow().unwrap();
+            let position = cache.position(&position_id).unwrap();
+            let filled = scenario == "e9-external-close-filled";
+            assert_eq!(position.is_closed(), filled);
+            assert_eq!(position.events.len(), if filled { 2 } else { 1 });
+            let venue = native_facts::order_id(fee_id, "20261201", "43")?;
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if blocked { 1 } else { 2 });
+            if !blocked {
+                let owner = cache.client_order_id(&venue).unwrap();
+                let order = cache.order(owner).unwrap();
+                assert!(order.is_reduce_only() && order.init_event().reconciliation);
+                assert_eq!(order.strategy_id().is_external(), scenario == "e9-external-close-terminal");
+                assert_eq!(order.status(), expected);
+                assert_eq!(order.filled_qty(), Quantity::from(u64::from(filled)));
+                assert_eq!(order.trade_ids().len(), usize::from(filled));
+                if filled {
+                    assert_eq!(order.position_id(), Some(position_id));
+                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from("3 CNY")));
+                }
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if scenario == "e8-release-recovery" {
         let error = run.expect_err("Redis restoration lost the transformed native initialization");
         assert!(format!("{error:#}").contains("CTP release lacks a transformed initialization"), "{error:#}");

@@ -266,12 +266,12 @@ pub(super) fn compose_mass_rows(
                 );
             }
         } else {
-            // Unbound external openings require complete native order terms
-            // and real fills. Never synthesize a close position association.
+            // Status-only external orders have no economic position effect.
+            // The fill consumer separately proves any new close attribution.
             ensure!(
-                !report.reduce_only
-                    && (report.order_status == OrderStatus::Accepted
-                        || (rates.is_some() && !report.filled_qty.is_zero())),
+                (report.filled_qty.is_zero()
+                    && matches!(report.order_status, OrderStatus::Accepted | OrderStatus::Canceled))
+                    || (rates.is_some() && !report.filled_qty.is_zero()),
                 "CTP external economic order recovery is not covered"
             );
         }
@@ -462,7 +462,7 @@ fn netting_report_instruments(cache: &Cache, report: &ExecutionMassStatus, scope
         if order.as_ref().is_some_and(|order| order.trade_ids().contains(&&fill.trade_id)) {
             continue;
         }
-        let known_netting = order.is_some_and(|order| {
+        let known_netting = order.as_ref().is_some_and(|order| {
             let indexed = cache.position_id(&order.client_order_id()).copied();
             let actual = order.position_id();
             !order.strategy_id().is_external()
@@ -471,7 +471,10 @@ fn netting_report_instruments(cache: &Cache, report: &ExecutionMassStatus, scope
                 && indexed.or(actual).is_none_or(|id| {
                     cache.position_ref(&id).is_none() || cache.oms_type(&id) == Some(OmsType::Netting)
                 })
-        });
+        }) || (owner.is_none()
+            && orders.get(&fill.venue_order_id).is_some_and(|row| row.reduce_only)
+            && cache.external_order_claim(&fill.instrument_id)
+                .is_some_and(|strategy| cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging) == OmsType::Netting));
         *netting.entry(fill.instrument_id).or_insert(true) &= known_netting;
     }
     netting.into_iter().filter_map(|(id, known)| known.then_some(id)).collect()

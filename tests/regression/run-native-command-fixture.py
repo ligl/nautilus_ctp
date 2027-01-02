@@ -438,6 +438,8 @@ def main():
                        help="verify Netting directional startup comparison and retained fill recovery")
     modes.add_argument("--emulated-release", action="store_true",
                        help="verify standalone Core-released Market/Limit orders and restart recovery")
+    modes.add_argument("--external-close", action="store_true",
+                       help="verify external close status, cancellation and claimed Netting fill recovery")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.headers)
@@ -455,7 +457,7 @@ def main():
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
                    ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
-        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup or args.emulated_release:
+        if args.six_market_limit or args.market_and_list or args.position_lifecycle or args.netting_gross_startup or args.emulated_release or args.external_close:
             market_cases = {
                 "SHFE": ("e5-list-reject", "e5-list-mixed"),
                 "DCE": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial", "e5-market-fok-empty", "e5-market-ioc-no-quote"),
@@ -464,7 +466,11 @@ def main():
                 "GFEX": ("e5-market-ioc", "e5-market-fok", "e5-market-ioc-partial"),
             }
             for market, symbol in markets:
-                if args.emulated_release:
+                if args.external_close:
+                    cases = ("e9-external-close-cancel", "e9-external-close-filled")
+                    if market == "SHFE":
+                        cases += ("e9-external-close-terminal", "e9-external-close-unclaimed", "e9-external-close-over")
+                elif args.emulated_release:
                     cases = ("e8-release-limit",)
                     if market in ("DCE", "CZCE", "CFFEX", "GFEX"):
                         cases += ("e8-release-market",)
@@ -493,6 +499,8 @@ def main():
                     actions = 0 if single or open_list or no_quote else 1
                     if args.netting_gross_startup:
                         inserts = actions = 0
+                    if args.external_close:
+                        inserts, actions = 0, int(scenario == "e9-external-close-cancel")
                     if args.emulated_release:
                         inserts = 0 if scenario in ("e8-release-halted", "e8-release-protected-denied") else 2 if scenario == "e8-release-close" else 1
                         actions = 0
@@ -513,7 +521,7 @@ def main():
                     assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, (market, scenario)
                     assert result.stdout.count("Fixture Trader received one order action") == actions, (market, scenario)
                     assert result.stdout.count("Fixture Trader released") == 1, (market, scenario)
-                    if recovery:
+                    if recovery or scenario == "e9-external-close-cancel":
                         assert "Strategy observed recovered reservation released exactly once" in result.stdout
             if args.emulated_release:
                 run_persistence(args, env.copy(), Path(directory), "e8-release-recovery")

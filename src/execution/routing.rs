@@ -5,7 +5,7 @@
 //! witnesses, not a second order/position state or Core apply acknowledgement.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
 };
 
@@ -75,7 +75,7 @@ impl ExecutionRoutes {
             .filter(|order| reports::blocks_external_order(cache, order, mass.account_id))
             .map(|order| order.instrument_id()).collect();
         let mut routes = ActiveExecutionRoutes { generation, account: mass.account_id, public_report_scope,
-            unresolved_instruments, definitions: HashMap::new(), core_attributions: HashMap::new(),
+            unresolved_instruments, definitions: HashMap::new(), core_attributions: HashMap::new(), submitted_locally: HashSet::new(),
             native_orders: HashMap::new(), report_order_count: 0, held: HashMap::new(), held_count: 0, trades: HashMap::new(), fault: None };
         // Preallocate existing bounded witness budgets during activation,
         // outside private delivery. The isolated route also binds local orders.
@@ -95,6 +95,9 @@ impl ExecutionRoutes {
                 let context = OrderContext::from(&*order);
                 reports::check_report_terms(&context, report)?;
                 routes.register(report.venue_order_id, context)?;
+                if !order.init_event().reconciliation {
+                    routes.submitted_locally.insert(report.venue_order_id);
+                }
             }
         }
         let reports = mass.order_reports();

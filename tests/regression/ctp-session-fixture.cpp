@@ -878,6 +878,24 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strncmp(scenario, "e9-external-close-", 18) == 0) {
+            const bool filled = !std::strcmp(scenario, "e9-external-close-filled")
+                || !std::strcmp(scenario, "e9-external-close-unclaimed")
+                || !std::strcmp(scenario, "e9-external-close-over");
+            CThostFtdcInvestorPositionField row{};
+            std::strcpy(row.BrokerID, "0000");
+            std::strcpy(row.InvestorID, "investor");
+            std::strcpy(row.ExchangeID, fee_market());
+            std::strcpy(row.InstrumentID, fee_symbol());
+            std::strcpy(row.TradingDay, "20261201");
+            row.HedgeFlag = THOST_FTDC_HF_Speculation;
+            row.PosiDirection = THOST_FTDC_PD_Long;
+            row.PositionDate = THOST_FTDC_PSD_History;
+            row.Position = filled ? 0 : 1;
+            if (!std::strcmp(scenario, "e9-external-close-cancel") && !canceled_) row.ShortFrozen = 1;
+            spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+        }
         if (split_reducing()) {
             for (int bucket = 0; bucket < 2; ++bucket) {
                 CThostFtdcInvestorPositionField row{};
@@ -1036,6 +1054,24 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, fixture_investor_id()) != 0) return -1;
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && std::strncmp(scenario, "e9-external-close-", 18) == 0) {
+            const bool filled = !std::strcmp(scenario, "e9-external-close-filled")
+                || !std::strcmp(scenario, "e9-external-close-unclaimed")
+                || !std::strcmp(scenario, "e9-external-close-over");
+            const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal");
+            active_order_ = private_order_row(canceled, filled, "102", "     43");
+            active_order_.SessionID = -43;
+            active_order_.Direction = THOST_FTDC_D_Sell;
+            if (!std::strcmp(scenario, "e9-external-close-over")) {
+                active_order_.VolumeTotalOriginal = 2;
+                active_order_.VolumeTraded = 2;
+            }
+            active_order_.CombOffsetFlag[0] = generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseYesterday;
+            std::strcpy(active_order_.ExchangeID, fee_market());
+            std::strcpy(active_order_.InstrumentID, fee_symbol());
+            spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+        }
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && std::strcmp(scenario, "e8-release-recovery") == 0) {
             if (!canceled_) active_order_ = private_order_row(false, false, "101", "     42");
@@ -1425,6 +1461,23 @@ public:
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
         if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            scenario && (!std::strcmp(scenario, "e9-external-close-filled")
+                || !std::strcmp(scenario, "e9-external-close-unclaimed")
+                || !std::strcmp(scenario, "e9-external-close-over"))) {
+            if (std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            auto row = private_trade_row();
+            std::strcpy(row.OrderRef, "102");
+            std::strcpy(row.OrderSysID, "     43");
+            std::strcpy(row.TradeID, "76");
+            std::strcpy(row.ExchangeID, fee_market());
+            std::strcpy(row.InstrumentID, fee_symbol());
+            row.Direction = THOST_FTDC_D_Sell;
+            row.OffsetFlag = generic_fee_close() ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseYesterday;
+            if (!std::strcmp(scenario, "e9-external-close-over")) row.Volume = 2;
+            spi_->OnRspQryTrade(&row, nullptr, id, false);
+        }
+        if (const auto* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             scenario && std::strcmp(scenario, "e7-netting-gross-fill") == 0) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
@@ -1728,6 +1781,22 @@ public:
         std::puts("Fixture Trader entered ReqOrderAction");
         std::fflush(stdout);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (scenario && std::strcmp(scenario, "e9-external-close-cancel") == 0) {
+            if (canceled_ || id != request->RequestID || request->OrderActionRef != id ||
+                request->ActionFlag != THOST_FTDC_AF_Delete || request->FrontID != active_order_.FrontID ||
+                request->SessionID != active_order_.SessionID || std::strcmp(request->OrderRef, active_order_.OrderRef) ||
+                std::strcmp(request->OrderSysID, active_order_.OrderSysID) ||
+                std::strcmp(request->ExchangeID, fee_market()) || std::strcmp(request->InstrumentID, fee_symbol()) ||
+                active_order_.OrderStatus != THOST_FTDC_OST_NoTradeQueueing ||
+                std::strcmp(request->BrokerID, "0000") || std::strcmp(request->InvestorID, "investor")) return -98;
+            canceled_ = true;
+            std::puts("Fixture Trader received one order action");
+            active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
+            std::strcpy(active_order_.CancelTime, "09:01:00");
+            spi_->OnRtnOrder(&active_order_);
+            spi_->OnRtnOrder(&active_order_);
+            return 0;
+        }
         if (lifecycle_fixture()) {
             if (close_count_ != 3 || id != request->RequestID || request->OrderActionRef != id ||
                 request->ActionFlag != THOST_FTDC_AF_Delete || request->FrontID != active_order_.FrontID ||

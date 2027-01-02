@@ -280,7 +280,14 @@ impl ExecutionRoutes {
             commission::report_fee(original_fee(venue, trade), live_rates, definition,
                 day, allocation, &fact).with_context(|| commission::UnpricedTrade { instrument, trade })?
         };
-        if native_order.is_none() {
+        // A worker has no current Core logical position view. Retain
+        // external close facts for the standard Cache-backed fill query.
+        let external_close = offset != Offset::Open && recovered.is_none()
+            && !routes.submitted_locally.contains(&venue);
+        if external_close && queried_fee.is_some() && native_order.is_some() {
+            return Ok(()); // A standard query can safely re-report the original fact.
+        }
+        if native_order.is_none() || external_close {
             ensure!(was_held || routes.held_count < MAX_HELD_REPORT_TRADES,
                 "CTP external trade-before-order holding capacity exhausted");
             if !was_held {

@@ -84,6 +84,8 @@ pub(super) struct ActiveExecutionRoutes {
     pub(super) unresolved_instruments: HashSet<InstrumentId>,
     pub(super) definitions: HashMap<CtpExchange, HashMap<String, InstrumentAny>>,
     pub(super) core_attributions: HashMap<VenueOrderId, OrderContext>,
+    // Positive original Core submission provenance for restored orders.
+    pub(super) submitted_locally: HashSet<VenueOrderId>,
     pub(super) native_orders: HashMap<VenueOrderId, NativeOrderWitness>,
     pub(super) report_order_count: usize,
     // One pending index for both delivery paths, in native arrival order.
@@ -146,12 +148,14 @@ impl ExecutionRoutes {
     /// Recheck all existing witnesses under the same lock before committing
     /// any new row: a private callback may have won the race with projection.
     pub(in crate::execution) fn retain_query_commissions<'a>(&self, generation: u64, account: AccountId,
-        facts: impl IntoIterator<Item = (&'a InvestorRow<TradeSnapshot>, &'a FillReport)>) -> Result<()> {
+        facts: impl IntoIterator<Item = (&'a InvestorRow<TradeSnapshot>, &'a FillReport)>,
+        independent_query: bool) -> Result<()> {
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let Some(routes) = active.as_mut() else { return Ok(()); };
         ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
             "CTP fill query route expired or wrong account");
         let mut additions = Vec::new();
+        let mut resolved = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (row, report) in facts {
             let trade = report.trade_id;
@@ -164,6 +168,15 @@ impl ExecutionRoutes {
                 ensure!(prior.native.trade() == row.trade() && prior.venue == venue
                     && prior.commission == Some(report.commission),
                     "CTP queried commission conflicts with retained evidence");
+                if independent_query && matches!(prior.coverage, TradeCoverage::HeldReport { .. })
+                    && row.offset != Some(crate::ctp_api::Offset::Open)
+                    && !routes.submitted_locally.contains(&venue)
+                    && routes.native_orders.contains_key(&venue)
+                {
+                    ensure!(routes.held.get(&venue).is_some_and(|ids| ids.contains(&trade)),
+                        "CTP deferred external close lacks held witness");
+                    resolved.push((venue, trade, report.ts_event));
+                }
             } else if routes.public_report_scope {
                 let canceled_at = routes.native_orders.get(&venue).and_then(|order| order.canceled.map(|(_, at)| at));
                 ensure!(canceled_at.is_none_or(|at| report.ts_event <= at),
@@ -173,6 +186,13 @@ impl ExecutionRoutes {
         }
         ensure!(routes.trades.len().saturating_add(additions.len()) <= MAX_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
+        for (venue, trade, at) in resolved {
+            routes.trades.get_mut(&trade).expect("Validated deferred close").coverage = TradeCoverage::Query;
+            routes.remove_pending(venue, trade);
+            routes.held_count -= 1;
+            let order = routes.native_orders.get_mut(&venue).expect("Validated native selector");
+            order.latest_fill_at = order.latest_fill_at.max(Some(at));
+        }
         for (row, report) in additions {
             routes.trades.insert(report.trade_id, TradeWitness {
                 native: Arc::new(row.clone()), venue: report.venue_order_id, commission: Some(report.commission),

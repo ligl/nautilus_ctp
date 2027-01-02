@@ -1,11 +1,13 @@
 //! Native trade facts and standard fill-report projection.
 
 use anyhow::{Context, Result, ensure};
+use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
+    enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
     events::{OrderEventAny, OrderFilled},
-    identifiers::{AccountId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId, StrategyId, VenueOrderId},
+    instruments::Instrument,
     orders::Order,
     reports::FillReport,
     types::{Currency, Quantity},
@@ -38,7 +40,83 @@ pub(in crate::execution) enum FillScope<'a> {
     },
 }
 
-/// Historical fill facts are independent of current order/position queries.
+/// Core's explicit Netting strategy claim selects its existing logical
+/// position. Native venue position IDs are unavailable and never invented.
+fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: InstrumentId,
+    strategy: StrategyId, side: OrderSide, executed: UnixNanos) -> Result<Decimal> {
+    ensure!(!strategy.is_external()
+        && cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging) == OmsType::Netting,
+        "CTP external close requires a known Netting order claim");
+    let positions = cache.positions_open_refs(None, Some(&instrument), Some(&strategy), None, None);
+    ensure!(positions.len() == 1, "CTP external close lacks a unique open Core position");
+    let position = &positions[0];
+    ensure!(position.account_id == account && position.is_opposite_side(side)
+        && cache.oms_type(&position.id) == Some(OmsType::Netting)
+        && position.id.as_str() == format!("{instrument}-{strategy}")
+        && !position.is_settled() && executed >= position.ts_opened,
+        "CTP external close conflicts with Core Netting position");
+    Ok(position.quantity.as_decimal())
+}
+
+/// The native trade query covers the current day before applying the
+/// caller's order/time filter. Check all unapplied reductions of this claim
+/// so separately requested reports cannot collectively exceed its position.
+fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: ReportContext<'_>,
+    rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
+    claims: HashMap<(InstrumentId, StrategyId, OrderSide), Decimal>) -> Result<()> {
+    for ((id, strategy, side), capacity) in claims {
+        let definition = contract(cache, id)?;
+        let mut total = Decimal::ZERO;
+        let mut seen = HashSet::new();
+        for row in rows {
+            if definition.raw_symbol().as_str() != row.instrument
+                || !matches_native(definition, &row.instrument, &row.exchange)? {
+                continue;
+            }
+            let venue = order_id(id, &row.trading_day, &row.system_id)?;
+            let owner = cache.client_order_id(&venue)
+                .map(|owner| cache.order(owner).context("Missing Core order for claimed close coverage"))
+                .transpose()?;
+            if let Some(order) = &owner {
+                ensure!(order.account_id() == Some(account) && order.instrument_id() == id
+                    && order.venue_order_id() == Some(venue)
+                    && cache.venue_order_id(&order.client_order_id()) == Some(&venue)
+                    && cache.client_id(&order.client_order_id()).is_none_or(|route| *route == client),
+                    "CTP claimed close coverage identity or account mismatch");
+            }
+            let attributed = owner.as_ref().map(|order| order.strategy_id())
+                .or_else(|| cache.external_order_claim(&id));
+            if attributed != Some(strategy) {
+                continue;
+            }
+            ensure!(row.trading_day == day, "CTP claimed close trade outside login day");
+            let trade = validated_trade(row, definition, observed)?;
+            if nautilus_side(row.side.context("Missing CTP claimed trade side")?) != side {
+                continue;
+            }
+            ensure!(seen.insert(trade.id), "CTP duplicate claimed trade identity");
+            if let Some(order) = &owner
+                && order.trade_ids().contains(&&trade.id)
+            {
+                ensure!(order.events_ref().iter().any(|event| matches!(event, OrderEventAny::Filled(fill)
+                    if fill.trade_id == trade.id && fill.venue_order_id == venue && fill.account_id == account
+                        && fill.instrument_id == id && fill.order_side == side
+                        && fill.last_qty.as_decimal() == Decimal::from(row.quantity))),
+                    "CTP claimed close coverage conflicts with booked fill");
+                continue;
+            }
+            ensure!(row.offset.context("Missing CTP claimed trade offset")? != Offset::Open,
+                "CTP claimed close conflicts with unapplied opposing native open");
+            total = total.checked_add(Decimal::from(row.quantity))
+                .context("CTP external close quantity overflow")?;
+        }
+        ensure!(total <= capacity, "CTP external close fills exceed claimed Core Netting position");
+    }
+    Ok(())
+}
+
+/// Historical fill facts retain original evidence. Newly attributed external
+/// closes require a safe current Core position association for application.
 /// An existing fill always wins. Only a trade executed after the bound
 /// observation can be newly estimated. Never infer an order from a trade.
 pub(in crate::execution) fn independent_fill_reports(
@@ -80,6 +158,7 @@ pub(in crate::execution) fn independent_fill_reports(
     let mut native_facts = Vec::new();
     let mut seen = HashSet::new();
     let mut new_qty = HashMap::<VenueOrderId, Decimal>::new();
+    let mut claimed_capacity = HashMap::new();
     for row in rows {
         if let Some(id) = scope
             && !matches_native(contract(cache, id)?, &row.instrument, &row.exchange)?
@@ -113,6 +192,8 @@ pub(in crate::execution) fn independent_fill_reports(
             })
             .transpose()?
             .flatten();
+        let strategy;
+        let external_close;
         if let Some(owner) = client_order {
             let order = cache
                 .order(&owner)
@@ -149,6 +230,18 @@ pub(in crate::execution) fn independent_fill_reports(
                 reports.push(report);
                 continue;
             }
+            strategy = Some(order.strategy_id());
+            external_close = order.init_event().reconciliation;
+            if offset != Offset::Open && external_close {
+                ensure!(order.is_reduce_only(), "CTP external close must retain native reduce-only terms");
+                let indexed = cache.position_id(&owner).copied();
+                let actual = order.position_id();
+                ensure!(indexed.zip(actual).is_none_or(|(a, b)| a == b)
+                    && indexed.or(actual).is_none_or(|id| cache.position_ref(&id).is_some_and(|position|
+                        position.strategy_id == order.strategy_id() && position.instrument_id == order.instrument_id()
+                        && position.account_id == account && id.as_str() == format!("{}-{}", order.instrument_id(), order.strategy_id()))),
+                    "CTP external close position identity conflicts with Core claim");
+            }
             let quantity = new_qty.entry(venue).or_default();
             *quantity = quantity
                 .checked_add(Decimal::from(row.quantity))
@@ -184,9 +277,16 @@ pub(in crate::execution) fn independent_fill_reports(
             }
         } else {
             ensure!(
-                matches!(selection, FillScope::ValidatedMass { .. }) && offset == Offset::Open,
+                matches!(selection, FillScope::ValidatedMass { .. }),
                 "CTP fill report requires proven native order terms"
             );
+            strategy = cache.external_order_claim(&id);
+            external_close = true;
+        }
+        if offset != Offset::Open && external_close {
+            let owner = strategy.context("CTP external close lacks a Core strategy claim")?;
+            let capacity = claimed_close_capacity(cache, account, id, owner, side, at)?;
+            claimed_capacity.insert((id, owner, side), capacity);
         }
         let commission = if let Some(fee) = witnessed {
             fee
@@ -224,6 +324,7 @@ pub(in crate::execution) fn independent_fill_reports(
             None,
         ));
     }
+    ensure_claimed_close_coverage(ReportContext { cache, client, account }, rows, day, observed, claimed_capacity)?;
     if let Some(missing) = canceled_fill_deltas {
         ensure!(
             missing
@@ -243,6 +344,7 @@ pub(in crate::execution) fn independent_fill_reports(
             generation,
             account,
             native_facts.into_iter().zip(&reports),
+            independent_query,
         )?;
     }
     reports.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));

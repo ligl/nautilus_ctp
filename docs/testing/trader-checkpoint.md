@@ -2,6 +2,24 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：六市场外部平仓委托与已认领 Netting 成交恢复
+
+基线 `45dedaef36da1f45ad20e07b2bc4db75f3b6f01f`，锁定 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0 及官方 CTP 6.7.13。允许已验证真实身份及条款的未成交外部平仓活动/已撤委托进入标准 Core 状态报告；由标准 external_order_claim 认领，使用真实选择器撤单，物理库存按原生查询验证冻结释放。真实未入账外部平仓成交仅在 Core 有可验证的 Netting 逻辑目标及完整当日查询覆盖时使用标准成交报告。逐笔真实成交与费用证据保留，无合成经济事件、原生报单重发、虚构仓位身份或 Core 修改。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --external-close` 首轮六所矩阵 | 14 PASS、EXIT_0，六市场各有已认领活动平仓单撤销/冻结释放及已认领真实成交恢复；SHFE 额外无成交终态、未认领成交拒绝 |
+| 后续原生补测 | 3 PASS、EXIT_0：SHFE 无认领的零成交已撤状态、超量成交拒绝、GFEX 已认领成交恢复 |
+| 完整当日成交量及身份边界后的原生补测 | 7 PASS、EXIT_0：六市场已认领真实成交，以及 SHFE 超量拒绝 |
+| 默认 `cargo test --locked --offline --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 111 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+| 既有 `--working-recovery` | 7 PASS、EXIT_0 |
+
+实际隔离用例中，平仓工作单由 Core 物化并认领，六所各一次原生撤单及恰好一次冻结释放；已认领成交按真实 TradeId、确认的费用及 Netting 仓位一次入账。所有恢复均验证原生报单次数为零。真实私有外部平仓成交在工作线程缺少当前逻辑仓位证据时保留原生行及首次费用，独立成交查询使用当前 Cache 验证归属并返回标准 FillReport；测试保留原有首费、重复、见证容量、部分范围查询和缺失覆盖断言，增加未归属拒绝、确立归属后查询、同一认领的跨查询累计量限制。该私有路径取得 Rust 单测证据，实际 LiveNode 周期查询的完整链路和目标柜台实证仍 DEFERRED。Hedging 唯一反向仓位的标准回退尚须专项验证；无法确认逻辑归属或超可平的外部成交保持 BLOCKED。
+
+Rust 均使用 `RUSTFLAGS=-D warnings`。本批未重复根全量回归、未连接真实或模拟柜台，生产发送继续 BLOCKED。详见[当前运行契约](../architecture/ctp-refactoring-implementation.md)。
+
 ## 2027-01-02：Core 本地仿真订单释放与 Redis 恢复限制
 
 基线 `0c6923a38f27aca41700dfa02a0564c9767d127e`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。Adapter 按标准 Core 原始初始化、转换为 native Market/Limit 的第二初始化及紧随的 OrderReleased 校验实际原生指令，保留原有开平、身份、价格、数量、标签与风控。未释放订单、错误转换历史及未证原生类型保持拒绝；不增加原生条件或联动指令支持。
