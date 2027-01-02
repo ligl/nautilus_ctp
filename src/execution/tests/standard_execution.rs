@@ -1268,7 +1268,7 @@ async fn native_live_node_orders() -> Result<()> {
     } else { None };
     let expected = match scenario.as_str() {
         "e9-external-close-cancel" | "e9-external-close-terminal" => OrderStatus::Canceled,
-        scenario if scenario.contains("-roundtrip") => OrderStatus::Filled,
+        scenario if scenario.contains("-roundtrip") || scenario.contains("-joint") => OrderStatus::Filled,
         scenario if scenario.starts_with("e9-external-close-hedging-unclaimed") || scenario.starts_with("e9-external-close-netting-unclaimed") => OrderStatus::Filled,
         "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed" | "e9-external-close-hedging-indexed-both" | "e9-external-close-hedging-indexed-over" => OrderStatus::Filled,
         "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
@@ -1440,8 +1440,9 @@ async fn native_live_node_orders() -> Result<()> {
         let account = if unclaimed && scenario.ends_with("-other") { AccountId::from("CTP-OTHER") } else { AccountId::from("CTP-TEST") };
         let owner = ClientOrderId::from("O-OPEN");
         let client = ClientId::from("CTP");
-        let day = "20261130";
-        let at = native_facts::event_time(day, "09:00:00")?;
+        let joint = scenario.contains("-joint");
+        let day = if joint && !scenario.ends_with("-mixed") { "20261201" } else { "20261130" };
+        let at = native_facts::event_time(day, if joint { "08:59:00" } else { "09:00:00" })?;
         let venue = native_facts::order_id(fee_id, day, "42")?;
         let oms = fixture_oms(&scenario);
         let position_id = if oms == OmsType::Netting && unclaimed && !scenario.ends_with("-legacy") {
@@ -1467,11 +1468,11 @@ async fn native_live_node_orders() -> Result<()> {
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, false, None,
         )))?;
-        let fill_at = native_facts::event_time(day, "09:00:01")?;
+        let fill_at = native_facts::event_time(day, if scenario.ends_with("-joint-history") { "09:00:03" } else if joint { "08:59:01" } else { "09:00:01" })?;
         let fill = OrderFilled::new(trader, strategy, fee_id, owner, venue, account,
             native_facts::trade_id(fee_id, day, "75")?, OrderSide::Buy, OrderType::Limit,
             Quantity::from(1), px, Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
-            fill_at, fill_at, false, Some(position_id), Some(Money::from("2 CNY")), None, None);
+            fill_at, fill_at, joint, Some(position_id), Some(Money::from("2 CNY")), None, None);
         order.apply(OrderEventAny::Filled(fill.clone()))?;
         cache.add_order(order, Some(position_id), Some(client), false)?;
         cache.add_position(&Position::new(&instrument, fill.clone()), oms)?;
@@ -1519,6 +1520,35 @@ async fn native_live_node_orders() -> Result<()> {
                     trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, true, None,
                 )))?;
                 cache.add_order(order, Some(target), Some(client), false)?;
+            }
+        }
+        if joint && oms == OmsType::Hedging {
+            let competing = scenario.contains("-competitor");
+            if !competing || scenario.ends_with("-indexed") {
+                let (name, system, side, quantity, reduce_only) = if competing {
+                    ("O-JOINT-CLOSE", "43", OrderSide::Sell, 1, true)
+                } else {
+                    ("O-JOINT-ADD", "45", OrderSide::Buy, if scenario.contains("-partial") { 2 } else { 1 }, false)
+                };
+                let owner = ClientOrderId::from(name);
+                let at = native_facts::event_time("20261201", "09:00:00")?;
+                let venue = native_facts::order_id(fee_id, "20261201", system)?;
+                let order = OrderAny::Limit(LimitOrder::new(
+                    trader, strategy, fee_id, owner, side, Quantity::from(quantity),
+                    if scenario.ends_with("-prices") { Price::from("3120") } else { px },
+                    TimeInForce::Day, None, false, reduce_only, false, None, None, None, None, None,
+                    None, None, None, None, None, None, UUID4::new(), at,
+                ));
+                let mut init = order.init_event().clone();
+                init.reconciliation = reduce_only;
+                let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)])?;
+                order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    trader, strategy, fee_id, owner, account, UUID4::new(), at, at, None,
+                )))?;
+                order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    trader, strategy, fee_id, owner, venue, account, UUID4::new(), at, at, reduce_only, None,
+                )))?;
+                cache.add_order(order, Some(position_id), Some(client), false)?;
             }
         }
         cache.build_index();
@@ -2036,6 +2066,79 @@ async fn native_live_node_orders() -> Result<()> {
                     assert_eq!(associations["42"] == associations["45"], oms == OmsType::Netting);
                 } else if multiple || multi_close {
                     assert_eq!(associations["42"], associations["45"]);
+                }
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
+    if scenario.contains("-joint") {
+        let competitor = scenario.contains("-competitor");
+        let indexed = scenario.ends_with("-indexed");
+        let mixed = scenario.ends_with("-mixed");
+        let partial = scenario.contains("-partial");
+        let blocked = (competitor && !indexed) || scenario.ends_with("-reverse") || scenario.ends_with("-tie")
+            || scenario.ends_with("-history") || scenario.ends_with("-yesterday") || scenario.ends_with("-over");
+        if blocked {
+            let error = run.expect_err("Unproven joint recovery must fail startup");
+            let reason = if competitor { "CTP same-batch Hedging close has competing opening exposure" }
+                else if scenario.ends_with("-history") { "CTP same-batch addition is not after retained Core position history" }
+                else if scenario.ends_with("-tie") { "CTP same-batch addition and reduction have ambiguous execution order" }
+                else if scenario.ends_with("-yesterday") { "CTP same-batch addition cannot cover a non-current-day close" }
+                else { "CTP same-batch close exceeds prior opening exposure" };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(terminal.borrow().is_none());
+        } else {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let position_id = opening_position.borrow().unwrap();
+            let position = cache.position(&position_id).unwrap();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            let positions = cache.positions_refs(None, None, None, None, None);
+            if blocked {
+                assert_eq!(position.quantity, Quantity::from(1));
+                assert_eq!(position.events.len(), 1);
+                assert_eq!(positions.len(), 1);
+                assert_eq!(orders.len(), if fixture_oms(&scenario) == OmsType::Hedging && !competitor { 2 } else { 1 });
+                if orders.len() == 2 {
+                    assert_eq!(cache.order(&ClientOrderId::from("O-JOINT-ADD")).unwrap().status(), OrderStatus::Accepted);
+                }
+            } else {
+                assert!(position.is_closed());
+                assert_eq!(positions.len(), if competitor { 2 } else { 1 });
+                assert_eq!(orders.len(), if mixed { 4 } else { 3 });
+                assert_eq!(position.events.len(), if competitor { 2 } else if mixed { 4 } else { 3 });
+                if scenario.ends_with("-prices") {
+                    assert_eq!(position.avg_px_open, Decimal::from(3110));
+                    assert_eq!(position.avg_px_close, Some(Decimal::from(3130)));
+                    let pnl = Decimal::from(40) * position.multiplier.as_decimal() - Decimal::from(10);
+                    assert_eq!(position.realized_pnl, Some(Money::from_decimal_exact(pnl, Currency::CNY())?));
+                }
+                let mut expected = vec![("45", "78", OrderSide::Buy, 1, if partial { OrderStatus::Canceled } else { OrderStatus::Filled }),
+                    ("43", "76", OrderSide::Sell, if mixed || competitor { 1 } else { 2 }, OrderStatus::Filled)];
+                if mixed { expected.push(("46", "79", OrderSide::Sell, 1, OrderStatus::Filled)); }
+                for (system, trade, side, qty, status) in expected {
+                    let venue = native_facts::order_id(fee_id, "20261201", system)?;
+                    let order = cache.order(cache.client_order_id(&venue).unwrap()).unwrap();
+                    assert_eq!(order.status(), status);
+                    assert_eq!(order.order_side(), side);
+                    assert_eq!(order.strategy_id(), position.strategy_id);
+                    let target = order.position_id().unwrap();
+                    if competitor && side == OrderSide::Buy {
+                        assert_ne!(target, position_id);
+                        assert_eq!(cache.position(&target).unwrap().quantity, Quantity::from(1));
+                    } else {
+                        assert_eq!(target, position_id);
+                    }
+                    assert_eq!(order.filled_qty(), Quantity::from(qty));
+                    assert_eq!(order.trade_ids(), vec![&native_facts::trade_id(fee_id, "20261201", trade)?]);
+                    let fee = if side == OrderSide::Buy { 2 * qty } else { 3 * qty };
+                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from(format!("{fee} CNY").as_str())));
                 }
             }
         }

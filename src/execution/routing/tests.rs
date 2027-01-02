@@ -808,6 +808,15 @@ fn held_report_preserves_original_fee_and_never_infers_mixed_close_allocation(#[
             None, Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
         );
         assert!(format!("{:#}", scoped.unwrap_err()).contains("close fills exceed claimed Core Netting position"));
+        // A granular query cannot credit an opening trade that Core has not applied.
+        let addition = trade("46", "105", "79", CtpOrderSide::Buy, Offset::Open, 1, "09:01:00");
+        let mut with_addition = full_rows.to_vec();
+        with_addition.push(InvestorRow::trade_for_test(addition, "test", "investor"));
+        let scoped = reports::independent_fill_reports(
+            &with_addition, day, at, reports::ReportContext { cache: &cache, client: ClientId::from("CTP"), account },
+            None, Some((&routes, 1)), reports::FillScope::Query { instrument: Some(id), venue: Some(venue), window: None },
+        );
+        assert!(format!("{:#}", scoped.unwrap_err()).contains("close fills exceed claimed Core Netting position"));
         let reports = query(&cache)?;
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client_order_id, Some(owner));

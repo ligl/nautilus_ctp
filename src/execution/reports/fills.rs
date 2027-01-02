@@ -180,6 +180,66 @@ fn validate_same_batch_closes(cache: &Cache, account: AccountId, strategy: Strat
     Ok(())
 }
 
+struct PositionBatchTrade<'a> {
+    trade: ValidatedTrade<'a>,
+    fallback_leaves: Option<Decimal>,
+}
+
+/// Credit only actual additions to this already identified position, in the
+/// same complete mass snapshot and after its latest retained economic event.
+fn validate_existing_batch_additions(
+    cache: &Cache, position_id: PositionId, side: OrderSide, capacity: Decimal,
+    mut trades: Vec<PositionBatchTrade<'_>>,
+) -> Result<()> {
+    let position = cache.position_ref(&position_id).context("Missing claimed Core position")?;
+    let latest = position.events.iter().map(|fill| fill.ts_event)
+        .chain(position.adjustments.iter().map(|event| event.ts_event))
+        .chain(position.fill_voids.iter().map(|void| void.event.ts_event))
+        .fold(position.ts_last, std::cmp::max);
+    let market = crate::common::enums::split_future_id(&position.instrument_id)?.1;
+    let today_offset = if crate::common::exchange_rules::ExchangeRules::new(market).dated() {
+        Offset::CloseToday
+    } else { Offset::Close };
+    trades.sort_by_key(|row| row.trade.at);
+    let mut balance = capacity;
+    let mut retained_capacity = capacity;
+    let mut fallback_bound = HashSet::new();
+    for group in trades.chunk_by(|a, b| a.trade.at == b.trade.at) {
+        let first = &group[0].trade;
+        ensure!(first.at > latest, "CTP same-batch addition is not after retained Core position history");
+        let offset = first.row.offset.context("Missing CTP same-batch trade offset")?;
+        ensure!(group.iter().all(|row| row.trade.row.offset == Some(offset)),
+            "CTP same-batch addition and reduction have ambiguous execution order");
+        ensure!(balance > Decimal::ZERO, "CTP same-batch addition crosses the retained position lifecycle");
+        let mut quantities = HashMap::<VenueOrderId, (Decimal, Option<Decimal>)>::new();
+        let mut total = Decimal::ZERO;
+        for row in group {
+            let quantity = Decimal::from(row.trade.row.quantity);
+            total = total.checked_add(quantity).context("CTP same-batch quantity overflow")?;
+            let entry = quantities.entry(row.trade.venue).or_insert((Decimal::ZERO, row.fallback_leaves));
+            entry.0 = entry.0.checked_add(quantity).context("CTP same-batch quantity overflow")?;
+            ensure!((nautilus_side(row.trade.row.side.context("Missing CTP same-batch trade side")?) != side)
+                == (offset == Offset::Open), "CTP same-batch addition conflicts with position direction");
+        }
+        if offset == Offset::Open {
+            balance = balance.checked_add(total).context("CTP same-batch quantity overflow")?;
+        } else {
+            ensure!(offset == today_offset || (offset == Offset::CloseYesterday && today_offset == Offset::CloseToday
+                && total <= retained_capacity), "CTP same-batch addition cannot cover a non-current-day close");
+            ensure!(total <= balance, "CTP same-batch close exceeds prior opening exposure");
+            for (venue, (quantity, leaves)) in quantities {
+                if let Some(leaves) = leaves && fallback_bound.insert(venue) {
+                    ensure!(leaves <= balance - (total - quantity),
+                        "CTP same-batch Hedging close exceeds available full remaining quantity");
+                }
+            }
+            balance -= total;
+            retained_capacity = (retained_capacity - total).max(Decimal::ZERO);
+        }
+    }
+    Ok(())
+}
+
 /// The native trade query covers the current day before applying the
 /// caller's order/time filter. Check all unapplied reductions of this claim
 /// so separately requested reports cannot collectively exceed its position.
@@ -191,7 +251,10 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
         let definition = contract(cache, id)?;
         let mut total = Decimal::ZERO;
         let mut seen = HashSet::new();
-        let mut fallback_orders = HashMap::<VenueOrderId, (Decimal, Decimal)>::new();
+        let mut fallback_orders = HashMap::<VenueOrderId, (Decimal, Decimal, UnixNanos)>::new();
+        let mut batch_trades = Vec::new();
+        let mut has_additions = false;
+        let mut competing_open = None;
         for row in rows {
             if definition.raw_symbol().as_str() != row.instrument
                 || !matches_native(definition, &row.instrument, &row.exchange)? {
@@ -215,7 +278,10 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
             }
             ensure!(row.trading_day == day, "CTP claimed close trade outside login day");
             let trade = validated_trade(row, definition, observed)?;
-            if nautilus_side(row.side.context("Missing CTP claimed trade side")?) != side {
+            let offset = row.offset.context("Missing CTP claimed trade offset")?;
+            let trade_side = nautilus_side(row.side.context("Missing CTP claimed trade side")?);
+            let addition = trade_side != side && offset == Offset::Open && !orders.is_empty();
+            if trade_side != side && !addition {
                 continue;
             }
             ensure!(seen.insert(trade.id), "CTP duplicate claimed trade identity");
@@ -224,12 +290,29 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
             {
                 ensure!(order.events_ref().iter().any(|event| matches!(event, OrderEventAny::Filled(fill)
                     if fill.trade_id == trade.id && fill.venue_order_id == venue && fill.account_id == account
-                        && fill.instrument_id == id && fill.order_side == side
+                        && fill.instrument_id == id && fill.order_side == trade_side
                         && fill.last_qty.as_decimal() == Decimal::from(row.quantity))),
                     "CTP claimed close coverage conflicts with booked fill");
                 continue;
             }
-            let offset = row.offset.context("Missing CTP claimed trade offset")?;
+            if addition {
+                let indexed = owner.as_ref().and_then(|order| cache.position_id(&order.client_order_id()).copied());
+                let consistent = indexed.is_none_or(|target| target == position_id)
+                    && owner.as_ref().is_none_or(|order| order.position_id().is_none_or(|target| target == position_id));
+                if oms == OmsType::Hedging {
+                    let no_flip = owner.as_ref().map(|order| cache.hedging_flip_position_ids(order.client_order_id()))
+                        .transpose()?.flatten().is_none();
+                    if indexed != Some(position_id) || !consistent || !no_flip {
+                        competing_open = Some(competing_open.map_or(trade.at, |at: UnixNanos| at.min(trade.at)));
+                        continue;
+                    }
+                } else if !consistent {
+                    continue;
+                }
+                has_additions = true;
+                batch_trades.push(PositionBatchTrade { trade, fallback_leaves: None });
+                continue;
+            }
             if oms == OmsType::Hedging {
                 let indexed = owner.as_ref().and_then(|order| cache.position_id(&order.client_order_id()).copied());
                 if let Some(order) = &owner {
@@ -258,11 +341,13 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
                         .or_else(|| orders.iter().find(|order| order.venue_order_id == venue)
                             .map(|order| order.quantity.as_decimal()))
                         .context("CTP Hedging close lacks full remaining order quantity")?;
-                    let entry = fallback_orders.entry(venue).or_insert((leaves, Decimal::ZERO));
+                    let entry = fallback_orders.entry(venue).or_insert((leaves, Decimal::ZERO, trade.at));
+                    entry.2 = entry.2.min(trade.at);
                     entry.1 = entry.1.checked_add(Decimal::from(row.quantity))
                         .context("CTP external close quantity overflow")?;
                     ensure!(entry.1 <= leaves, "CTP external close fills exceed remaining order quantity");
                     ensure!(offset != Offset::Open, "CTP claimed close conflicts with unapplied opposing native open");
+                    batch_trades.push(PositionBatchTrade { trade, fallback_leaves: Some(leaves) });
                     continue;
                 }
             }
@@ -270,11 +355,18 @@ fn ensure_claimed_close_coverage(ReportContext { cache, client, account }: Repor
                 "CTP claimed close conflicts with unapplied opposing native open");
             total = total.checked_add(Decimal::from(row.quantity))
                 .context("CTP external close quantity overflow")?;
+            batch_trades.push(PositionBatchTrade { trade, fallback_leaves: None });
         }
-        for (leaves, _) in fallback_orders.into_values() {
+        ensure!(competing_open.is_none_or(|at| fallback_orders.values().all(|(_, _, first)| *first < at)),
+            "CTP same-batch Hedging close has competing opening exposure");
+        for (leaves, _, _) in fallback_orders.into_values() {
             total = total.checked_add(leaves).context("CTP external close quantity overflow")?;
         }
-        ensure!(total <= capacity, "CTP external close fills exceed claimed Core {oms:?} position");
+        if has_additions {
+            validate_existing_batch_additions(cache, position_id, side, capacity, batch_trades)?;
+        } else {
+            ensure!(total <= capacity, "CTP external close fills exceed claimed Core {oms:?} position");
+        }
     }
     Ok(())
 }

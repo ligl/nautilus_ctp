@@ -886,7 +886,7 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-hedging")
                 || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33)
-                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip");
+                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint");
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
@@ -899,7 +899,7 @@ public:
             row.Position = (filled || !std::strcmp(scenario, "e9-external-close-hedging-partial")) && std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 && std::strcmp(scenario, "e9-external-close-hedging-indexed")
                 && !std::strstr(scenario, "-unclaimed-ambiguous") ? 0 : 1;
-            if (std::strstr(scenario, "-roundtrip-partial-close") || (std::strstr(scenario, "-roundtrip-interleaved") && !std::strstr(scenario, "-interleaved-over"))) {
+            if (std::strstr(scenario, "-roundtrip-partial-close") || (std::strstr(scenario, "-roundtrip-interleaved") && !std::strstr(scenario, "-interleaved-over")) || std::strstr(scenario, "-joint-competitor")) {
                 row.PositionDate = THOST_FTDC_PSD_Today;
                 row.Position = row.TodayPosition = 1;
             }
@@ -1072,12 +1072,40 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-hedging")
                 || !std::strcmp(scenario, "e9-external-close-hedging-ambiguous")
                 || !std::strncmp(scenario, "e9-external-close-hedging-indexed", 33)
-                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip");
+                || std::strstr(scenario, "-unclaimed") || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint");
             const bool canceled = canceled_ || !std::strcmp(scenario, "e9-external-close-terminal") || !std::strcmp(scenario, "e9-external-close-hedging-partial");
             active_order_ = private_order_row(canceled, filled, "102", "     43");
             active_order_.SessionID = -43;
             active_order_.Direction = THOST_FTDC_D_Sell;
             const bool roundtrip = std::strstr(scenario, "-roundtrip") != nullptr;
+            const bool joint = std::strstr(scenario, "-joint") != nullptr;
+            if (joint) {
+                if (!std::strstr(scenario, "-joint-mixed")) {
+                    auto seed = private_order_row(false, true, "101", "     42");
+                    std::strcpy(seed.ExchangeID, fee_market());
+                    std::strcpy(seed.InstrumentID, fee_symbol());
+                    std::strcpy(seed.InsertTime, "08:59:00");
+                    spi_->OnRspQryOrder(&seed, nullptr, id, false);
+                }
+                const bool partial = std::strstr(scenario, "-joint-partial") != nullptr;
+                auto addition = private_order_row(partial, !partial, "103", "     45");
+                std::strcpy(addition.ExchangeID, fee_market());
+                std::strcpy(addition.InstrumentID, fee_symbol());
+                if (std::strstr(scenario, "-joint-prices")) {
+                    addition.LimitPrice = 3120;
+                    active_order_.LimitPrice = 3130;
+                }
+                if (partial) {
+                    addition.VolumeTotalOriginal = 2;
+                    addition.VolumeTraded = 1;
+                    addition.VolumeTotal = 1;
+                }
+                spi_->OnRspQryOrder(&addition, nullptr, id, false);
+                if (!std::strstr(scenario, "-joint-competitor") && !std::strstr(scenario, "-joint-mixed")) {
+                    active_order_.VolumeTotalOriginal = active_order_.VolumeTraded =
+                        std::strstr(scenario, "-joint-partial-over") ? 3 : 2;
+                }
+            }
             if (roundtrip) {
                 const bool partial_open = std::strstr(scenario, "-roundtrip-partial-open") != nullptr;
                 auto opening = private_order_row(partial_open, !partial_open, "101", "     42");
@@ -1120,10 +1148,18 @@ public:
                     std::strstr(scenario, "-interleaved-over") ? 3 : 2;
             }
             active_order_.CombOffsetFlag[0] = generic_fee_close() ? THOST_FTDC_OF_Close
-                : roundtrip && !std::strstr(scenario, "-yesterday") ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
+                : (roundtrip || joint) && !std::strstr(scenario, "-yesterday") && !std::strstr(scenario, "-joint-mixed")
+                    ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
             std::strcpy(active_order_.ExchangeID, fee_market());
             std::strcpy(active_order_.InstrumentID, fee_symbol());
             spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            if (std::strstr(scenario, "-joint-mixed")) {
+                auto second = active_order_;
+                std::strcpy(second.OrderRef, "104");
+                std::strcpy(second.OrderSysID, "     46");
+                second.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+                spi_->OnRspQryOrder(&second, nullptr, id, false);
+            }
             if (!std::strcmp(scenario, "e9-external-close-hedging-indexed-both") || std::strstr(scenario, "-roundtrip-multi-close") || std::strstr(scenario, "-roundtrip-sequential")) {
                 auto second = active_order_;
                 std::strcpy(second.OrderRef, std::strstr(scenario, "-roundtrip-sequential") ? "104" : "103");
@@ -1525,7 +1561,7 @@ public:
                 || !std::strcmp(scenario, "e9-external-close-over")
                 || !std::strncmp(scenario, "e9-external-close-hedging", 24)
                 || !std::strncmp(scenario, "e9-external-close-netting-unclaimed", 34)
-                || std::strstr(scenario, "-roundtrip"))) {
+                || std::strstr(scenario, "-roundtrip") || std::strstr(scenario, "-joint"))) {
             if (std::strcmp(request->BrokerID, "0000") != 0 ||
                 std::strcmp(request->InvestorID, "investor") != 0) return -1;
             auto row = private_trade_row();
@@ -1535,6 +1571,36 @@ public:
             std::strcpy(row.ExchangeID, fee_market());
             std::strcpy(row.InstrumentID, fee_symbol());
             const bool roundtrip = std::strstr(scenario, "-roundtrip") != nullptr;
+            const bool joint = std::strstr(scenario, "-joint") != nullptr;
+            if (joint) {
+                if (!std::strstr(scenario, "-joint-mixed")) {
+                    auto seed = row;
+                    std::strcpy(seed.OrderRef, "101");
+                    std::strcpy(seed.OrderSysID, "     42");
+                    std::strcpy(seed.TradeID, "75");
+                    std::strcpy(seed.TradeTime, std::strstr(scenario, "-joint-history") ? "09:00:03" : "08:59:01");
+                    seed.Direction = THOST_FTDC_D_Buy;
+                    seed.OffsetFlag = THOST_FTDC_OF_Open;
+                    spi_->OnRspQryTrade(&seed, nullptr, id, false);
+                }
+                auto addition = row;
+                std::strcpy(addition.OrderRef, "103");
+                std::strcpy(addition.OrderSysID, "     45");
+                std::strcpy(addition.TradeID, "78");
+                addition.Direction = THOST_FTDC_D_Buy;
+                addition.OffsetFlag = THOST_FTDC_OF_Open;
+                if (std::strstr(scenario, "-joint-prices")) {
+                    addition.Price = 3120;
+                    row.Price = 3130;
+                }
+                if (std::strstr(scenario, "-joint-reverse")) std::strcpy(addition.TradeTime, "09:00:03");
+                if (std::strstr(scenario, "-joint-tie")) std::strcpy(addition.TradeTime, "09:00:02");
+                spi_->OnRspQryTrade(&addition, nullptr, id, false);
+                std::strcpy(row.TradeTime, std::strstr(scenario, "-joint-history") ? "09:00:04" : "09:00:02");
+                if (!std::strstr(scenario, "-joint-competitor") && !std::strstr(scenario, "-joint-mixed")) {
+                    row.Volume = std::strstr(scenario, "-joint-partial-over") ? 3 : 2;
+                }
+            }
             if (roundtrip) {
                 auto opening = row;
                 std::strcpy(opening.OrderRef, "101");
@@ -1562,9 +1628,18 @@ public:
             }
             row.Direction = THOST_FTDC_D_Sell;
             row.OffsetFlag = generic_fee_close() ? THOST_FTDC_OF_Close
-                : roundtrip && !std::strstr(scenario, "-yesterday") ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
+                : (roundtrip || joint) && !std::strstr(scenario, "-yesterday") && !std::strstr(scenario, "-joint-mixed")
+                    ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
             if (!std::strcmp(scenario, "e9-external-close-over") || !std::strcmp(scenario, "e9-external-close-hedging-indexed-over") || std::strstr(scenario, "-unclaimed-over") || std::strstr(scenario, "-roundtrip-over") || std::strstr(scenario, "-roundtrip-multiple")) row.Volume = 2;
             spi_->OnRspQryTrade(&row, nullptr, id, false);
+            if (std::strstr(scenario, "-joint-mixed")) {
+                std::strcpy(row.OrderRef, "104");
+                std::strcpy(row.OrderSysID, "     46");
+                std::strcpy(row.TradeID, "79");
+                std::strcpy(row.TradeTime, "09:00:03");
+                row.OffsetFlag = THOST_FTDC_OF_CloseToday;
+                spi_->OnRspQryTrade(&row, nullptr, id, false);
+            }
             if (std::strstr(scenario, "-roundtrip-interleaved")) {
                 row.Volume = std::strstr(scenario, "-interleaved-over") ? 2 : 1;
                 std::strcpy(row.TradeID, "80");
