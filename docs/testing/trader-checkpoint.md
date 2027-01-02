@@ -2,6 +2,20 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：完整同批日内真实开平恢复
+
+基线 `31ece1f595921609d5cc50b3db2fd8ab0f8ee990`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。锁定 Core 的 sort_reconciliation_events 按实际成交时间排序跨订单事件。完整 MassStatus 中，若同账户、合约及策略没有既有仓位，且相关经济委托恰为一笔未物化全成开仓与一笔未物化全成平仓，开仓最后成交严格早于所有平仓成交、原生日期桶符合当日开仓、平仓量不超开仓量且 Core 目标身份无冲突，则允许实际 FillReport 共同进入标准应用。独立成交查询仍依赖已有合法仓位目标。无新增经济账本、合成成交或虚构仓位身份。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --external-roundtrip` | 22 PASS、EXIT_0。六市场各一例 EXTERNAL Hedging/Netting 日内开平；SHFE 两种 OMS 分别验证逆序、同秒、超量、多经济委托和 CloseYesterday 五种拒绝。 |
+| 后续认领和缺目标补测 | 3 PASS、EXIT_0，SHFE 已认领的 Hedging、Netting 同批开平、缺少先行开仓的未认领成交拒绝。认领两例已加入回归驱动。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 112 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+成功场景中两笔真实订单的成交身份、费用及同一 Core 仓位关联正确，仓位按真实开平关闭；拒绝场景未物化订单或仓位。隔离驱动验证无报撤。多委托及部分完成的同批开平待专项验证；同秒缺乏先后证据、历史仓位/身份冲突及不相容原生偏移保持 BLOCKED。Rust 使用 `RUSTFLAGS=-D warnings`，未重复根完整回归，生产发送保持关闭。
+
 ## 2027-01-02：标准 EXTERNAL 仓位的未认领外部平仓成交
 
 基线 `b790dff8bec0a11f4cd958ba59af2bbd9e92d5ef`，沿用 Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。按 Core handle_external_order 的标准 EXTERNAL 归属，允许真实外部平仓成交恢复进已有合法 EXTERNAL 仓位。Hedging 维持同账户、合约、策略、方向及整笔剩余量的唯一反向回退，Netting 使用标准 Cache external_netting_position_id 账户作用域选择并识别合法旧版 ID。逐笔原生事实与当日全部未应用量校验继续适用，标准 EXTERNAL 目标不存在时不构造仓位或补成经济事实。宿主要求 filter_unclaimed_external=false。

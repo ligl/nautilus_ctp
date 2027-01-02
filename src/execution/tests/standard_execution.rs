@@ -1268,6 +1268,7 @@ async fn native_live_node_orders() -> Result<()> {
     } else { None };
     let expected = match scenario.as_str() {
         "e9-external-close-cancel" | "e9-external-close-terminal" => OrderStatus::Canceled,
+        scenario if scenario.contains("-roundtrip") => OrderStatus::Filled,
         scenario if scenario.starts_with("e9-external-close-hedging-unclaimed") || scenario.starts_with("e9-external-close-netting-unclaimed") => OrderStatus::Filled,
         "e9-external-close-filled" | "e9-external-close-unclaimed" | "e9-external-close-over" | "e9-external-close-hedging" | "e9-external-close-hedging-ambiguous" | "e9-external-close-hedging-partial" | "e9-external-close-hedging-indexed" | "e9-external-close-hedging-indexed-both" | "e9-external-close-hedging-indexed-over" => OrderStatus::Filled,
         "e8-release-limit" | "e8-release-market" | "e8-release-close" => OrderStatus::Filled,
@@ -1419,7 +1420,16 @@ async fn native_live_node_orders() -> Result<()> {
     }
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if scenario.starts_with("e9-external-close-") {
+    if scenario.contains("-roundtrip") {
+        use nautilus_model::identifiers::StrategyId;
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(definition.clone().into())?;
+        let strategy = if scenario.ends_with("-claimed") { StrategyId::from("FIXTURE-001") } else { StrategyId::external() };
+        cache.set_strategy_oms_type(strategy, fixture_oms(&scenario));
+        drop(cache);
+        if !strategy.is_external() { node.register_external_order_claims(strategy, &[fee_id])?; }
+    } else if scenario.starts_with("e9-external-close-") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, events::OrderEventAny,
             identifiers::StrategyId, orders::{LimitOrder, OrderAny}, position::Position};
@@ -1935,6 +1945,56 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario.contains("-roundtrip") {
+        let blocked = scenario.ends_with("-reverse") || scenario.ends_with("-tie")
+            || scenario.ends_with("-over") || scenario.ends_with("-multiple") || scenario.ends_with("-yesterday");
+        if blocked {
+            let error = run.expect_err("Unproven same-batch close must fail startup");
+            let reason = if scenario.ends_with("-over") { "CTP same-batch close lacks complete single-opening order coverage" }
+                else if scenario.ends_with("-multiple") { "CTP same-batch close has multiple economic orders" }
+                else if scenario.ends_with("-yesterday") { "CTP same-batch close does not reduce current-day exposure" }
+                else { "CTP same-batch opening must precede every closing fill" };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(terminal.borrow().is_none());
+        } else {
+            run?;
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            let positions = cache.positions_refs(None, None, None, None, None);
+            if blocked {
+                assert!(orders.is_empty());
+                assert!(positions.is_empty());
+            } else {
+                assert_eq!(orders.len(), 2);
+                assert_eq!(positions.len(), 1);
+                let position = &positions[0];
+                assert!(position.is_closed());
+                assert_eq!(position.strategy_id.is_external(), !scenario.ends_with("-claimed"));
+                assert_eq!(position.events.len(), 2);
+                assert_eq!(cache.oms_type(&position.id), Some(fixture_oms(&scenario)));
+                for (system, trade, side, fee) in [("42", "75", OrderSide::Buy, "2 CNY"), ("43", "76", OrderSide::Sell, "3 CNY")] {
+                    let venue = native_facts::order_id(fee_id, "20261201", system)?;
+                    let owner = cache.client_order_id(&venue).unwrap();
+                    let order = cache.order(owner).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Filled);
+                    assert_eq!(order.order_side(), side);
+                    assert_eq!(order.strategy_id(), position.strategy_id);
+                    assert_eq!(order.is_reduce_only(), side == OrderSide::Sell);
+                    assert_eq!(order.position_id(), Some(position.id));
+                    assert_eq!(order.filled_qty(), Quantity::from(1));
+                    assert_eq!(order.trade_ids(), vec![&native_facts::trade_id(fee_id, "20261201", trade)?]);
+                    assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from(fee)));
+                }
+            }
+        }
+        node.dispose();
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if scenario.starts_with("e9-external-close-") {
         let unclaimed = scenario.contains("-unclaimed") && scenario != "e9-external-close-unclaimed";
         let unclaimed_blocked = unclaimed && (scenario.ends_with("-other") || scenario.ends_with("-ambiguous") || scenario.ends_with("-over"));

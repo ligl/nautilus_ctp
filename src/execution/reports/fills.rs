@@ -77,6 +77,47 @@ fn claimed_close_capacity(cache: &Cache, account: AccountId, instrument: Instrum
     Ok(ClaimedClose { position_id: position.id, oms, capacity: position.quantity.as_decimal() })
 }
 
+/// A complete mass snapshot can establish opening exposure before Core
+/// applies a later external close. Core orders the actual fills by ts_event.
+fn validate_same_batch_close(cache: &Cache, account: AccountId, strategy: StrategyId,
+    trade: &ValidatedTrade<'_>, orders: &[OrderStatusReport]) -> Result<()> {
+    let id = trade.instrument;
+    let oms = cache.resolve_oms_type_with_fallback(strategy, || OmsType::Hedging);
+    ensure!(matches!(oms, OmsType::Hedging | OmsType::Netting), "CTP external close requires a known Core OMS");
+    if oms == OmsType::Netting {
+        let target = if strategy.is_external() {
+            cache.external_netting_position_id(id, account).context("CTP external Netting position identity is ambiguous")?
+        } else {
+            PositionId::new(format!("{id}-{strategy}"))
+        };
+        ensure!(cache.position_ref(&target).is_none(), "CTP same-batch opening conflicts with existing Core position identity");
+    }
+
+    let mut economic_orders = orders.iter().filter(|order| {
+        order.instrument_id == id && order.account_id == account && !order.filled_qty.is_zero()
+            && order.client_order_id.is_none_or(|owner| cache.order(&owner).is_some_and(|order| order.strategy_id() == strategy))
+    });
+    let first = economic_orders.next().context("CTP external close lacks a unique open Core position")?;
+    let second = economic_orders.next().context("CTP external close lacks a unique open Core position")?;
+    ensure!(economic_orders.next().is_none(), "CTP same-batch close has multiple economic orders");
+    let (opening, closing) = if first.reduce_only { (second, first) } else { (first, second) };
+    ensure!(opening.client_order_id.is_none() && closing.client_order_id.is_none()
+        && !opening.reduce_only && closing.reduce_only && closing.venue_order_id == trade.venue
+        && opening.order_side.is_some() && closing.order_side.is_some()
+        && opening.order_side != closing.order_side
+        && opening.order_status == OrderStatus::Filled && closing.order_status == OrderStatus::Filled
+        && opening.quantity == opening.filled_qty && closing.quantity == closing.filled_qty
+        && closing.quantity <= opening.quantity,
+        "CTP same-batch close lacks complete single-opening order coverage");
+    let market = crate::common::enums::split_future_id(&id)?.1;
+    let today_offset = if crate::common::exchange_rules::ExchangeRules::new(market).dated() {
+        Offset::CloseToday
+    } else { Offset::Close };
+    ensure!(trade.row.offset == Some(today_offset), "CTP same-batch close does not reduce current-day exposure");
+    ensure!(opening.ts_last < trade.at, "CTP same-batch opening must precede every closing fill");
+    Ok(())
+}
+
 /// The native trade query covers the current day before applying the
 /// caller's order/time filter. Check all unapplied reductions of this claim
 /// so separately requested reports cannot collectively exceed its position.
@@ -346,11 +387,17 @@ pub(in crate::execution) fn independent_fill_reports(
             external_close = true;
         }
         if offset != Offset::Open && external_close {
-            let owner = strategy;
-            let capacity = claimed_close_capacity(cache, account, id, owner, side, at, indexed_position)?;
-            ensure!(linked_position.is_none_or(|position| position == capacity.position_id),
-                "CTP external close position identity conflicts with Core claim");
-            claimed_capacity.insert((id, owner, side, capacity.position_id), capacity);
+            if client_order.is_none()
+                && let FillScope::ValidatedMass { orders, .. } = &selection
+                && cache.positions_refs(None, Some(&id), Some(&strategy), Some(&account), None).is_empty()
+            {
+                validate_same_batch_close(cache, account, strategy, &trade, orders)?;
+            } else {
+                let capacity = claimed_close_capacity(cache, account, id, strategy, side, at, indexed_position)?;
+                ensure!(linked_position.is_none_or(|position| position == capacity.position_id),
+                    "CTP external close position identity conflicts with Core claim");
+                claimed_capacity.insert((id, strategy, side, capacity.position_id), capacity);
+            }
         }
         let commission = if let Some(fee) = witnessed {
             fee
