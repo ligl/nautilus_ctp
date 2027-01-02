@@ -2232,6 +2232,7 @@ private:
             !std::strcmp(scenario, "e5-list") || !std::strcmp(scenario, "e5-list-open") ||
             !std::strcmp(scenario, "e5-list-reject") || !std::strcmp(scenario, "e5-list-mixed") ||
             !std::strcmp(scenario, "e6-hedging") || !std::strcmp(scenario, "e6-netting") ||
+            std::strncmp(scenario, "e6-hedging-implicit", 19) == 0 ||
             std::strncmp(scenario, "e8-release-", 11) == 0);
     }
 

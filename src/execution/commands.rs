@@ -271,6 +271,9 @@ fn logical_intent(cache: &Cache, command: &SubmitOrder, account: AccountId) -> R
         ensure!(target.is_none() || existing.is_none() || target == existing,
             "CTP supplied netting position conflicts with Core position");
         target = target.or(existing);
+    } else if init.reduce_only && target.is_none() {
+        target = cache.position_id(&init.client_order_id).copied();
+        ensure!(target.is_some(), "CTP Hedging reduce-only requires an existing Core order-position association");
     }
     let position = target.and_then(|id| cache.position(&id));
     if let Some(position) = &position {
@@ -753,6 +756,16 @@ fn prepare_member(
         }
     }
     let context = OrderContext::from(&*order);
+    let implicit_hedging_close = command.position_id.is_none() && context.is_reduce_only
+        && command_oms(cache, intent.strategy_id)? == OmsType::Hedging;
+    let indexed = cache.position_id(&command.client_order_id).copied();
+    let association_matches = if implicit_hedging_close {
+        indexed.is_some() && indexed == intent.position_id
+            && order.position_id().is_none_or(|id| Some(id) == indexed)
+    } else {
+        indexed == command.position_id
+            && order.position_id().is_none_or(|id| Some(id) == command.position_id)
+    };
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
         && cache.client_id(&command.client_order_id) == Some(&client)
         && !order.strategy_id().is_external()
@@ -761,8 +774,7 @@ fn prepare_member(
         && !cache.is_order_dispatched(&command.client_order_id)
         && order.order_list_id() == list_id
         && order.filled_qty().as_decimal() == Decimal::ZERO
-        && order.position_id().is_none_or(|id| Some(id) == command.position_id)
-        && cache.position_id(&command.client_order_id).copied() == command.position_id
+        && association_matches
         && matches!(order.status(), OrderStatus::Initialized | OrderStatus::Released)
         && context.identity.client_order_id == intent.client_order_id
         && context.identity.strategy_id == intent.strategy_id
@@ -1940,6 +1952,55 @@ pub(super) mod tests {
         assert!(retained_unknown_commission(&cache, other));
         cache.add_position_without_order(&make_position(account, "P-UNKNOWN", None), OmsType::Hedging).unwrap();
         assert!(retained_unknown_commission(&cache, account));
+    }
+
+    #[test]
+    fn hedging_reduce_only_requires_core_association_when_command_omits_position() -> Result<()> {
+        let mut cmd = command();
+        cmd.order_init.order_side = OrderSide::Sell;
+        cmd.order_init.reduce_only = true;
+        cmd.order_init.tags = None;
+        let trader = cmd.trader_id;
+        let strategy = cmd.strategy_id;
+        let account = AccountId::from("CTP-TEST");
+        let client = cmd.client_id.unwrap();
+        let instrument = contract();
+        let position_id = PositionId::from("P-IMPLICIT");
+        let make_position = |id: PositionId, account: AccountId, side: OrderSide| Position::new(&instrument,
+            OrderFilled::new(trader, strategy, instrument.id(), ClientOrderId::from(id.as_str()),
+                VenueOrderId::from(id.as_str()), account, TradeId::from(id.as_str()), side, OrderType::Limit,
+                Quantity::from(2), Price::from("3100"), Currency::CNY(), LiquiditySide::NoLiquiditySide,
+                UUID4::new(), 0.into(), 0.into(), false, Some(id), Some(Money::from("2 CNY")), None, None));
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone())?;
+        cache.add_order(OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init.clone())])?,
+            None, Some(client), false)?;
+        assert!(prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe]).is_err());
+        let position = make_position(position_id, account, OrderSide::Buy);
+        cache.add_position_without_order(&position, OmsType::Hedging)?;
+        cache.add_position_without_order(&make_position(PositionId::from("P-OTHER"), AccountId::from("CTP-OTHER"), OrderSide::Buy), OmsType::Hedging)?;
+        cache.add_position_without_order(&make_position(PositionId::from("P-SHORT"), account, OrderSide::Sell), OmsType::Hedging)?;
+        let error = prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe])
+            .err().context("Unassociated Hedge ReduceOnly must be denied")?;
+        assert!(error.to_string().contains("CTP Hedging reduce-only requires an existing Core order-position association"));
+        assert!(cache.position_id(&cmd.client_order_id).is_none());
+        // This association is owned by Core, just as on an explicit submission.
+        cache.add_position_id(&position_id, &instrument.id().venue, &cmd.client_order_id, &strategy)?;
+        cache.add_position_without_order(&make_position(PositionId::from("P-AMBIGUOUS"), account, OrderSide::Buy), OmsType::Hedging)?;
+        let prepared = prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe])?;
+        assert_eq!(prepared.intent.position_id, Some(position_id));
+        cache.mark_orders_dispatched([cmd.client_order_id]);
+        assert_eq!(logical_close_available(&cache, &position, None)?, Decimal::ONE);
+        let mut next = cmd.clone();
+        next.client_order_id = ClientOrderId::from("O-IMPLICIT-NEXT");
+        next.order_init.client_order_id = next.client_order_id;
+        next.order_init.event_id = UUID4::new();
+        cache.add_order(OrderAny::from_events(vec![OrderEventAny::Initialized(next.order_init.clone())])?,
+            None, Some(client), false)?;
+        let error = prepare_submit(&cache, &next, trader, client, account, &[CtpExchange::Shfe]).err().context("Ambiguous target must be denied")?;
+        assert!(error.to_string().contains("CTP Hedging reduce-only requires an existing Core order-position association"));
+        assert!(cache.position_id(&next.client_order_id).is_none());
+        Ok(())
     }
 
     #[test]

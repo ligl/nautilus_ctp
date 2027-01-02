@@ -237,6 +237,7 @@ impl ExecutionClientFactory for FixtureFactory {
 #[derive(Debug)]
 struct FixtureStrategy {
     core: StrategyCore,
+    core_cache: Rc<RefCell<nautilus_common::cache::Cache>>,
     handle: LiveNodeHandle,
     scenario: String,
     fee_mode: String,
@@ -249,7 +250,7 @@ struct FixtureStrategy {
 }
 
 fn position_lifecycle(scenario: &str) -> bool {
-    matches!(scenario, "e6-hedging" | "e6-netting")
+    matches!(scenario, "e6-hedging" | "e6-netting" | "e6-hedging-implicit" | "e6-hedging-implicit-list")
 }
 
 fn working_close_recovery(scenario: &str) -> bool {
@@ -262,7 +263,7 @@ fn fixture_oms(scenario: &str) -> OmsType {
 
 fn lifecycle_tif(scenario: &str) -> Option<TimeInForce> {
     match scenario {
-        "e4-limit-day" | "e6-hedging" | "e6-netting" => Some(TimeInForce::Day),
+        "e4-limit-day" | "e6-hedging" | "e6-netting" | "e6-hedging-implicit" | "e6-hedging-implicit-list" => Some(TimeInForce::Day),
         "e4-limit-ioc" | "e5-market-ioc" | "e5-market-one" | "e5-market-five"
         | "e5-list" | "e5-list-open" | "e5-list-reject" | "e5-list-mixed" | "e5-market-ioc-no-quote" => Some(TimeInForce::Ioc),
         "e4-limit-fok" | "e5-market-fok" => Some(TimeInForce::Fok),
@@ -919,6 +920,12 @@ nautilus_strategy!(FixtureStrategy, {
             self.finish(OrderStatus::Denied);
             return;
         }
+        if self.scenario.starts_with("e6-hedging-implicit") && event.client_order_id == ClientOrderId::from("O-IMPLICIT") {
+            assert!(event.reason.as_str().contains("CTP Hedging reduce-only requires an existing Core order-position association"), "{event:?}");
+            let position = *self.opening_position.borrow();
+            self.submit_lifecycle_order("O-CANCEL", OrderSide::Sell, 1, position, true).unwrap();
+            return;
+        }
         if position_lifecycle(&self.scenario) {
             assert!(event.reason.as_str().contains("CTP insufficient logical close availability"), "{event:?}");
             let position = *self.opening_position.borrow();
@@ -1089,7 +1096,14 @@ nautilus_strategy!(FixtureStrategy, {
                     assert_eq!(event.position_id, *self.opening_position.borrow());
                     assert_eq!(event.last_qty, Quantity::from(1));
                     assert_eq!(event.commission, Some(Money::from("2 CNY")));
-                    if self.scenario != "e5-list" {
+                    if self.scenario.starts_with("e6-hedging-implicit") {
+                        let probe = self.lifecycle_order("O-IMPLICIT", OrderSide::Sell, 1, true, TimeInForce::Day);
+                        if self.scenario.ends_with("-list") {
+                            self.submit_order_list(vec![probe], None, None, None).unwrap();
+                        } else {
+                            self.submit_order(probe, None, None, None).unwrap();
+                        }
+                    } else if self.scenario != "e5-list" {
                         self.submit_lifecycle_order("O-CANCEL", OrderSide::Sell, 1, event.position_id,
                             !position_lifecycle(&self.scenario)).unwrap();
                     }
@@ -1113,7 +1127,19 @@ nautilus_strategy!(FixtureStrategy, {
                         assert_eq!(position.side, PositionSide::Short);
                         assert_eq!(position.quantity, Quantity::from(1));
                     }
-                    self.submit_lifecycle_order("O-END", OrderSide::Buy, 1, event.position_id, true).unwrap();
+                    if self.scenario.starts_with("e6-hedging-implicit") {
+                        use nautilus_common::{messages::execution::{SubmitOrder, TradingCommand}, msgbus::MessagingSwitchboard};
+                        let order = self.lifecycle_order("O-END", OrderSide::Buy, 1, true, TimeInForce::Day);
+                        let init = order.init_event().clone();
+                        // The host already owns the Core association; the command omits it.
+                        self.core_cache.borrow_mut().add_order(order, event.position_id, Some(ClientId::from("CTP")), false).unwrap();
+                        let command = SubmitOrder::new(event.trader_id, Some(ClientId::from("CTP")), event.strategy_id,
+                            event.instrument_id, init.client_order_id, init, None, None, None,
+                            nautilus_core::UUID4::new(), event.ts_event, None, None);
+                        msgbus::send_trading_command(MessagingSwitchboard::risk_engine_queue_execute(), TradingCommand::SubmitOrder(command));
+                    } else {
+                        self.submit_lifecycle_order("O-END", OrderSide::Buy, 1, event.position_id, true).unwrap();
+                    }
                 }
                 "O-END" if position_lifecycle(&self.scenario) => {
                     assert_eq!(event.position_id, *self.opening_position.borrow());
@@ -1817,7 +1843,9 @@ async fn native_live_node_orders() -> Result<()> {
         cache.build_index();
     }
     let handle = node.handle();
+    let core_cache = node.kernel().cache();
     node.add_strategy(FixtureStrategy {
+        core_cache,
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()),
             oms_type: Some(fixture_oms(&scenario)), ..Default::default()
@@ -2801,10 +2829,17 @@ async fn native_live_node_orders() -> Result<()> {
             let position = cache.position(&position_id).context("Missing reopened Core position")?;
             assert!(position.is_closed());
             assert_eq!(cache.oms_type(&position_id), Some(fixture_oms(&scenario)));
-            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 8);
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if scenario.starts_with("e6-hedging-implicit") { 9 } else { 8 });
+            if scenario.starts_with("e6-hedging-implicit") {
+                let id = ClientOrderId::from("O-IMPLICIT");
+                let order = cache.order(&id).unwrap();
+                assert_eq!(order.status(), OrderStatus::Denied);
+                assert!(order.venue_order_id().is_none() && cache.position_id(&id).is_none());
+                assert_eq!(order.order_list_id().is_some(), scenario.ends_with("-list"));
+            }
             for (name, status, filled, reduce_only) in [
                 ("O-OPEN", OrderStatus::Filled, 1, false), ("O-FLIP", OrderStatus::Denied, 0, false),
-                ("O-ADD", OrderStatus::Filled, 1, false), ("O-CANCEL", OrderStatus::Canceled, 0, false),
+                ("O-ADD", OrderStatus::Filled, 1, false), ("O-CANCEL", OrderStatus::Canceled, 0, scenario.starts_with("e6-hedging-implicit")),
                 ("O-OVER", OrderStatus::Denied, 0, false), ("O-CLOSE", OrderStatus::Filled, 2, false),
                 ("O-REOPEN", OrderStatus::Filled, 1, false), ("O-END", OrderStatus::Filled, 1, true),
             ] {
@@ -2824,6 +2859,12 @@ async fn native_live_node_orders() -> Result<()> {
                     assert_eq!(recovered.offset == Some(Offset::Open), matches!(name, "O-OPEN" | "O-ADD" | "O-REOPEN"));
                 }
                 if status == OrderStatus::Denied { assert!(order.venue_order_id().is_none()); }
+                if scenario.starts_with("e6-hedging-implicit") && name == "O-CANCEL" {
+                    assert_eq!(cache.position_id(&id), Some(&position_id));
+                    let restored = commands::SubmitIntent::from_recovered_order(&cache, id, order.trader_id(),
+                        ClientId::from("CTP"), AccountId::from("CTP-TEST"), &[market.parse()?], Some(if matches!(market.as_str(), "SHFE" | "INE") { Offset::CloseToday } else { Offset::Close }))?;
+                    assert_eq!(restored.position_id, Some(position_id));
+                }
             }
         }
         node.dispose();

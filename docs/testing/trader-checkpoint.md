@@ -2,6 +2,19 @@
 
 以实际执行的提交和输入为单位。本页记录可以复核的事实；[上线清单](production-readiness.md)给出它们不足以放行的部分。公开交易客户端只读。当前依赖为 Nautilus 0.72.0（git `02c03cc8630e66345cb778989a29cfbe3708e858`）、ctp2rs 0.2.0（git `c116be6813aded017e155e36daf77d3dda84b33a`），以 [Cargo.lock](../../Cargo.lock) 为准。
 
+## 2027-01-02：Hedging ReduceOnly 省略命令 PositionId
+
+基线 `79737deb0519a4c3c48ce4162507229e1d38720a`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。Active 下已有精确 Core 订单仓位索引的 ReduceOnly 命令允许省略 PositionId，继续校验同账户、策略、合约、方向、原始订单关联及逻辑冻结。无索引的新订单即使当前只有唯一反向仓位仍 BLOCKED：Adapter 获得只读 CacheView，首次成交的 Core 回退无法保证提交至成交、重启期间的目标稳定。Reducing 仍要求明确命令 PositionId。该限制属于 Core 命令归属契约，不能作为 CTP 柜台能力结论。
+
+| 实际执行项 | 结果 |
+| --- | --- |
+| `run-native-command-fixture.py --hedging-implicit-close` | 12 PASS、EXIT_0，六所各验证无关联的单笔及列表拒绝、显式关联的撤单与冻结释放，以及宿主已有 Core 订单仓位索引、命令省略 PositionId 的标准 RiskEngine / ExecutionEngine 单笔减仓、成交与现存关联恢复。 |
+| 默认 `cargo test --locked --offline --lib execution::` | 114 PASS、0 失败、12 原定忽略 |
+| `cargo test --locked --offline --features md-store,high-precision --lib execution::` | 114 PASS、0 失败、12 原定忽略 |
+| 严格 workspace 全目标全 feature Clippy | EXIT_0 |
+
+测试使用宿主拥有的标准 Cache 建立实际关联，Adapter 仅读取。拒绝命令无原生身份及成交；实际减仓核对真实成交数量、手续费、指定 Core 仓位及原生发送次数。Rust 使用 `RUSTFLAGS=-D warnings`。本批未重复根全量回归，未连接真实或模拟前置，生产发送保持关闭。
+
 ## 2027-01-02：Hedging 同批双向开平与可比较最终敞口
 
 基线 `f0f2ded6a87bbc90c631a2b7f66404af359da71c`，Nautilus 0.72.0 / 02c03cc、Rust 1.101.0、官方 CTP 6.7.13。锁定 Core Hedging ReduceOnly 的唯一反向仓位选择仅考虑实际反向开放仓位。完整 MassStatus 内无既有仓位且相关经济单未物化时，按实际原生开平偏移识别多空方向，分别验证先行成交量、唯一目标、完整剩余量和生命周期。跨方向同秒实际成交互不改变各自目标选择，待减仓方向内同秒开平顺序不明仍拒绝。无平仓方向及最后减仓之后的纯开仓均可由 Core 正常应用。最终敞口仍须通过既有标准 Core 启动持仓比较。
